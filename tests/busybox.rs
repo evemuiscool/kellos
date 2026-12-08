@@ -126,6 +126,30 @@ fn wget_through_our_tcp() {
     expect(&out, &["Connection refused", "rc=1"]);
 }
 
+/// Performance canary (not asserted beyond correctness): BusyBox httpd serves a 4 MiB
+/// file over loopback TCP to BusyBox wget, through pipes, sockets and the scheduler.
+#[test_case]
+fn httpd_wget_transfer_time() {
+    if !have_busybox() { return; }
+    let (st, out) = ash("dd if=/dev/zero of=/tmp/big bs=4096 count=1024 2>/dev/null\n\
+        httpd -f -p 8081 -h /tmp &\nH=$!\nsleep 1\necho start\n\
+        wget -q -O - http://127.0.0.1:8081/big | wc -c\necho done\nkill $H\nwait\nexit 0\n");
+    assert_eq!(st, exited(0), "{}", out);
+    expect(&out, &["4194304"]);
+    // Time just the transfers (httpd already listening): best of 3.
+    let (_, out2) = ash("httpd -f -p 8082 -h /tmp &\nH=$!\nsleep 1\n\
+        for i in 1 2 3; do time wget -q -O /dev/null http://127.0.0.1:8082/big; done\necho rc=$?\nkill $H\nwait\nexit 0\n");
+    expect(&out2, &["rc=0", "real"]);
+    // BusyBox time: "real\t0m 1.23s"
+    let best = out2.lines().filter_map(|l| l.strip_prefix("real")).filter_map(|r| {
+        let r = r.trim().trim_end_matches('s');
+        let (m, s) = r.split_once('m')?;
+        let (si, sf) = s.trim().split_once('.')?;
+        Some(m.parse::<u64>().ok()? * 60_000 + si.parse::<u64>().ok()? * 1000 + sf.parse::<u64>().ok()? * 10)
+    }).min().expect("no timing");
+    serial_println!("[perf] httpd -> wget 4 MiB over loopback: best of 3 = {} ms", best);
+}
+
 #[test_case]
 fn terminal_answers_cursor_position_report() {
     // Raw mode, then ask the terminal where the cursor is: the reply arrives as input.
