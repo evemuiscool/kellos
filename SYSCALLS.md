@@ -15,9 +15,9 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 56 | clone | fork-style only (`flags` = exit signal); threads → `-ENOSYS` |
 | 59 | execve | static ELF from the filesystem; closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | |
-| 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`; Linux wait-status encoding; `rusage` gets the child's CPU time |
-| 62 | kill | pid >0, 0, -1, -pgid. No handlers: default action (terminate) or ignored |
-| 13 | rt_sigaction | `SIG_DFL` / `SIG_IGN` only; custom handlers are treated as default |
+| 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
+| 62 | kill | pid >0, 0, -1, -pgid |
+| 13 | rt_sigaction | handlers run on a Linux `rt_sigframe`; `SA_RESTORER` required (libc sets it) |
 | 14 | rt_sigprocmask | stub → 0 |
 | 39, 186, 218 | getpid, gettid, set_tid_address | |
 | 110 | getppid | |
@@ -152,3 +152,19 @@ zlib, ncurses, SQLite; needs host python3.13), install with `tools/install-pytho
 (default `disk.img`; safe to re-run). Executables run from the disk are cached in memory
 (`fs::EXEC_CACHE`), so only the first start pays for reading the 9 MB binary.
 `threading.Thread.start()` fails until `clone(CLONE_VM)`/futex exist.
+
+## Job control
+
+SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU stop a process (default action), SIGCONT resumes it
+(at send time, whatever its disposition); the parent gets SIGCHLD and a `WUNTRACED` /
+`WCONTINUED` report. With `ISIG`, ^C/^\\/^Z (keyboard or input bytes) send
+SIGINT/SIGQUIT/SIGTSTP to the foreground process group; a background group reading
+the terminal gets SIGTTIN (or `EIO` if it ignores it). When a parent exits, its stopped
+children get SIGHUP + SIGCONT. `/dev/fd/N`, `/proc/self/fd/N` and `/dev/std{in,out,err}`
+open (or stat) the caller's own descriptor N, which bash's `<(cmd)` relies on.
+
+## Shells
+
+`/bin/bash` (GNU bash 5.3, `tools/build-bash.sh`, embedded in the kernel) is the login shell
+when built; `/bin/sh` stays BusyBox ash. `/etc/bash.bashrc` sets the prompt, aliases and
+keeps history in `/disk/.bash_history`; `~/.bashrc` (in `/root`) is read after it.
