@@ -187,3 +187,18 @@ exit $?
     expect(&out, &["sqlite (3, 6)", "terminfo True"]);
     assert_eq!(st, exited(0), "{}", out);
 }
+
+/// Performance canary (not asserted): warm `python3 -c pass` start-up time.
+#[test_case]
+fn python_startup_time() {
+    if !have_python() { return; }
+    sh("python3 -c pass\nexit 0\n"); // warm the exec cache and disk blocks
+    let mut best = u64::MAX;
+    for _ in 0..3 {
+        let t0 = rust_os::task::timer::uptime_ms();
+        let (st, out) = sh("python3 -c pass\nexit $?\n");
+        assert_eq!(st, exited(0), "{}", out);
+        best = best.min(rust_os::task::timer::uptime_ms() - t0);
+    }
+    serial_println!("[perf] python3 -c pass (incl. sh): best of 3 = {} ms", best);
+}

@@ -347,7 +347,7 @@ pub fn statfs(cwd: &str, path: &str) -> Result<(u64, u64, u64, u64, u64, u64), i
         Route::Ram(p) => {
             walk(&p)?;
             if p.first().map(|s| s.as_str()) == Some("proc") { return Ok((0x9fa0, 4096, 0, 0, 0, 0)); }
-            let total = crate::allocator::HEAP_SIZE as u64 / 4096;
+            let total = crate::allocator::heap_size() as u64 / 4096;
             let free = crate::allocator::heap_free_bytes() as u64 / 4096;
             Ok((0x01021994, 4096, total, free, 4096, 4096 - NEXT_INO.load(Ordering::Relaxed).min(4096)))
         }
@@ -862,13 +862,17 @@ fn proc_uptime() -> Vec<u8> {
     format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10).into_bytes()
 }
 
-fn proc_meminfo() -> Vec<u8> {
-    let (total, used, shared) = crate::memory::with(|m|
-        (m.frames.usable_bytes() / 1024, m.frames.in_use() * 4, m.shared_frames() as u64 * 4));
+pub fn proc_meminfo() -> Vec<u8> {
+    // Straight from the buddy frame allocator: total = RAM it manages, free = frames on
+    // its free lists (nothing is cached, so available == free).
+    let f = crate::frame::stats();
+    let shared = crate::memory::with(|m| m.shared_frames() as u64 * 4);
+    let (total, free) = (f.total_frames * 4, f.free_frames * 4);
     format!(
-        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\n",
-        total, total.saturating_sub(used), total.saturating_sub(used),
-        crate::allocator::HEAP_SIZE / 1024, crate::allocator::heap_free_bytes() / 1024, shared,
+        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\nDMA32Total:     {:>8} kB\nDMA32Free:      {:>8} kB\n",
+        total, free, free,
+        crate::allocator::heap_size() / 1024, crate::allocator::heap_free_bytes() / 1024, shared,
+        f.dma32_total * 4, f.dma32_free * 4,
     ).into_bytes()
 }
 

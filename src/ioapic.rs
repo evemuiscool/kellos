@@ -74,7 +74,7 @@ pub fn init(madt: &acpi::Madt) -> Result<(), &'static str> {
     if madt.ioapics.is_empty() { return Err("no I/O APIC in the MADT"); }
     let mut v = Vec::new();
     for e in &madt.ioapics {
-        let virt = crate::memory::map_mmio(e.address, 0x20)?;
+        let virt = crate::vmm::ioremap(e.address, 0x20, crate::pat::CacheType::Uncached)?;
         let mut a = IoApic { virt, id: e.id, gsi_base: e.gsi_base, count: 0 };
         a.count = ((a.read(REG_VER) >> 16) & 0xFF) + 1;
         let _ = a.read(REG_ID);

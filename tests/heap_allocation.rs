@@ -10,16 +10,13 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
-use rust_os::allocator::{self, HEAP_SIZE};
-use x86_64::VirtAddr;
+use rust_os::allocator::{self, HEAP_INITIAL as HEAP_SIZE};
 
 entry_point!(main);
 
 fn main(boot_info: &'static BootInfo) -> ! {
     rust_os::init();
-    let mut mapper = unsafe { rust_os::memory::init(VirtAddr::new(boot_info.physical_memory_offset)) };
-    let mut frames = unsafe { rust_os::memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
-    allocator::init_heap(&mut mapper, &mut frames).expect("heap init failed");
+    rust_os::memory::init(boot_info);
     test_main();
     rust_os::hlt_loop();
 }
@@ -77,4 +74,42 @@ fn alignment_is_respected() {
     struct Page([u8; 4096]);
     let p = Box::new(Page([0; 4096]));
     assert_eq!(&*p as *const Page as usize % 4096, 0);
+}
+
+#[test_case]
+fn heap_grows_far_beyond_64_mib_and_memory_is_reused() {
+    let size0 = allocator::heap_size();
+    let free0 = rust_os::frame::free_frames();
+    // 160 x 1 MiB = 160 MiB live at once (the old fixed heap was 64 MiB).
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for i in 0..160 {
+        let mut b = alloc::vec![0u8; 1 << 20];
+        b[0] = i as u8;
+        b[(1 << 20) - 1] = i as u8;
+        v.push(b);
+    }
+    assert!(allocator::heap_size() >= size0 + (150 << 20), "heap did not grow: {} MiB", allocator::heap_size() >> 20);
+    assert!(allocator::heap_grows() > 0);
+    for (i, b) in v.iter().enumerate() { assert_eq!((b[0], b[(1 << 20) - 1]), (i as u8, i as u8)); }
+    let grown = allocator::heap_size();
+    drop(v);
+    // Freed heap memory is reused: doing it again doesn't grow the heap further.
+    let v: Vec<Vec<u8>> = (0..160).map(|_| alloc::vec![1u8; 1 << 20]).collect();
+    assert_eq!(allocator::heap_size(), grown, "freed heap memory was not reused");
+    drop(v);
+    // One big allocation (bigger than any single growth step so far).
+    let big: Vec<u64> = alloc::vec![7; 48 << 20 >> 3];
+    assert_eq!(big[big.len() - 1], 7);
+    drop(big);
+    // The heap's growth came out of the frame allocator.
+    let taken = (free0 - rust_os::frame::free_frames()) as usize * 4096;
+    assert!(taken >= allocator::heap_size() - size0, "{} bytes of frames for {} bytes of heap", taken, allocator::heap_size() - size0);
+}
+
+#[test_case]
+fn heap_growth_from_small_size_classes() {
+    // Millions of small blocks: the size-class path must grow the heap too.
+    let mut v: Vec<alloc::boxed::Box<[u64; 4]>> = Vec::with_capacity(2_000_000);
+    for i in 0..2_000_000u64 { v.push(alloc::boxed::Box::new([i; 4])); }
+    assert_eq!(v[1_999_999][3], 1_999_999);
 }

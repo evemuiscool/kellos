@@ -9,7 +9,10 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 - x86_64 long mode boot (bootloader 0.9) ✅
 - Paging and per-process address spaces ✅
-- Kernel heap (64 MiB) ✅
+- Buddy physical frame allocator (4 KiB..4 MiB blocks, DMA32 zone), memory reclaimed on exit/exec/munmap/COW ✅
+- Kernel heap, grows on demand (own PML4 slot, up to 64 GiB) ✅
+- vmalloc / ioremap with guard pages; PAT (WB/WC/UC/UC-/WT) ✅
+- DMA API: coherent buffers, streaming maps, scatter-gather (no IOMMU yet) ✅
 - Copy-on-write fork ✅
 - Demand paging / swap ❌
 - Preemptive multitasking (100 Hz) ✅
@@ -54,7 +57,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - PS/2 keyboard ✅
 - PS/2 mouse ❌
 - Serial port (COM1) ✅
-- ATA/IDE disk (PIO) ✅
+- ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
 - AHCI / NVMe / virtio-blk ❌
 - PCI bus scan ✅
 - ACPI tables (RSDP/RSDT/XSDT, MADT, MCFG, HPET; no AML) ✅

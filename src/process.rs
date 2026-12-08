@@ -680,16 +680,47 @@ pub fn map_user_range(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, flags
     Ok(())
 }
 
+/// Unmap `[start, end)` (page aligned), dropping a reference to every frame (freed when
+/// it was the last one, see `Memory::release_frame`). Page tables left empty are freed
+/// too, so a long-lived process that maps and unmaps at ever new addresses doesn't
+/// accumulate them. (The process's PML3 itself lives until the address space dies.)
 pub fn unmap_user_range(m: &mut Memory, l4: PhysFrame, start: u64, end: u64) {
-    let mut mapper = unsafe { memory::mapper_for(l4, m.phys_offset) };
-    let first = Page::<Size4KiB>::containing_address(VirtAddr::new(start));
-    let last = Page::<Size4KiB>::containing_address(VirtAddr::new(end - 1));
-    for page in Page::range_inclusive(first, last) {
-        if let Ok((frame, flush)) = mapper.unmap(page) {
-            flush.flush();
-            m.release_frame(frame);
+    let start = start.max(USER_START) & !0xFFF;
+    let end = end.min(USER_END);
+    let active = Cr3::read().0 == l4;
+    let l3 = table(m, table(m, l4)[0].frame().expect("process PML4 has no slot 0"));
+    let mut va = start;
+    while va < end {
+        let (i3, i2) = ((va >> 30) as usize & 511, (va >> 21) as usize & 511);
+        let next_2m = ((va >> 21) + 1) << 21;
+        let Ok(l2f) = l3[i3].frame() else { va = ((va >> 30) + 1) << 30; continue };
+        let l2 = table(m, l2f);
+        if let Ok(l1f) = l2[i2].frame() {
+            let l1 = table(m, l1f);
+            let stop = end.min(next_2m);
+            let mut p = va;
+            while p < stop {
+                let e = &mut l1[(p >> 12) as usize & 511];
+                if let Ok(f) = e.frame() {
+                    e.set_unused();
+                    if active { x86_64::instructions::tlb::flush(VirtAddr::new(p)); }
+                    m.release_frame(f);
+                }
+                p += 4096;
+            }
+            if l1.iter().all(|e| e.is_unused()) {
+                l2[i2].set_unused();
+                unsafe { m.frames.deallocate_frame(l1f) };
+            }
         }
+        if l2.iter().all(|e| e.is_unused()) {
+            l3[i3].set_unused();
+            unsafe { m.frames.deallocate_frame(l2f) };
+        }
+        va = next_2m;
     }
+    // Freed page tables may still sit in the paging-structure caches.
+    if active { x86_64::instructions::tlb::flush_all(); }
 }
 
 fn copy_into(m: &Memory, mapper: &impl Translate, mut vaddr: u64, mut data: &[u8]) -> Result<(), &'static str> {
@@ -725,7 +756,7 @@ fn new_address_space(m: &mut Memory) -> Result<PhysFrame, &'static str> {
     Ok(l4)
 }
 
-fn destroy_address_space(m: &mut Memory, l4: PhysFrame) {
+pub fn destroy_address_space(m: &mut Memory, l4: PhysFrame) {
     let l3f = table(m, l4)[0].frame().expect("process PML4 has no slot 0");
     for e3 in table(m, l3f).iter().skip(1) {
         let Ok(l2f) = e3.frame() else { continue };

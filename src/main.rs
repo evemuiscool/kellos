@@ -40,7 +40,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     process::init();
     keyboard::init();
     println!("{} MiB RAM, {} MiB kernel heap, {} programs in /bin, CPU ~{} MHz", ram >> 20,
-        allocator::HEAP_SIZE >> 20, programs::PROGRAMS.len(), rust_os::time::tsc_mhz());
+        allocator::heap_size() >> 20, programs::PROGRAMS.len(), rust_os::time::tsc_mhz());
     serial_println!("[serial] kernel up");
 
     #[cfg(test)]

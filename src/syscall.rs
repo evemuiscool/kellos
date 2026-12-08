@@ -1334,7 +1334,8 @@ fn sys_times(buf: u64) -> SysResult {
 }
 
 fn sys_sysinfo(buf: u64) -> SysResult {
-    let (total, used) = memory::with(|m| (m.frames.usable_bytes(), m.frames.in_use() * 4096));
+    let f = crate::frame::stats();
+    let (total, used) = (f.total_frames * 4096, (f.total_frames - f.free_frames) * 4096);
     let mut b = [0u8; 112];
     let up = timer::uptime_ms() / 1000;
     b[0..8].copy_from_slice(&up.to_le_bytes());

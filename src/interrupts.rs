@@ -249,12 +249,17 @@ pub fn init_apic() -> Result<(), &'static str> {
     let a = acpi::get().ok_or("no ACPI tables")?;
     let madt = a.madt.as_ref().ok_or("no MADT")?;
     x86_64::instructions::interrupts::without_interrupts(|| -> Result<(), &'static str> {
-        lapic::init(Some(madt), false)?; // first: the I/O APIC needs our APIC ID
-        ioapic::init(madt)?;
         // Mask every 8259 line (it stays remapped to 0x20..0x2F, so a stray spurious
-        // IRQ7/15 can't masquerade as an exception), and stop the PIT.
+        // IRQ7/15 can't masquerade as an exception), and stop the PIT. This must come
+        // *before* the LAPIC is reprogrammed: a PIT tick that arrived while interrupts
+        // are off leaves the 8259's INTR raised, and it is only withdrawn from the CPU
+        // if LINT0 is still in ExtINT mode when the mask lowers INTR. Otherwise QEMU
+        // later "delivers" vector -1 on `sti` (#GP, error code 0xfffffffa); seen under
+        // host load.
         unsafe { PICS.lock().write_masks(0xFF, 0xFF) };
         stop_pit();
+        lapic::init(Some(madt), false)?; // first: the I/O APIC needs our APIC ID
+        ioapic::init(madt)?;
         for v in PIC_1_OFFSET..PIC_1_OFFSET + 16 {
             for s in &HANDLERS[v as usize] { s.store(0, Ordering::Release); }
         }

@@ -13,8 +13,10 @@ use core::panic::PanicInfo;
 pub mod acpi;
 pub mod allocator;
 pub mod ata;
+pub mod dma;
 pub mod elf;
 pub mod ext2;
+pub mod frame;
 pub mod fs;
 pub mod gdt;
 pub mod interrupts;
@@ -23,6 +25,7 @@ pub mod lapic;
 pub mod memory;
 pub mod msi;
 pub mod net;
+pub mod pat;
 pub mod pci;
 pub mod pipe;
 pub mod process;
@@ -35,11 +38,13 @@ pub mod task;
 pub mod time;
 pub mod tty;
 pub mod vga;
+pub mod vmm;
 
 /// Bring up the CPU tables and hardware interrupts.
 pub fn init() {
     gdt::init();
     interrupts::init_idt();
+    pat::init_cpu(); // per-CPU: APs will call it too
     enable_sse();
     syscall::init();
     interrupts::init_pic(); // 8259 + PIT until init_memory switches to the APIC
@@ -50,12 +55,9 @@ pub fn init() {
 /// Paging, frame allocator and kernel heap, then the platform (ACPI tables, APIC
 /// interrupt routing, PCIe). Call after `init`. Returns usable RAM in bytes.
 pub fn init_memory(boot_info: &'static bootloader::BootInfo) -> u64 {
-    let phys = x86_64::VirtAddr::new(boot_info.physical_memory_offset);
-    let mut mapper = unsafe { memory::init(phys) };
-    let mut frames = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
-    let ram = frames.usable_bytes();
-    allocator::init_heap(&mut mapper, &mut frames).expect("heap initialization failed");
-    memory::install(phys, frames);
+    memory::init(boot_info);
+    pat::log_mtrrs();
+    let ram = frame::stats().total_frames * 4096;
     // bootloader 0.9 gives us no RSDP; a UEFI loader would pass it here.
     init_platform(None);
     ram

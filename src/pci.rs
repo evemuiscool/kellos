@@ -79,7 +79,7 @@ pub fn init_ecam(mcfg: &[crate::acpi::McfgEntry]) -> Result<Ecam, &'static str> 
     let size = ((m.end_bus - m.start_bus) as u64 + 1) << 20;
     // MCFG's base address is that of bus 0, even when start_bus isn't 0.
     let phys = m.base + ((m.start_bus as u64) << 20);
-    let virt = crate::memory::map_mmio(phys, size)?;
+    let virt = crate::vmm::ioremap(phys, size, crate::pat::CacheType::Uncached)?;
     Ok(*ECAM.call_once(|| Ecam { phys, virt, start_bus: m.start_bus, end_bus: m.end_bus }))
 }
 

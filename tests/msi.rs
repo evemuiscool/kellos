@@ -73,7 +73,7 @@ fn edu_interrupt_arrives_over_msi() {
     assert!(caps.iter().any(|&(id, _)| id == pci::CAP_MSI), "caps {:?}", caps);
     let Some(Bar::Memory { addr, size, .. }) = dev.bar_info(0) else { panic!("edu BAR0 not memory") };
     assert_eq!(size, 1 << 20, "edu BAR0 is 1 MiB");
-    EDU_MMIO.store(memory::map_mmio(addr, 4096).unwrap(), Ordering::Relaxed);
+    EDU_MMIO.store(rust_os::vmm::ioremap(addr, 4096, rust_os::pat::CacheType::Uncached).unwrap(), Ordering::Relaxed);
     assert_eq!(edu_r(EDU_ID) & 0xFF, 0xED, "edu id {:#x}", edu_r(EDU_ID));
     edu_w(EDU_LIVENESS, 0x1234_5678);
     assert_eq!(edu_r(EDU_LIVENESS), !0x1234_5678);
@@ -144,7 +144,7 @@ fn nvme_completion_arrives_over_msix() {
     assert_eq!(dev.bar_info(0), Some(bar), "sizing must restore the BAR");
     assert!(dev.find_capability(pci::CAP_MSIX).is_some());
 
-    let regs = memory::map_mmio(addr, 0x2000).unwrap();
+    let regs = rust_os::vmm::ioremap(addr, 0x2000, rust_os::pat::CacheType::Uncached).unwrap();
     let alloc = || memory::with(|m| {
         let f = m.alloc_zeroed_frame().unwrap().start_address().as_u64();
         (f, m.phys_to_virt(PhysAddr::new(f)).as_u64())

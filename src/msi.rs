@@ -106,8 +106,8 @@ pub fn enable_msix(dev: &Device, n: u16, h: IrqHandler) -> Result<MsiX, &'static
     let n = n.clamp(1, size);
     let table_phys = table_location(dev, dev.read(cap + 4))?;
     let pba_phys = table_location(dev, dev.read(cap + 8))?;
-    let table = crate::memory::map_mmio(table_phys, size as u64 * 16)?;
-    let pba = crate::memory::map_mmio(pba_phys, (size as u64).div_ceil(64) * 8)?;
+    let table = crate::vmm::ioremap(table_phys, size as u64 * 16, crate::pat::CacheType::Uncached)?;
+    let pba = crate::vmm::ioremap(pba_phys, (size as u64).div_ceil(64) * 8, crate::pat::CacheType::Uncached)?;
     dev.enable_bus_master(); // memory decode for the table, bus mastering for the writes
     // Enable with the whole function masked while the entries are programmed.
     dev.write16(cap + 2, ctrl | 1 << 15 | 1 << 14);

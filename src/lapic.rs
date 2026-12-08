@@ -54,6 +54,8 @@ pub fn is_enabled() -> bool { BASE.load(Ordering::Relaxed) != 0 }
 
 /// Physical address of the LAPIC registers (the MSI target address base).
 pub fn phys_base() -> u64 { PHYS.load(Ordering::Relaxed) }
+/// Where the registers are mapped (ioremap, UC).
+pub fn virt_base() -> u64 { BASE.load(Ordering::Relaxed) }
 
 /// This CPU's APIC ID.
 pub fn id() -> u32 { read(ID) >> 24 }
@@ -81,7 +83,7 @@ pub fn init(madt: Option<&acpi::Madt>, pass_through_8259: bool) -> Result<(), &'
     if let Some(m) = madt { if m.lapic_address != phys { crate::serial_println!("[apic] MADT says LAPIC {:#x}, MSR says {:#x}; using MSR", m.lapic_address, phys); } }
     unsafe { msr.write(v | APIC_BASE_ENABLE) };
     if BASE.load(Ordering::Relaxed) == 0 {
-        let virt = crate::memory::map_mmio(phys, 4096)?;
+        let virt = crate::vmm::ioremap(phys, 4096, crate::pat::CacheType::Uncached)?;
         PHYS.store(phys, Ordering::Relaxed);
         BASE.store(virt, Ordering::Relaxed);
     }

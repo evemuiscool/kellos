@@ -3,13 +3,11 @@
 //! The card DMAs packets to/from rings of 16-byte descriptors in RAM. We own the
 //! descriptors between the head (card) and tail (us) pointers. Receive raises an
 //! interrupt; the handler only acknowledges it and flags that packets are waiting.
-use crate::memory;
+use crate::dma::{dma_alloc_coherent, DmaDevice};
 use crate::pci;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
-use x86_64::structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags as F, PhysFrame, Size4KiB};
-use x86_64::{PhysAddr, VirtAddr};
 
 const CTRL: u64 = 0x0000;
 const STATUS: u64 = 0x0008;
@@ -36,9 +34,6 @@ const RAH0: u64 = 0x5404;
 
 const RING: usize = 32;
 const BUF: usize = 2048;
-/// Where the card's registers are mapped (shares the heap's PML4 slot, so every
-/// process address space sees it too).
-const MMIO_VIRT: u64 = 0x4444_8000_0000;
 const MMIO_SIZE: u64 = 128 * 1024;
 
 static MMIO: AtomicU64 = AtomicU64::new(0);
@@ -92,34 +87,22 @@ impl E1000 {
         let phys = (bar0 & !0xF) as u64;
 
         // Map the registers uncached, and allocate DMA memory for rings and buffers.
-        let (rx_ring_p, tx_ring_p, rx_bufs, tx_bufs) = memory::with(|m| -> Result<_, &'static str> {
-            let mut mapper = unsafe { memory::mapper_for(m.kernel_l4, m.phys_offset) };
-            for off in (0..MMIO_SIZE).step_by(4096) {
-                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(MMIO_VIRT + off));
-                let frame = PhysFrame::containing_address(PhysAddr::new(phys + off));
-                let flags = F::PRESENT | F::WRITABLE | F::NO_CACHE | F::WRITE_THROUGH | F::NO_EXECUTE;
-                unsafe { mapper.map_to(page, frame, flags, &mut m.frames).map_err(|_| "map MMIO")?.flush() };
-            }
-            let rx_ring = m.alloc_zeroed_frame().ok_or("OOM")?;
-            let tx_ring = m.alloc_zeroed_frame().ok_or("OOM")?;
-            let mut bufs = |n: usize| -> Result<Vec<(u64, u64)>, &'static str> {
-                let mut v = Vec::new();
-                for _ in 0..n / 2 {
-                    let f = m.frames.allocate_frame().ok_or("OOM")?;
-                    let p = f.start_address().as_u64();
-                    v.push((p, m.phys_to_virt(PhysAddr::new(p)).as_u64()));
-                    v.push((p + BUF as u64, m.phys_to_virt(PhysAddr::new(p + BUF as u64)).as_u64()));
-                }
-                Ok(v)
-            };
-            let rx = bufs(RING)?;
-            let tx = bufs(RING)?;
-            Ok((rx_ring.start_address().as_u64(), tx_ring.start_address().as_u64(), rx, tx))
-        })?;
-        let virt = |p: u64| memory::with(|m| m.phys_to_virt(PhysAddr::new(p)).as_u64());
+        let mmio = crate::vmm::ioremap(phys, MMIO_SIZE, crate::pat::CacheType::Uncached)?;
+        // Descriptor rings and packet buffers: DMA-coherent memory (the 82540EM takes
+        // 64-bit descriptor and buffer addresses, so no DMA32 restriction).
+        let dma = DmaDevice::new("e1000", Some(dev));
+        let ring = || dma_alloc_coherent(&dma, RING * 16, false).map_err(|_| "e1000: no DMA memory");
+        let (rx_ring_v, rx_ring_p) = ring()?;
+        let (tx_ring_v, tx_ring_p) = ring()?;
+        let bufs = || -> Result<Vec<(u64, u64)>, &'static str> {
+            let (v, b) = dma_alloc_coherent(&dma, RING * BUF, false).map_err(|_| "e1000: no DMA memory")?;
+            Ok((0..RING as u64).map(|i| (b + i * BUF as u64, v + i * BUF as u64)).collect())
+        };
+        let rx_bufs = bufs()?;
+        let tx_bufs = bufs()?;
 
         let mut nic = E1000 {
-            mmio: MMIO_VIRT, rx_ring: virt(rx_ring_p), tx_ring: virt(tx_ring_p),
+            mmio, rx_ring: rx_ring_v, tx_ring: tx_ring_v,
             rx_bufs: rx_bufs.iter().map(|b| b.1).collect(), tx_bufs: tx_bufs.iter().map(|b| b.1).collect(),
             rx_next: 0, tx_next: 0, mac: [0; 6], irq: dev.irq_line(),
         };
