@@ -26,9 +26,9 @@
 //!   handled (their USB 2 half is, which is where keyboards appear).
 //!
 //! Events are consumed by whoever holds the controller lock: the enumeration code while
-//! it waits for a completion, the interrupt handler otherwise (it only `try_lock`s, so
-//! it never spins against the enumerating code). Root-port connects/disconnects after
-//! boot are handled by the `usb::run` task.
+//! it waits for a completion, otherwise the `xhci-events` work item that the interrupt
+//! handler queues after acknowledging (usb/mod.rs). Root-port connects/disconnects after
+//! boot are handled there too, and by the 250 ms `usb-poll` delayed work.
 use super::hid;
 use crate::dma::{self, BusAddr, DmaDevice};
 use crate::pci::Device;
@@ -276,6 +276,9 @@ impl Event {
 pub struct UsbInfo { pub slot: u8, pub speed: &'static str, pub port: u8, pub route: u32, pub keyboard: bool, pub hub_ports: u8, pub desc: String }
 
 impl Xhci {
+    /// (IMAN of interrupter 0, USBSTS): what the interrupt handler acknowledges.
+    pub fn ack_regs(&self) -> (u64, u64) { (self.rt + IMAN, self.op + USBSTS) }
+
     fn op_r(&self, o: u64) -> u32 { rd(self.op + o) }
     fn op_w(&self, o: u64, v: u32) { wr(self.op + o, v) }
     fn portsc(&self, port: u8) -> u32 { self.op_r(PORTSC + 0x10 * (port as u64 - 1)) }

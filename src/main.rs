@@ -8,9 +8,7 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
-use rust_os::task::executor::Executor;
-use rust_os::task::timer::sleep_ms;
-use rust_os::task::{keyboard, Task};
+use rust_os::task::keyboard;
 use rust_os::vga::{Color, WRITER};
 use rust_os::{allocator, fs, println, process, programs, serial_println, statusbar, tty};
 use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
@@ -52,28 +50,30 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     test_main();
 
     x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().set_color(Color::White, Color::Black));
-    let mut executor = Executor::new();
-    executor.spawn(Task::new("status-bar", statusbar::run()));
-    executor.spawn(Task::new("init", init_supervisor()));
-    if net_up { executor.spawn(Task::new("net", rust_os::net::run())); }
-    executor.spawn(Task::new("usb", rust_os::usb::run()));
-    executor.run(); // pid 0: runs async tasks, otherwise idles while processes run
+    statusbar::start();
+    if net_up { rust_os::net::start_background(); }
+    rust_os::usb::start_background();
+    init_supervisor() // pid 0 from here on
 }
 
-/// Start /bin/sh as the first process and restart it if it exits; reap orphans.
-async fn init_supervisor() {
+/// Pid 0's job: start the login shell and restart it if it exits; reap orphans. Sleeps
+/// on its child-event queue (woken when a child exits), with 1 s as a safety net.
+fn init_supervisor() -> ! {
     loop {
         // A login shell (argv[0] "-name" makes it read /etc/profile): GNU bash if it was
         // built into the image, else BusyBox ash.
         let (shell, argv0) = if rust_os::programs::find("bash").is_some() { ("/bin/bash", "-bash") } else { ("/bin/sh", "-sh") };
         let pid = match process::spawn(shell, &[argv0]) {
             Ok(pid) => pid,
-            Err(e) => { println!("init: cannot start {} (errno {})", shell, e); return; }
+            Err(e) => {
+                println!("init: cannot start {} (errno {})", shell, e);
+                loop { process::reap_orphans(0); process::wait_any_child_event(1000); }
+            }
         };
         process::INIT_PID.store(pid, Ordering::Relaxed);
         tty::set_foreground(pid);
         loop {
-            sleep_ms(100).await;
+            process::wait_any_child_event(1000);
             process::reap_orphans(pid);
             if let Some(st) = process::try_reap(pid) {
                 println!("[init: {} exited (status {:#x}), restarting]", shell, st);

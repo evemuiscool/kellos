@@ -289,6 +289,10 @@ pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
 
 pub fn current_pid() -> Pid { this_cpu().current.load(Ordering::Relaxed) }
 
+/// May the current context sleep (scheduler up, not in an interrupt, softirq or under
+/// a spinlock)? Drivers use it to choose between sleeping and polling.
+pub fn can_sleep() -> bool { !crate::sync::percpu::in_atomic() && sched_running() }
+
 /// Is the scheduler up (so the current context is a task that can sleep)?
 pub fn sched_running() -> bool { SCHED.lock().is_some() }
 

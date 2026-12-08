@@ -93,8 +93,17 @@ fn bump() { GEN.fetch_add(1, Ordering::Relaxed); NET_WQ.wake_all(); }
 /// sleepers re-check their own socket, running the stack themselves (`poll`).
 pub static NET_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
 
-/// From NIC interrupt handlers: received frames are waiting.
-pub fn irq_wake() { NET_WQ.wake_all(); }
+/// From NIC interrupt handlers (after acking the device): process the frames in the
+/// NET tasklet.
+pub fn irq_wake() { NET_TASKLET.schedule(); }
+
+/// Bottom half of the NIC interrupt: run the stack (deliver frames, answer ARP/ping,
+/// advance TCP), which wakes the tasks waiting on sockets. If the stack is busy in a
+/// task on another CPU, that task is polling anyway.
+static NET_TASKLET: crate::tasklet::Tasklet = crate::tasklet::Tasklet::new("net-rx", || {
+    let did = match NET.try_lock() { Some(mut g) => g.as_mut().map(|n| n.poll()).unwrap_or(false), None => return };
+    if did { bump(); } else { NET_WQ.wake_all(); }
+});
 
 /// Something a blocked process is waiting for might have happened.
 pub fn maybe_ready(gen: u64) -> bool { generation() != gen || rx_pending() }
@@ -618,17 +627,17 @@ impl Net {
     }
 }
 
-/// Kernel task: keep the stack moving (ARP replies, TCP retransmissions) even when no
-/// process is inside a socket call.
-///
-/// It only needs to be quick while something time-driven is going on (a TCP timer, a
-/// packet waiting for ARP); otherwise received frames wake the
-/// tasks that wait for them, and four polls a second are plenty.
-pub async fn run() {
-    loop {
+/// Keep the stack moving (ARP and DHCP retries, TCP retransmissions, TIME_WAIT) even
+/// when no task is inside a socket call: delayed work that re-queues itself, every
+/// 10 ms while a protocol timer is running, else every 250 ms. Received frames don't
+/// wait for it: the NIC interrupt runs the stack (NET_TASKLET).
+pub fn start_background() {
+    static WORK: spin::Once<crate::workqueue::DelayedWork> = spin::Once::new();
+    let w = WORK.call_once(|| crate::workqueue::DelayedWork::new("net-timers", || {
         poll();
-        timer::sleep_ms(if busy() { 10 } else { 250 }).await;
-    }
+        WORK.get().unwrap().queue(if busy() { 10 } else { 250 });
+    }));
+    w.queue(0);
 }
 
 /// Is a protocol timer running that wants polling every 10 ms? (DHCP retries in seconds: 250 ms is fine.)

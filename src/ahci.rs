@@ -134,8 +134,14 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     }
 }
 
+/// Tasks waiting for a command completion sleep here.
+static COMPLETION_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
+static COMPLETION_TASKLET: crate::tasklet::Tasklet = crate::tasklet::Tasklet::new("ahci", || { COMPLETION_WQ.wake_all(); });
+
+/// Top half: acknowledge the ports and the HBA; the bottom half wakes the waiters.
 fn irq_handler() -> u8 {
     IRQS.fetch_add(1, Ordering::Relaxed);
+    COMPLETION_TASKLET.schedule();
     let hbas = IRQ_HBAS.lock();
     for &abar in hbas.iter() {
         let r = |o: u64| unsafe { read_volatile((abar + o) as *const u32) };
@@ -356,6 +362,9 @@ impl AhciDisk {
         let c = &*self.ctrl;
         let p = self.port;
         let end = crate::time::tsc_deadline_ms(10_000);
+        // Sleep until the bottom half wakes us if we may (re-checking every 10 ms in case
+        // an interrupt is lost); else halt between interrupts if they're on, or poll.
+        let block = c.msi && crate::process::can_sleep();
         let sleep = c.msi && x86_64::instructions::interrupts::are_enabled();
         loop {
             if c.pr(p, P_IS) & IS_ERRORS != 0 || c.pr(p, P_TFD) & TFD_ERR != 0 {
@@ -369,7 +378,9 @@ impl AhciDisk {
                 self.recover();
                 return Err("AHCI command timed out");
             }
-            if sleep {
+            if block {
+                COMPLETION_WQ.wait_event_timeout(|| c.pr(p, P_CI) & 1 == 0 || c.pr(p, P_TFD) & TFD_ERR != 0, 10_000_000);
+            } else if sleep {
                 // sti; hlt: an interrupt between the check and the hlt still wakes us.
                 x86_64::instructions::interrupts::disable();
                 if c.pr(p, P_CI) & 1 != 0 { x86_64::instructions::interrupts::enable_and_hlt(); }

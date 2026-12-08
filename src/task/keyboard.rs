@@ -1,38 +1,41 @@
-//! Keyboard input as an async stream of decoded keys.
+//! Keyboard input: scancodes from the PS/2 interrupt or USB HID, decoded for the tty.
 //!
-//! The interrupt handler only pushes raw scancodes into a lock-free queue (no allocation,
-//! no locks, so it can't deadlock) and wakes whichever task is waiting.
-use conquer_once::spin::OnceCell;
-use core::pin::Pin;
-use core::task::{Context, Poll};
-use crossbeam_queue::ArrayQueue;
-use futures_util::stream::{Stream, StreamExt};
-use futures_util::task::AtomicWaker;
+//! Interrupt context only queues the raw byte (`feed_scancode`: a fixed ring, no
+//! allocation) and schedules the keyboard tasklet. The tasklet turns Ctrl+C/Z/\\ into
+//! signals (so they work even when nobody reads input) and queues everything else for
+//! the tty, waking its readers.
+use crate::sync::SpinLock;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 
-static SCANCODE_QUEUE: OnceCell<ArrayQueue<u8>> = OnceCell::uninit();
-static WAKER: AtomicWaker = AtomicWaker::new();
+/// A fixed-size byte ring (no allocation: filled from interrupt context).
+struct Ring { buf: [u8; 256], head: usize, len: usize }
+impl Ring {
+    const fn new() -> Ring { Ring { buf: [0; 256], head: 0, len: 0 } }
+    fn push(&mut self, b: u8) -> bool {
+        if self.len == self.buf.len() { return false; }
+        self.buf[(self.head + self.len) % self.buf.len()] = b;
+        self.len += 1;
+        true
+    }
+    fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 { return None; }
+        let b = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len();
+        self.len -= 1;
+        Some(b)
+    }
+}
+
+/// Raw scancodes from interrupts, for the tasklet.
+static RAW: SpinLock<Ring> = SpinLock::new(Ring::new());
+/// Scancodes for the tty (signals already taken out).
+static QUEUE: SpinLock<Ring> = SpinLock::new(Ring::new());
+
+static KBD_TASKLET: crate::tasklet::Tasklet = crate::tasklet::Tasklet::new("keyboard", keyboard_bh);
 
 /// One decoder shared by the async shell and the blocking tty read() syscall,
 /// so modifier state (shift, ctrl) stays consistent between them.
 static DECODER: crate::sync::SpinLock<Option<Keyboard<layouts::Us104Key, ScancodeSet1>>> = crate::sync::SpinLock::new(None);
-
-fn decode(sc: u8) -> Option<char> {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut guard = DECODER.lock();
-        let kb = guard.get_or_insert_with(|| {
-            // Ctrl+letter decodes to ASCII control codes (Ctrl+D = 0x04), like a terminal.
-            Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::MapLettersToUnicode)
-        });
-        match kb.add_byte(sc) {
-            Ok(Some(ev)) => match kb.process_keyevent(ev) {
-                Some(DecodedKey::Unicode(c)) => Some(c),
-                _ => None,
-            },
-            _ => None,
-        }
-    })
-}
 
 /// Decode one scancode into the bytes a Linux console would send for that key
 /// (arrows etc. as escape sequences, Backspace as DEL, Enter as CR).
@@ -74,20 +77,23 @@ fn decode_bytes(sc: u8, out: &mut alloc::vec::Vec<u8>) {
 
 /// Non-blocking: decode queued scancodes into terminal input bytes.
 pub fn read_bytes(out: &mut alloc::vec::Vec<u8>) {
-    let Ok(queue) = SCANCODE_QUEUE.try_get() else { return };
-    while let Some(sc) = queue.pop() { decode_bytes(sc, out); }
-}
-
-/// Non-blocking: decode queued scancodes until one yields a character.
-pub fn try_read_char() -> Option<char> {
-    let queue = SCANCODE_QUEUE.try_get().ok()?;
-    while let Some(sc) = queue.pop() {
-        if let Some(c) = decode(sc) { return Some(c); }
+    loop {
+        let Some(sc) = QUEUE.lock().pop() else { break };
+        decode_bytes(sc, out);
     }
-    None
 }
 
-/// Raw Ctrl tracking inside the IRQ handler, so Ctrl+C works even when no task reads input.
+/// Non-blocking: decode queued scancodes until one yields a character (tests).
+pub fn try_read_char() -> Option<char> {
+    loop {
+        let sc = QUEUE.lock().pop()?;
+        let mut b = alloc::vec::Vec::new();
+        decode_bytes(sc, &mut b);
+        if let Some(c) = core::str::from_utf8(&b).ok().and_then(|s| s.chars().next()) { return Some(c); }
+    }
+}
+
+/// Raw Ctrl tracking, so Ctrl+C works even when no task reads input.
 static CTRL_DOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// If this scancode completes Ctrl+C / Ctrl+Z / Ctrl+\, the control byte it types
@@ -105,86 +111,27 @@ pub(crate) fn ctrl_signal_byte(scancode: u8) -> Option<u8> {
 }
 
 /// One scancode-set-1 byte from any keyboard: the PS/2 interrupt, or a USB HID report
-/// translated by usb/hid.rs. Ctrl+C/Z/\\ become signals right here (so they work even when
-/// nobody reads input); everything else is queued for the tty. Returns the interrupt
-/// action. Interrupt context: no allocation, no locks.
+/// translated by usb/hid.rs. Interrupt context: queue it for the tasklet. Returns the
+/// interrupt action.
 pub fn feed_scancode(sc: u8) -> u8 {
-    use crate::interrupts::{IRQ_NONE, IRQ_SIGNALS};
-    let delivered = ctrl_signal_byte(sc).is_some_and(crate::tty::interrupt);
-    if !delivered { add_scancode(sc); }
-    if delivered { IRQ_SIGNALS } else { IRQ_NONE }
+    if !RAW.lock().push(sc) { crate::serial_println!("WARNING: scancode queue full; dropping input"); }
+    KBD_TASKLET.schedule();
+    crate::interrupts::IRQ_NONE
 }
 
-/// Called from the keyboard interrupt handler. Must not allocate or block.
-pub(crate) fn add_scancode(scancode: u8) {
-    if let Ok(queue) = SCANCODE_QUEUE.try_get() {
-        if queue.push(scancode).is_err() {
-            crate::serial_println!("WARNING: scancode queue full; dropping input");
-        } else {
-            WAKER.wake();
-            crate::tty::TTY_WQ.wake_all();
-        }
+/// Bottom half: Ctrl+C/Z/\\ become signals for the foreground group; the rest goes to
+/// the tty.
+fn keyboard_bh() {
+    let mut any = false;
+    loop {
+        let Some(sc) = RAW.lock().pop() else { break };
+        let delivered = ctrl_signal_byte(sc).is_some_and(crate::tty::interrupt);
+        if !delivered && QUEUE.lock().push(sc) { any = true; }
     }
-    // Queue not created yet: nobody is listening, so drop the key.
+    if any { crate::tty::TTY_WQ.wake_all(); }
 }
 
-/// Create the scancode queue (before enabling keyboard input).
-pub fn init() {
-    let _ = SCANCODE_QUEUE.try_init_once(|| ArrayQueue::new(256));
-}
+/// Kept for callers that set up input early; the queues are static now.
+pub fn init() {}
 
-pub fn has_scancodes() -> bool {
-    SCANCODE_QUEUE.try_get().map(|q| !q.is_empty()).unwrap_or(false)
-}
-
-/// Raw scancodes as an async stream.
-pub struct ScancodeStream { _private: () }
-
-impl ScancodeStream {
-    pub fn new() -> Self {
-        init();
-        ScancodeStream { _private: () }
-    }
-}
-
-impl Default for ScancodeStream {
-    fn default() -> Self { Self::new() }
-}
-
-impl Stream for ScancodeStream {
-    type Item = u8;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<u8>> {
-        let queue = SCANCODE_QUEUE.try_get().expect("not initialized");
-        if let Some(sc) = queue.pop() {
-            return Poll::Ready(Some(sc)); // fast path, no waker registration
-        }
-        WAKER.register(cx.waker());
-        // Re-check: a scancode may have arrived between the pop and the register.
-        match queue.pop() {
-            Some(sc) => { WAKER.take(); Poll::Ready(Some(sc)) }
-            None => Poll::Pending,
-        }
-    }
-}
-
-/// Decoded key stream (US layout).
-pub struct KeyStream {
-    scancodes: ScancodeStream,
-}
-
-impl KeyStream {
-    pub fn new() -> Self { KeyStream { scancodes: ScancodeStream::new() } }
-
-    /// Wait for the next key that produces a character.
-    pub async fn next_char(&mut self) -> char {
-        loop {
-            let sc = self.scancodes.next().await.expect("scancode stream never ends");
-            if let Some(c) = decode(sc) { return c; }
-        }
-    }
-}
-
-impl Default for KeyStream {
-    fn default() -> Self { Self::new() }
-}
+pub fn has_scancodes() -> bool { QUEUE.lock().len != 0 }

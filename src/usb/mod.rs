@@ -60,17 +60,38 @@ pub(crate) fn setup_irq(d: &Device) -> String {
     }
 }
 
+/// Interrupt-acknowledge registers of the running controllers (the handler can't take
+/// the controller locks: their owners may be enumerating with interrupts on).
+static ACK_REGS: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
+
+/// Top half: acknowledge (interrupter IP, USBSTS.EINT; needed for INTx) and hand the
+/// event ring to the workqueue.
 fn irq_handler() -> u8 {
     xhci::IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let mut action = 0;
-    // Interrupt context: never spin on a lock. If the controller is busy (enumerating),
-    // its owner is reading the event ring anyway.
-    if let Some(list) = CONTROLLERS.try_lock() {
-        for c in list.iter() {
-            if let Some(mut x) = c.try_lock() { action |= x.poll(); }
+    for &(iman, sts) in ACK_REGS.lock().iter() {
+        unsafe {
+            core::ptr::write_volatile(iman as *mut u32, core::ptr::read_volatile(iman as *const u32) | 1); // IP: RW1C
+            core::ptr::write_volatile(sts as *mut u32, 1 << 3); // EINT: RW1C
         }
     }
-    action
+    event_work().queue();
+    crate::interrupts::IRQ_NONE
+}
+
+/// Bottom half (process context): drain the event rings (HID reports become key
+/// presses here), and deal with port changes.
+fn event_work() -> &'static crate::workqueue::Work {
+    static W: spin::Once<crate::workqueue::Work> = spin::Once::new();
+    W.call_once(|| crate::workqueue::Work::new("xhci-events", service))
+}
+
+fn service() {
+    let list = CONTROLLERS.lock().clone();
+    for c in &list {
+        let mut x = c.lock();
+        x.poll();
+        if x.port_events != 0 { x.handle_port_changes(); }
+    }
 }
 
 /// Start every controller found by `handoff_all` and enumerate its devices. Returns
@@ -89,6 +110,7 @@ pub fn init() -> String {
                 Ok(x) => {
                     let c = Arc::new(SpinLockNoIrq::new(x));
                     x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().push(c.clone()));
+                    ACK_REGS.lock().push(c.lock().ack_regs());
                     c.lock().scan_ports();
                 }
                 Err(e) => crate::serial_println!("[xhci] {}: {:04x}:{:04x} not started: {}", i, d.vendor, d.device, e),
@@ -131,17 +153,13 @@ pub fn describe() -> String {
     s
 }
 
-/// Kernel task: hot-plug on root ports, and a safety net for lost interrupts.
-pub async fn run() {
-    loop {
-        crate::task::timer::sleep_ms(250).await;
-        let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
-        for c in &list {
-            // Interrupts off while we hold it: the IRQ handler only try_locks, but a
-            // keyboard report shouldn't wait out a whole enumeration either way.
-            let mut x = c.lock();
-            x.poll();
-            if x.port_events != 0 { x.handle_port_changes(); }
-        }
-    }
+/// Hot-plug on root ports, and a safety net for lost interrupts: delayed work every
+/// 250 ms.
+pub fn start_background() {
+    static WORK: spin::Once<crate::workqueue::DelayedWork> = spin::Once::new();
+    let w = WORK.call_once(|| crate::workqueue::DelayedWork::new("usb-poll", || {
+        service();
+        WORK.get().unwrap().queue(250);
+    }));
+    w.queue(250);
 }

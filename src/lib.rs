@@ -31,6 +31,7 @@ pub mod kthread;
 pub mod softirq;
 pub mod tasklet;
 pub mod timer;
+pub mod workqueue;
 pub mod ioapic;
 pub mod lapic;
 pub mod memory;
@@ -64,6 +65,7 @@ pub fn init() {
     enable_sse();
     syscall::init();
     timer::init();
+    tasklet::init();
     interrupts::init_pic(); // 8259 + PIT until init_memory switches to the APIC
     x86_64::instructions::interrupts::enable();
     time::init(); // RTC + TSC calibration (needs the timer running)

@@ -39,25 +39,31 @@
 //!
 //! IRQ-saving spinlocks (`SpinLock`), in order:
 //! 6. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one):
-//!    `net::NET_WQ`, `tty::TTY_WQ`, pipe `readq`/`writeq`, process `child_wq`, futex waiters, ...
+//!    `net::NET_WQ`, `tty::TTY_WQ`, pipe `readq`/`writeq`, process `child_wq`, futex waiters,
+//!    `workqueue::{WORK_WQ, DONE_WQ}`, `tasklet::KSOFTIRQD_WQ`, `ahci`/`nvme` `COMPLETION_WQ`, ...
 //!    Wait conditions run with no queue lock held, so they may take any lock.
 //! 7. `process::SCHED` (process table, run state). Never wake a `WaitQueue` under it.
 //! 8. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
-//!    except `TERMIOS` -> others in `set_termios`), `keyboard::DECODER`
+//!    except `TERMIOS` -> others in `set_termios`), `keyboard::{DECODER, RAW, QUEUE}` (the
+//!    xHCI event work holds its `Xhci` (5) while feeding `RAW`)
 //! 9. `vga::WRITER` -> `fbcon::FB`
 //! 10. `serial::SERIAL1` -> `klog::RING`
 //! 11. `memory::MEMORY` -> heap `allocator::ALLOCATOR` -> `frame::BUDDY`, `vmm::{VMALLOC, IOREMAP}`
 //!     (MEMORY's users allocate; heap growth takes the frame allocator and vmalloc)
 //! 12. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
 //!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `nvme::CONTROLLERS`,
-//!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS}`, `fs::EXEC_CACHE`, `hw::SKIPPED`,
+//!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS, ACK_REGS}`, `fs::EXEC_CACHE`, `hw::SKIPPED`,
+//!     `workqueue::Q` (queue, item state and flush sequence numbers; wakes happen after
+//!     it is dropped), `tasklet::LIST`,
 //!     `time::TSC_SOURCE`, `timer::BASE` (the timer heap; callbacks run without it, so a
 //!     callback may take any lock a softirq may), `futex::TABLE` (reads the user word while held, which
 //!     never faults: the page was checked just before), the internal state locks of `Semaphore`/`RwLock`/`Completion`
 //!
 //! Softirqs (timer callbacks, tasklets) run with no spinlock held by the code they
 //! interrupted (they are deferred while `preempt_count` is non-zero), so they are
-//! ordered like process context, minus anything that sleeps.
+//! ordered like process context, minus anything that sleeps. The NET tasklet only
+//! `try_lock`s `net::NET`. Work items run in kworker threads with nothing held, like
+//! any task, and may sleep.
 //!
 //! Any lock may be held while calling the heap allocator (`ALLOCATOR` and below are leaves
 //! with respect to everything above them), and `serial_println!` may be used under any

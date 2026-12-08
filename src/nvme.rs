@@ -71,7 +71,12 @@ pub static IRQS: AtomicU64 = AtomicU64::new(0);
 pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
 pub static BOUNCED: AtomicU64 = AtomicU64::new(0);
 
-fn irq_handler() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); crate::interrupts::IRQ_NONE }
+/// Top half: MSI-X needs no acknowledgement; the bottom half wakes the waiters.
+fn irq_handler() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); COMPLETION_TASKLET.schedule(); crate::interrupts::IRQ_NONE }
+
+/// Tasks waiting for a command completion sleep here.
+static COMPLETION_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
+static COMPLETION_TASKLET: crate::tasklet::Tasklet = crate::tasklet::Tasklet::new("nvme", || { COMPLETION_WQ.wake_all(); });
 
 /// A submission/completion queue pair.
 struct Queue {
@@ -143,6 +148,10 @@ impl Controller {
         let entry = |q: &Queue| (q.cq.0 + q.cq_head as u64 * 16) as *const u32;
         let ready = |q: &Queue| unsafe { read_volatile(entry(q).add(3)) } >> 16 & 1 == q.phase as u32;
         let end = crate::time::tsc_deadline_ms(timeout_ms);
+        // With interrupts (MSI-X) and a task that may sleep: sleep until the bottom half
+        // wakes us (re-checking every 10 ms in case an interrupt is lost). Otherwise halt
+        // between interrupts if they're on, or poll.
+        let block = self.msix && crate::process::can_sleep();
         let sleep = self.msix && x86_64::instructions::interrupts::are_enabled();
         loop {
             if ready(q) { break; }
@@ -150,7 +159,9 @@ impl Controller {
                 serial_println!("[nvme] {}: command {:#x} on queue {} timed out (CSTS {:#x})", self.index, cmd[0] & 0xFF, q.qid, self.r32(CSTS));
                 return Err(NvmeStatus(0xFFFF));
             }
-            if sleep {
+            if block {
+                COMPLETION_WQ.wait_event_timeout(|| ready(q), 10_000_000);
+            } else if sleep {
                 x86_64::instructions::interrupts::disable();
                 if !ready(q) { x86_64::instructions::interrupts::enable_and_hlt(); } else { x86_64::instructions::interrupts::enable(); }
             } else {

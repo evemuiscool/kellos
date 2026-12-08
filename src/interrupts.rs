@@ -301,7 +301,9 @@ fn dispatch(vector: u8, frame: &InterruptStackFrame) {
     // Returning to user mode: the only place the kernel preempts.
     if from_user(frame) {
         if crate::sync::percpu::need_resched() { process::schedule(); }
-        if action & IRQ_SIGNALS != 0 { process::check_signals(); }
+        // Signals posted by the handlers or their bottom halves (^C from the keyboard
+        // tasklet, alarms from the timer softirq): default actions happen now.
+        if action & IRQ_SIGNALS != 0 || process::signal_pending() { process::check_signals(); }
     }
 }
 

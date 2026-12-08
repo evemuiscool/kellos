@@ -108,6 +108,10 @@ pub(crate) fn reaped(p: Box<Process>) {
     if let Some(i) = info { i.gone.complete_all(); }
 }
 
-pub(crate) fn init() {}
+/// With the scheduler up: start the kernel's own threads.
+pub(crate) fn init() {
+    crate::tasklet::start_ksoftirqd();
+    crate::workqueue::start_workers();
+}
 
 pub fn is_kernel_thread(p: &Process) -> bool { p.kind == Kind::Kernel && p.pid != 0 }

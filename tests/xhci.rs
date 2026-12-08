@@ -22,6 +22,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init_memory(boot_info);
     keyboard::init();
     serial_println!("[test] usb: {}", usb::init());
+    // The event ring is serviced by a work item (the interrupt only acks), so the
+    // workers, hence the scheduler, must be running.
+    rust_os::process::init();
     test_main();
     rust_os::hlt_loop();
 }
@@ -39,12 +42,14 @@ fn enumerates_keyboards_and_the_hub() {
     assert!(d.contains("route 0x00001"), "{}", d);
 }
 
-/// Wait (up to `secs`) until `f` holds, letting interrupts run.
+/// Wait (up to `secs`) until `f` holds. Sleeps between checks: the kernel isn't
+/// preemptible, so a halt loop here would keep the kworker that services the event ring
+/// from ever running.
 fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
     let end = rust_os::time::tsc_deadline_ms(secs * 1000);
     while !rust_os::time::tsc_passed(end) {
         if f() { return true; }
-        x86_64::instructions::hlt();
+        rust_os::timer::msleep(5);
     }
     f()
 }
