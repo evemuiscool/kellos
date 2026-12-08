@@ -215,8 +215,15 @@ fn signals_restart_blocking_calls() {
     // EINTR vs SA_RESTART on a pipe read and wait4, stop/continue, and 20000 pipe
     // ping-pong round trips plus a 700 KB producer/consumer stream (lost wakeups hang).
     let t0 = rust_os::time::monotonic_ns();
+    let (i0, k0) = (timer_irqs(), rust_os::task::timer::ticks());
+    let (f0, r0) = (rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed), rust_os::softirq::RUNS.load(core::sync::atomic::Ordering::Relaxed));
+    let (n0, h0) = (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed), rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed));
     let (st, out) = run("/usr/bin/restarttest", &["restarttest", "20000"], "");
-    rust_os::serial_println!("[perf] restarttest (20000 round trips + 700 KB stream): {} ms", (rust_os::time::monotonic_ns() - t0) / 1_000_000);
+    rust_os::serial_println!("[perf] restarttest (20000 round trips + 700 KB stream): {} ms, {} timer irqs, {} ticks, idle {} ms in {} halts, {} timers fired, {} softirqs",
+        (rust_os::time::monotonic_ns() - t0) / 1_000_000, timer_irqs() - i0, rust_os::task::timer::ticks() - k0,
+        (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed) - n0) / 1_000_000,
+        rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed) - h0,
+        rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed) - f0, rust_os::softirq::RUNS.load(core::sync::atomic::Ordering::Relaxed) - r0);
     assert!(out.contains("all restart tests passed"), "{}", out);
     assert_eq!(st, exited(0));
 }
@@ -227,4 +234,9 @@ fn futex_wait_wake_timeout() {
     assert!(out.contains("all futex tests passed"), "{}", out);
     assert_eq!(st, exited(0));
     assert_eq!(rust_os::futex::waiters(), 0, "futex waiters left behind");
+}
+
+fn timer_irqs() -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    rust_os::interrupts::COUNTS[rust_os::lapic::TIMER_VECTOR as usize].load(Relaxed) + rust_os::interrupts::COUNTS[0x20].load(Relaxed)
 }

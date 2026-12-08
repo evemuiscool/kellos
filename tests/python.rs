@@ -194,11 +194,17 @@ fn python_startup_time() {
     if !have_python() { return; }
     sh("python3 -c pass\nexit 0\n"); // warm the exec cache and disk blocks
     let mut best = u64::MAX;
+    let irqs = || { use core::sync::atomic::Ordering::Relaxed;
+        rust_os::interrupts::COUNTS[rust_os::lapic::TIMER_VECTOR as usize].load(Relaxed) };
+    let (n0, h0) = (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed), rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed));
+    let (i0, f0, k0) = (irqs(), rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed), rust_os::task::timer::ticks());
     for _ in 0..3 {
-        let t0 = rust_os::task::timer::uptime_ms();
+        let t0 = rust_os::time::monotonic_ns();
         let (st, out) = sh("python3 -c pass\nexit $?\n");
         assert_eq!(st, exited(0), "{}", out);
-        best = best.min(rust_os::task::timer::uptime_ms() - t0);
+        best = best.min((rust_os::time::monotonic_ns() - t0) / 1_000_000);
     }
-    serial_println!("[perf] python3 -c pass (incl. sh): best of 3 = {} ms", best);
+    serial_println!("[perf] python3 -c pass (incl. sh): best of 3 = {} ms ({} timer irqs, {} timers fired, {} ticks, idle {} ms in {} halts, for all 3)", best,
+        irqs() - i0, rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed) - f0, rust_os::task::timer::ticks() - k0,
+        (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed) - n0) / 1_000_000, rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed) - h0);
 }

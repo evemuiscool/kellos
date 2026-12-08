@@ -105,7 +105,10 @@ fn wait_ticks(n: u64) {
 fn apic_replaced_the_pic() {
     assert!(interrupts::apic_mode());
     assert!(lapic::is_enabled());
-    assert!(lapic::timer_is_periodic());
+    // The LAPIC timer drives the clock event: one-shot (or TSC-deadline) once the TSC
+    // is calibrated, with the 100 Hz tick emulated on top.
+    assert!(lapic::timer_enabled());
+    assert!(!lapic::timer_is_periodic(), "clock event should be one-shot, is {}", rust_os::timer::mode_name());
     assert_eq!(interrupts::pic_masks(), [0xFF, 0xFF], "8259 must be fully masked");
     // Keyboard (ISA IRQ 1) is routed through the I/O APIC, edge/active-high.
     let (gsi, level, low) = ioapic::resolve(IrqSource::Isa(1));

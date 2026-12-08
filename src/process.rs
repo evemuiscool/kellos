@@ -169,8 +169,6 @@ pub struct Process {
     on_rq: bool,
     /// Running on a CPU (or still switching away from it).
     on_cpu: bool,
-    /// A timed sleep ends at this `monotonic_ns` (u64::MAX: none).
-    wake_deadline: u64,
     kernel_rsp: u64,
     kstack: Option<KStack>,
     pub space: Option<AddressSpace>,
@@ -189,6 +187,8 @@ pub struct Process {
     pub umask: u32,
     /// Woken when a child exits, stops or continues (wait4).
     pub child_wq: Arc<WaitQueue>,
+    /// Ends timed sleeps (`wait_on` with a deadline); made on first use, then reused.
+    sleep_timer: Option<crate::timer::Timer>,
     /// Kernel threads: stop flag and exit notification.
     pub kthread: Option<Arc<crate::kthread::KthreadInfo>>,
 }
@@ -198,11 +198,11 @@ impl Process {
     fn new(pid: Pid, ppid: Pid, name: String, kind: Kind, fx: Box<FxArea>) -> Process {
         Process {
             pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false,
-            wake_deadline: u64::MAX, kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
+            kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
             fds: Vec::new(), cwd: "/".to_string(),
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
-            start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), kthread: None,
+            start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
@@ -246,31 +246,17 @@ pub fn procs_info() -> Vec<ProcInfo> {
     })
 }
 
-/// From the timer interrupt: charge this tick to whoever is running, and end timed
-/// sleeps whose deadline has passed.
-pub fn tick(now_ns: u64) {
+/// From the timer tick: charge it to whoever is running.
+pub fn tick() {
     let Some(mut g) = SCHED.try_lock() else { return };
     let Some(s) = g.as_mut() else { return };
     let c = this_cpu().current.load(Ordering::Relaxed);
-    if let Some(p) = s.procs.get_mut(&c) { p.cpu_ticks += 1; }
-    if now_ns >= s.next_deadline {
-        let mut next = u64::MAX;
-        let due: Vec<Pid> = s.procs.values().filter_map(|p| {
-            if p.wake_deadline <= now_ns { Some(p.pid) } else { next = next.min(p.wake_deadline); None }
-        }).collect();
-        s.next_deadline = next;
-        for pid in due {
-            if let Some(p) = s.procs.get_mut(&pid) { p.wake_deadline = u64::MAX; }
-            s.wake(pid);
-        }
-    }
+    if let Some(p) = s.procs.get_mut(&c) { if p.kind != Kind::Idle { p.cpu_ticks += 1; } }
 }
 
 pub struct Scheduler {
     pub procs: BTreeMap<Pid, Box<Process>>,
     rq: VecDeque<Pid>,
-    /// Earliest `wake_deadline` of any task (a hint: may be early, never late).
-    next_deadline: u64,
     /// Wait queues to wake once the scheduler lock is dropped (waking a queue takes the
     /// queue's lock, which comes before this one: see sync/mod.rs).
     deferred_wakes: Vec<Arc<WaitQueue>>,
@@ -401,7 +387,7 @@ pub fn init() {
     procs.insert(ipid, Box::new(idle));
     this_cpu().current.store(0, Ordering::Relaxed);
     *SCHED.lock() = Some(Scheduler {
-        procs, rq: VecDeque::new(), next_deadline: u64::MAX, deferred_wakes: Vec::new(), kernel_l4, fx_init: fx,
+        procs, rq: VecDeque::new(), deferred_wakes: Vec::new(), kernel_l4, fx_init: fx,
     });
     crate::kthread::init();
 }
@@ -486,16 +472,22 @@ pub(crate) extern "C" fn finish_task_switch() {
 
 // ---------------- sleeping (the interface sync::waitqueue uses) ----------------
 
-/// Mark the current task sleeping (on a wait queue it has just joined).
-pub fn prepare_sleep(interruptible: bool, deadline_ns: Option<u64>) {
+/// Mark the current task sleeping (on a wait queue it has just joined). A deadline is
+/// enforced by the caller's timer (`wait_on`), not here.
+pub fn prepare_sleep(interruptible: bool) {
     let c = current_pid();
     with_sched(|s| {
-        let d = deadline_ns.unwrap_or(u64::MAX);
-        s.next_deadline = s.next_deadline.min(d);
         let p = s.procs.get_mut(&c).unwrap();
         p.state = if interruptible { State::Interruptible } else { State::Uninterruptible };
-        p.wake_deadline = d;
     });
+}
+
+/// The current task's sleep timer (wakes it when it fires).
+pub fn sleep_timer() -> crate::timer::Timer {
+    with_current(|p| {
+        let pid = p.pid;
+        p.sleep_timer.get_or_insert_with(|| crate::timer::Timer::new("sleep", move || { wake_up_process(pid); })).clone()
+    })
 }
 
 /// Give up the CPU unless something woke us since `prepare_sleep`.
@@ -505,7 +497,7 @@ pub fn sleep() {
 
 /// Back to running (after a wait).
 pub fn finish_sleep() {
-    with_current(|p| { p.state = State::Running; p.wake_deadline = u64::MAX; });
+    with_current(|p| p.state = State::Running);
 }
 
 /// Make a sleeping task runnable. Any context.
@@ -575,16 +567,25 @@ unsafe extern "C" fn idle_entry() -> ! {
     core::arch::naked_asm!("call {main}", "ud2", main = sym idle_main);
 }
 
+/// Time spent halted in idle, and how many times (stats).
+pub static IDLE_NS: AtomicU64 = AtomicU64::new(0);
+pub static IDLE_HLTS: AtomicU64 = AtomicU64::new(0);
+
 /// The idle loop: run whatever is runnable, else halt until an interrupt.
 extern "C" fn idle_main() -> ! {
     finish_task_switch();
     loop {
         interrupts::disable();
+        crate::softirq::run_pending(false); // deferred bottom halves first
         if has_runnable() {
             schedule(); // returns with interrupts still off
             continue;
         }
+        crate::timer::tick_stop(); // tickless idle: only timers and devices wake us
+        let t0 = crate::time::monotonic_ns();
         interrupts::enable_and_hlt(); // atomic `sti; hlt`: no wakeup slips in between
+        IDLE_NS.fetch_add(crate::time::monotonic_ns() - t0, Ordering::Relaxed);
+        IDLE_HLTS.fetch_add(1, Ordering::Relaxed);
     }
 }
 

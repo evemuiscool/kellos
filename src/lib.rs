@@ -28,6 +28,9 @@ pub mod interrupts;
 pub mod klog;
 pub mod futex;
 pub mod kthread;
+pub mod softirq;
+pub mod tasklet;
+pub mod timer;
 pub mod ioapic;
 pub mod lapic;
 pub mod memory;
@@ -60,6 +63,7 @@ pub fn init() {
     pat::init_cpu(); // per-CPU: APs will call it too
     enable_sse();
     syscall::init();
+    timer::init();
     interrupts::init_pic(); // 8259 + PIT until init_memory switches to the APIC
     x86_64::instructions::interrupts::enable();
     time::init(); // RTC + TSC calibration (needs the timer running)

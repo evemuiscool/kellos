@@ -231,8 +231,8 @@ pub fn init_idt() { IDT.load(); }
 /// Early boot, before memory is up: 8259 remapped to 0x20, PIT on IRQ0. `init_apic`
 /// replaces all of this.
 pub fn init_pic() {
-    set_handler(PIC_1_OFFSET, timer_tick).unwrap();
-    set_handler(lapic::TIMER_VECTOR, timer_tick).unwrap();
+    set_handler(PIC_1_OFFSET, crate::timer::interrupt).unwrap();
+    set_handler(lapic::TIMER_VECTOR, crate::timer::interrupt).unwrap();
     set_handler(lapic::ERROR_VECTOR, lapic_error).unwrap();
     init_pit();
     unsafe {
@@ -267,6 +267,7 @@ pub fn init_apic() -> Result<(), &'static str> {
         let lines = *LINES.lock();
         for (src, h) in lines.iter().flatten() { route(*src, *h)?; }
         let hz = lapic::start_timer(TICKS_PER_SEC_X10000)?;
+        crate::timer::init_oneshot();
         serial_println!("[apic] LAPIC id {} v{:#x} at {:#x}, timer {} kHz (count {}), {}",
             lapic::id(), lapic::version(), lapic::phys_base(), hz / 1000, lapic::timer_count(), ioapic::summary());
         Ok(())
@@ -278,6 +279,7 @@ fn dispatch(vector: u8, frame: &InterruptStackFrame) {
     COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
     if vector == lapic::SPURIOUS_VECTOR { return; } // no EOI for spurious interrupts
     crate::sync::percpu::irq_enter();
+    crate::timer::irq_enter_hook();
     let mut action = IRQ_NONE;
     let mut handled = false;
     for s in &HANDLERS[vector as usize] {
@@ -292,6 +294,9 @@ fn dispatch(vector: u8, frame: &InterruptStackFrame) {
     }
     eoi(vector);
     crate::sync::percpu::irq_exit_count();
+    // Bottom halves raised by the handlers run now, interrupts on, unless the
+    // interrupted code holds a spinlock or is a softirq itself.
+    crate::softirq::run_pending(false);
     if action & IRQ_RESCHEDULE != 0 { crate::sync::percpu::set_need_resched(); }
     // Returning to user mode: the only place the kernel preempts.
     if from_user(frame) {
@@ -367,18 +372,6 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: P
 }
 
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
-
-/// The 100 Hz tick (PIT IRQ0 during early boot, the LAPIC timer afterwards).
-fn timer_tick() -> u8 {
-    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::signal::tick_alarms(now);
-    process::tick(crate::time::monotonic_ns());
-    crate::task::timer::on_tick();
-    let keys = crate::usb::hid::tick(now); // USB key repeat
-    // Preemption: only user code is preempted, so kernel code never loses the CPU while
-    // holding a lock.
-    IRQ_RESCHEDULE | IRQ_SIGNALS | keys
-}
 
 fn lapic_error() -> u8 {
     serial_println!("[apic] LAPIC error, ESR {:#x}", lapic::error_status());

@@ -175,4 +175,47 @@ const PIT_COUNT: u16 = 59_659; // 50 ms
 /// This CPU's calibrated timer input clock (Hz), 0 if not started.
 pub fn timer_hz() -> u64 { TIMER_HZ[id() as usize % MAX_CPUS].load(Ordering::Relaxed) }
 pub fn timer_count() -> u32 { TIMER_COUNT[id() as usize % MAX_CPUS].load(Ordering::Relaxed) }
+/// The timer's LVT entry is unmasked and points at TIMER_VECTOR.
+pub fn timer_enabled() -> bool { read(LVT_TIMER) & (MASKED | 0xFF) == TIMER_VECTOR as u32 }
 pub fn timer_is_periodic() -> bool { read(LVT_TIMER) & (PERIODIC | MASKED) == PERIODIC }
+
+const TSC_DEADLINE_MODE: u32 = 0b10 << 17;
+const IA32_TSC_DEADLINE: u32 = 0x6E0;
+
+/// Does the CPU support TSC-deadline mode (CPUID.1:ECX[24])?
+pub fn tsc_deadline_supported() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 24) != 0
+}
+
+/// Switch this CPU's timer to TSC-deadline mode (disarmed until `arm_tsc_deadline`).
+pub fn set_tsc_deadline_mode() {
+    write(TIMER_INIT, 0);
+    write(LVT_TIMER, TSC_DEADLINE_MODE | TIMER_VECTOR as u32);
+    // The SDM asks for a fence between the LVT write and the first IA32_TSC_DEADLINE write.
+    unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
+    unsafe { x86_64::registers::model_specific::Msr::new(IA32_TSC_DEADLINE).write(0) };
+}
+
+/// Fire the timer interrupt once the TSC reaches `tsc` (0 disarms).
+pub fn arm_tsc_deadline(tsc: u64) {
+    unsafe { x86_64::registers::model_specific::Msr::new(IA32_TSC_DEADLINE).write(tsc) };
+}
+
+/// Switch this CPU's timer to one-shot mode (disarmed).
+pub fn set_oneshot_mode() {
+    write(TIMER_INIT, 0);
+    write(TIMER_DIVIDE, 0b0011); // divide by 16, as calibrated
+    write(LVT_TIMER, TIMER_VECTOR as u32);
+}
+
+/// One-shot: interrupt after `ns` nanoseconds (clamped to what the counter can hold).
+pub fn arm_oneshot_ns(ns: u64) {
+    let hz = timer_hz();
+    let count = (ns as u128 * hz as u128 / 1_000_000_000).clamp(1, u32::MAX as u128) as u32;
+    write(TIMER_INIT, count);
+}
+
+/// The longest one-shot delay the counter can hold.
+pub fn max_oneshot_ns() -> u64 {
+    match timer_hz() { 0 => 1_000_000_000, hz => (u32::MAX as u128 * 1_000_000_000 / hz as u128) as u64 }
+}

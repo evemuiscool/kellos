@@ -620,11 +620,23 @@ impl Net {
 
 /// Kernel task: keep the stack moving (ARP replies, TCP retransmissions) even when no
 /// process is inside a socket call.
+///
+/// It only needs to be quick while something time-driven is going on (a TCP timer, a
+/// packet waiting for ARP); otherwise received frames wake the
+/// tasks that wait for them, and four polls a second are plenty.
 pub async fn run() {
     loop {
         poll();
-        timer::sleep_ms(10).await;
+        timer::sleep_ms(if busy() { 10 } else { 250 }).await;
     }
+}
+
+/// Is a protocol timer running that wants polling every 10 ms? (DHCP retries in seconds: 250 ms is fine.)
+pub fn busy() -> bool {
+    let g = NET.lock();
+    let Some(n) = g.as_ref() else { return false };
+    !n.arp_wait.is_empty() || !n.loopback.is_empty()
+        || n.sockets.values().any(|s| matches!(&s.proto, Proto::Tcp(t) if t.timer_active()))
 }
 
 pub fn poll() {

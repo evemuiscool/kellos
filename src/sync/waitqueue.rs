@@ -132,13 +132,26 @@ pub fn wait_on(queues: &[&WaitQueue], opts: WaitOpts, mut cond: impl FnMut() -> 
     super::percpu::might_sleep();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let pid = process::current_pid();
+    // The deadline: the task's sleep timer wakes us (the loop then sees the time has
+    // passed). Armed only once we really go to sleep, and left armed afterwards: a
+    // timer that fires when nobody waits for it is a spurious wakeup, which every wait
+    // tolerates. So a task that keeps waiting with similar deadlines (poll() with a
+    // timeout in a loop) reuses the armed timer instead of re-arming it every time,
+    // as long as it fires no later than the deadline and not much before it.
+    let mut timer: Option<crate::timer::Timer> = None;
     let r = loop {
         // Register and mark ourselves sleeping, *then* look at the condition.
         for q in queues { q.add(token, pid); }
-        process::prepare_sleep(opts.interruptible, opts.deadline_ns);
+        process::prepare_sleep(opts.interruptible);
         if cond() { break Ok(()); }
         if opts.interruptible && process::signal_pending() { break Err(WaitError::Interrupted); }
         if passed(opts.deadline_ns) { break Err(WaitError::TimedOut); }
+        if let Some(d) = opts.deadline_ns {
+            let t = timer.get_or_insert_with(process::sleep_timer);
+            let slack = (d.saturating_sub(crate::time::monotonic_ns()) / 16).max(50_000);
+            let e = t.expires();
+            if !(t.pending() && e <= d && e.saturating_add(slack) >= d) { t.mod_timer(d); }
+        }
         process::sleep();
     };
     process::finish_sleep();

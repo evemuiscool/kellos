@@ -370,50 +370,67 @@ pub fn sys_sigsuspend(mask: Option<u64>) -> Result<u64, i64> {
     }
 }
 
-/// setitimer(ITIMER_REAL) / alarm(): SIGALRM after a delay.
+/// setitimer(ITIMER_REAL) / alarm(): SIGALRM after a delay (µs), then every
+/// `interval_us` if non-zero. Returns the previous (time left, interval) in µs.
+/// `SigState::alarm` holds (deadline, interval) in monotonic ns; one kernel timer is
+/// armed for the earliest alarm of any process.
 pub fn set_alarm(value_us: u64, interval_us: u64) -> (u64, u64) {
-    let ticks = |us: u64| if us == 0 { 0 } else { crate::task::timer::ms_to_ticks(us.div_ceil(1000)).max(1) };
-    let now = crate::task::timer::ticks();
+    let now = crate::time::monotonic_ns();
     let old = process::with_current(|p| {
         let old = p.sig.alarm;
-        p.sig.alarm = if value_us == 0 { None } else { Some((now + ticks(value_us), ticks(interval_us))) };
+        p.sig.alarm = if value_us == 0 { None } else { Some((now + value_us * 1000, interval_us * 1000)) };
         old
     });
-    if value_us != 0 { ALARMS.store(true, core::sync::atomic::Ordering::Relaxed); }
-    let to_us = |t: u64| t * 10_000_000_000 / crate::interrupts::TICKS_PER_SEC_X10000;
+    if value_us != 0 { alarm_timer().mod_timer_earlier(now + value_us * 1000); }
     match old {
-        Some((at, iv)) => (to_us(at.saturating_sub(now)), to_us(iv)),
+        Some((at, iv)) => (at.saturating_sub(now).div_ceil(1000), iv / 1000),
         None => (0, 0),
     }
 }
 
 pub fn get_alarm() -> (u64, u64) {
-    let now = crate::task::timer::ticks();
-    let to_us = |t: u64| t * 10_000_000_000 / crate::interrupts::TICKS_PER_SEC_X10000;
+    let now = crate::time::monotonic_ns();
     match process::with_current(|p| p.sig.alarm) {
-        Some((at, iv)) => (to_us(at.saturating_sub(now)), to_us(iv)),
+        Some((at, iv)) => (at.saturating_sub(now).div_ceil(1000), iv / 1000),
         None => (0, 0),
     }
 }
 
-static ALARMS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The alarm timer, and the deadline it is armed for.
+struct AlarmTimer { t: crate::timer::Timer, at: core::sync::atomic::AtomicU64 }
+impl AlarmTimer {
+    fn mod_timer_earlier(&self, at: u64) {
+        use core::sync::atomic::Ordering::*;
+        if !self.t.pending() || at < self.at.load(Relaxed) {
+            self.at.store(at, Relaxed);
+            self.t.mod_timer(at);
+        }
+    }
+}
 
-/// From the timer interrupt: fire expired alarms.
-pub fn tick_alarms(now: u64) {
-    if !ALARMS.load(core::sync::atomic::Ordering::Relaxed) { return; }
-    let mut any = false;
-    process::with_sched(|s| {
+fn alarm_timer() -> &'static AlarmTimer {
+    static T: spin::Once<AlarmTimer> = spin::Once::new();
+    T.call_once(|| AlarmTimer { t: crate::timer::Timer::new("alarms", fire_alarms), at: core::sync::atomic::AtomicU64::new(0) })
+}
+
+/// Timer callback (softirq): send SIGALRM for every expired alarm, re-arm intervals,
+/// and re-arm the timer for the next one.
+fn fire_alarms() {
+    let now = crate::time::monotonic_ns();
+    let next = process::with_sched(|s| {
         let mut due = alloc::vec::Vec::new();
+        let mut next = u64::MAX;
         for p in s.procs.values_mut() {
             if let Some((at, iv)) = p.sig.alarm {
-                any = true;
                 if now >= at {
                     p.sig.alarm = if iv > 0 { Some((now + iv, iv)) } else { None };
                     due.push(p.pid);
                 }
+                if let Some((at, _)) = p.sig.alarm { next = next.min(at); }
             }
         }
         for pid in due { s.send_signal(pid, SIGALRM); }
+        next
     });
-    if !any { ALARMS.store(false, core::sync::atomic::Ordering::Relaxed); }
+    if next != u64::MAX { alarm_timer().mod_timer_earlier(next); }
 }

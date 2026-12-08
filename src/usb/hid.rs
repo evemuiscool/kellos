@@ -102,6 +102,9 @@ static REPEAT_NEXT: AtomicU64 = AtomicU64::new(0);
 pub static REPEATS: AtomicU64 = AtomicU64::new(0);
 
 /// A keyboard went away: stop repeating whatever it held.
+/// A held key is auto-repeating (the tick must keep running).
+pub fn repeat_active() -> bool { REPEAT_KEY.load(Ordering::Relaxed) != 0 }
+
 pub fn cancel_repeat() { REPEAT_KEY.store(0, Ordering::Relaxed); }
 
 /// From the timer interrupt: repeat the held key when it's due.

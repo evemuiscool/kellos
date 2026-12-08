@@ -78,6 +78,8 @@ pub fn local_bh_enable() { this_cpu().softirq_depth.fetch_sub(1, Ordering::Relax
 pub fn irq_enter() { this_cpu().irq_depth.fetch_add(1, Ordering::Relaxed); }
 pub fn irq_exit_count() { this_cpu().irq_depth.fetch_sub(1, Ordering::Relaxed); }
 
+#[inline] pub fn softirq_pending_fast() -> bool { this_cpu().softirq_pending.load(Ordering::Relaxed) != 0 }
+
 pub fn set_need_resched() { this_cpu().need_resched.store(true, Ordering::Relaxed); }
 pub fn need_resched() -> bool { this_cpu().need_resched.load(Ordering::Relaxed) }
 

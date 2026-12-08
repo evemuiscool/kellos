@@ -51,8 +51,13 @@
 //! 12. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
 //!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `nvme::CONTROLLERS`,
 //!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS}`, `fs::EXEC_CACHE`, `hw::SKIPPED`,
-//!     `time::TSC_SOURCE`, `futex::TABLE` (reads the user word while held, which
+//!     `time::TSC_SOURCE`, `timer::BASE` (the timer heap; callbacks run without it, so a
+//!     callback may take any lock a softirq may), `futex::TABLE` (reads the user word while held, which
 //!     never faults: the page was checked just before), the internal state locks of `Semaphore`/`RwLock`/`Completion`
+//!
+//! Softirqs (timer callbacks, tasklets) run with no spinlock held by the code they
+//! interrupted (they are deferred while `preempt_count` is non-zero), so they are
+//! ordered like process context, minus anything that sleeps.
 //!
 //! Any lock may be held while calling the heap allocator (`ALLOCATOR` and below are leaves
 //! with respect to everything above them), and `serial_println!` may be used under any

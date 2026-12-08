@@ -137,6 +137,8 @@ fn httpd_wget_transfer_time() {
     assert_eq!(st, exited(0), "{}", out);
     expect(&out, &["4194304"]);
     // Time just the transfers (httpd already listening): best of 3.
+    use core::sync::atomic::Ordering::Relaxed;
+    let (n0, h0, t0) = (rust_os::process::IDLE_NS.load(Relaxed), rust_os::process::IDLE_HLTS.load(Relaxed), rust_os::time::monotonic_ns());
     let (_, out2) = ash("httpd -f -p 8082 -h /tmp &\nH=$!\nsleep 1\n\
         for i in 1 2 3; do time wget -q -O /dev/null http://127.0.0.1:8082/big; done\necho rc=$?\nkill $H\nwait\nexit 0\n");
     expect(&out2, &["rc=0", "real"]);
@@ -147,7 +149,8 @@ fn httpd_wget_transfer_time() {
         let (si, sf) = s.trim().split_once('.')?;
         Some(m.parse::<u64>().ok()? * 60_000 + si.parse::<u64>().ok()? * 1000 + sf.parse::<u64>().ok()? * 10)
     }).min().expect("no timing");
-    serial_println!("[perf] httpd -> wget 4 MiB over loopback: best of 3 = {} ms", best);
+    serial_println!("[perf] httpd -> wget 4 MiB over loopback: best of 3 = {} ms (whole script {} ms, {} ms idle in {} halts)", best,
+        (rust_os::time::monotonic_ns() - t0) / 1_000_000, (rust_os::process::IDLE_NS.load(Relaxed) - n0) / 1_000_000, rust_os::process::IDLE_HLTS.load(Relaxed) - h0);
 }
 
 #[test_case]

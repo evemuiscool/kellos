@@ -456,6 +456,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         Ok(v) => v,
         Err(e) => (-e) as u64,
     };
+    // A safe point (no locks held): bottom halves raised during the call run now.
+    if crate::sync::percpu::softirq_pending_fast() { crate::softirq::run_pending(false); }
     signal::deliver(f, ret)
 }
 

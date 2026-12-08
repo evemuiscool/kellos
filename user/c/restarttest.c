@@ -17,6 +17,10 @@ static void handle(int sig, unsigned long flags) {
 static void sleep_ms(long ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000 }; nanosleep(&t); }
 static void itimer_ms(long ms) { long v[4] = { 0, 0, ms / 1000, (ms % 1000) * 1000 }; syscall3(38, 0, v, 0); }
 
+static long now_ms(void) { struct timespec t; clock_gettime(1, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static long t_last;
+static void lap(const char *what) { long t = now_ms(); print("  ["); print(what); print(": "); print_num(t - t_last); print(" ms]\n"); t_last = t; }
+
 static int fails;
 static void check(const char *what, int ok) {
     print(ok ? "ok   " : "FAIL "); print(what); print("\n");
@@ -34,6 +38,7 @@ int main(int argc, char **argv) {
     long iters = argc > 1 ? parse_num(argv[1]) : 20000;
     int p[2]; char c = 0; long r; int st;
 
+    t_last = now_ms();
     /* 1. No SA_RESTART: the read fails with EINTR after the handler. */
     handle(14, 0);
     pipe(p);
@@ -72,6 +77,7 @@ int main(int argc, char **argv) {
     wait4(w, &st, 0, 0);
     close(p[0]); close(p[1]);
 
+    lap("signal cases");
     /* 5. Lost-wakeup stress: ping-pong, each side blocks on every round trip. */
     int a[2], b[2];
     pipe(a); pipe(b);
@@ -93,6 +99,7 @@ int main(int argc, char **argv) {
     wait4(w, &st, 0, 0);
     check("pipe ping-pong: every round trip completed", ok && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 
+    lap("ping-pong");
     /* 6. Producer/consumer streaming through a full pipe (writer and reader both block). */
     w = fork();
     if (w == 0) {
@@ -114,6 +121,7 @@ int main(int argc, char **argv) {
         got += n;
     }
     wait4(w, &st, 0, 0);
+    lap("stream");
     check("pipe producer/consumer: 700000 bytes in order", ok && got == 700000);
 
     print(fails ? "RESTART TESTS FAILED\n" : "all restart tests passed\n");

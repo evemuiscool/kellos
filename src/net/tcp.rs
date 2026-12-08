@@ -352,6 +352,11 @@ impl Tcb {
         }
     }
 
+    /// Does this connection have a timer running (retransmission, delayed ACK, TIME_WAIT)?
+    pub fn timer_active(&self) -> bool {
+        self.rto_at.is_some() || self.ack_due || self.state == State::TimeWait
+    }
+
     pub fn poll_state(&self) -> (bool, bool, bool) {
         let closed = self.state == State::Closed;
         let readable = !self.rx.is_empty() || self.peer_fin || (closed && self.state != State::SynSent);
