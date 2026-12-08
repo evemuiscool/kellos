@@ -17,6 +17,9 @@ pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 #[allow(dead_code)]
 struct Stack<const N: usize>([u8; N]);
 
+// UP-only: one GDT, TSS, double-fault stack and ring-0 stack, for the boot CPU. Each
+// CPU needs its own (the TSS's RSP0 is per CPU and a busy TSS can't be loaded twice);
+// step 4e allocates them per CPU.
 static mut DOUBLE_FAULT_STACK: Stack<{ 4096 * 5 }> = Stack([0; 4096 * 5]);
 static mut RING0_STACK: Stack<{ 4096 * 16 }> = Stack([0; 4096 * 16]);
 

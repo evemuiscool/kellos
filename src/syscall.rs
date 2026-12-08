@@ -252,6 +252,9 @@ pub struct SyscallFrame {
 }
 
 /// Top of the current process's kernel stack (updated on every context switch).
+// UP-only: the syscall entry stub switches stacks through these two globals before it
+// can touch anything per-CPU. With several CPUs they must live in a per-CPU area
+// reached through GS (swapgs on entry), step 4e.
 static mut KERNEL_STACK_TOP: u64 = 0;
 static mut USER_RSP_SCRATCH: u64 = 0;
 
