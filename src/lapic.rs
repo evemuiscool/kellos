@@ -124,13 +124,32 @@ pub fn error_status() -> u32 { write(ESR, 0); read(ESR) }
 /// doesn't skew it), then start it in periodic mode at `ticks_per_sec_x10000 / 10000` Hz
 /// on `TIMER_VECTOR`.
 pub fn start_timer(ticks_per_sec_x10000: u64) -> Result<u64, &'static str> {
-    use x86_64::instructions::port::Port;
-    const PIT_HZ: u64 = 1_193_182;
-    const PIT_COUNT: u16 = 59_659; // 50 ms
     let me = id() as usize % MAX_CPUS;
     write(TIMER_DIVIDE, 0b0011); // divide by 16
     write(LVT_TIMER, MASKED | TIMER_VECTOR as u32); // one-shot, masked
-    let elapsed = unsafe {
+    let elapsed = if crate::time::pit_present() {
+        measure_with_pit2()?
+    } else {
+        // No PIT: count against the TSC (calibrated by then: PIT, PM timer or CPUID).
+        write(TIMER_INIT, u32::MAX);
+        crate::time::delay_ms(50);
+        u32::MAX - read(TIMER_CURRENT)
+    };
+    write(TIMER_INIT, 0);
+    let hz = if crate::time::pit_present() { elapsed as u64 * PIT_HZ / PIT_COUNT as u64 } else { elapsed as u64 * 20 };
+    let count = (hz * 10_000 / ticks_per_sec_x10000).max(1);
+    if count > u32::MAX as u64 { return Err("LAPIC timer period too long"); }
+    TIMER_HZ[me].store(hz, Ordering::Relaxed);
+    TIMER_COUNT[me].store(count as u32, Ordering::Relaxed);
+    write(LVT_TIMER, PERIODIC | TIMER_VECTOR as u32);
+    write(TIMER_INIT, count as u32);
+    Ok(hz)
+}
+
+/// Count LAPIC timer ticks over 50 ms of PIT channel 2 (polled).
+fn measure_with_pit2() -> Result<u32, &'static str> {
+    use x86_64::instructions::port::Port;
+    unsafe {
         let mut p61 = Port::<u8>::new(0x61);
         let gate = p61.read() & !0x03; // speaker off, gate low
         p61.write(gate);
@@ -146,18 +165,12 @@ pub fn start_timer(ticks_per_sec_x10000: u64) -> Result<u64, &'static str> {
         }
         let e = u32::MAX - read(TIMER_CURRENT);
         p61.write(gate);
-        e
-    };
-    write(TIMER_INIT, 0);
-    let hz = elapsed as u64 * PIT_HZ / PIT_COUNT as u64;
-    let count = (hz * 10_000 / ticks_per_sec_x10000).max(1);
-    if count > u32::MAX as u64 { return Err("LAPIC timer period too long"); }
-    TIMER_HZ[me].store(hz, Ordering::Relaxed);
-    TIMER_COUNT[me].store(count as u32, Ordering::Relaxed);
-    write(LVT_TIMER, PERIODIC | TIMER_VECTOR as u32);
-    write(TIMER_INIT, count as u32);
-    Ok(hz)
+        Ok(e)
+    }
 }
+
+const PIT_HZ: u64 = 1_193_182;
+const PIT_COUNT: u16 = 59_659; // 50 ms
 
 /// This CPU's calibrated timer input clock (Hz), 0 if not started.
 pub fn timer_hz() -> u64 { TIMER_HZ[id() as usize % MAX_CPUS].load(Ordering::Relaxed) }

@@ -3,7 +3,7 @@
 //! sending within the peer's window, go-back-N retransmission with exponential
 //! backoff, and both close directions. No SACK, no congestion control
 //! beyond the peer's window: plenty for a NATed virtual network.
-use super::{checksum, Ip, OUR_IP, PROTO_TCP};
+use super::{checksum, local_ip, Ip, PROTO_TCP};
 use crate::syscall::errno::*;
 use crate::task::timer;
 use alloc::collections::VecDeque;
@@ -68,7 +68,7 @@ pub fn build(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, da
     if syn { t.extend_from_slice(&[2, 4]); t.extend_from_slice(&(MSS as u16).to_be_bytes()); }
     t.extend_from_slice(data);
     let len = (t.len() as u16).to_be_bytes();
-    let c = checksum(&[&OUR_IP, &dst, &[0, PROTO_TCP], &len, &t]);
+    let c = checksum(&[&local_ip(), &dst, &[0, PROTO_TCP], &len, &t]);
     t[16..18].copy_from_slice(&c.to_be_bytes());
     t
 }

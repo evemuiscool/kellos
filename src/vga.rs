@@ -40,6 +40,22 @@ const VGA_TEXT: u64 = 0xB8000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend { None, VgaText, Framebuffer }
+
+/// Is there a VGA text buffer at 0xB8000? A board without VGA (or without the legacy
+/// window decoded) reads 0xFF from the misc-output register and from the buffer, so
+/// write a cell, read it back and restore it.
+pub fn text_mode_present() -> bool {
+    use x86_64::instructions::port::Port;
+    if unsafe { Port::<u8>::new(0x3CC).read() } == 0xFF { return false; }
+    let p = (crate::boot::PHYS_OFFSET + VGA_TEXT + 2 * (80 * 25 - 1)) as *mut u16;
+    unsafe {
+        let old = core::ptr::read_volatile(p);
+        core::ptr::write_volatile(p, 0x1E5A);
+        let ok = core::ptr::read_volatile(p) == 0x1E5A;
+        core::ptr::write_volatile(p, old);
+        ok
+    }
+}
 /// ANSI color number -> VGA color number.
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
 

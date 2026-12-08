@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Disk images for the Part B tests (image files only; never a real block device):
+#
+#   target/test-ramdisk.img  8 MiB ext2 "ramdisk" with /hello.txt     (tests/ramdisk.rs)
+#   target/test-gpt.img      64 MiB GPT disk: partition 1 "RUSTOS" (ext2, /marker.txt),
+#                            partition 2 "OTHER" (ext2 too: must NOT be mounted)
+#   target/test-nvme.img     32 MiB of zeros, NVMe scratch disk (512-byte sectors)
+#   target/test-nvme4k.img   16 MiB of zeros, NVMe scratch namespace (4 KiB sectors)
+#
+# The first two are made once; the scratch disks are recreated on every call.
+#   tools/mktestdisks.sh [target-dir]
+set -euo pipefail
+export PATH="$PATH:/sbin:/usr/sbin"
+T="${1:-$(cd "$(dirname "$0")/.." && pwd)/target}"
+mkdir -p "$T"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if [ ! -s "$T/test-ramdisk.img" ]; then
+  truncate -s 8M "$tmp/rd.img"
+  mkfs.ext2 -q -F -b 1024 -I 128 -O ^dir_index -L ramdisk "$tmp/rd.img" 2>/dev/null
+  echo "hello from the ramdisk" > "$tmp/hello.txt"
+  debugfs -w -R "write $tmp/hello.txt hello.txt" "$tmp/rd.img" >/dev/null 2>&1
+  mv "$tmp/rd.img" "$T/test-ramdisk.img"
+fi
+
+if [ ! -s "$T/test-gpt.img" ]; then
+  img="$tmp/gpt.img"
+  truncate -s 64M "$img"
+  sfdisk -q "$img" <<'GPT'
+label: gpt
+first-lba: 2048
+start=2048, size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="RUSTOS"
+start=34816, size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="OTHER"
+GPT
+  for p in 1 2; do
+    label=$([ $p = 1 ] && echo rustos-part || echo other-part)
+    truncate -s 16M "$tmp/p$p.img"
+    mkfs.ext2 -q -F -b 1024 -I 128 -O ^dir_index -L "$label" "$tmp/p$p.img" 2>/dev/null
+    echo "this is the $label filesystem" > "$tmp/marker.txt"
+    debugfs -w -R "write $tmp/marker.txt marker.txt" "$tmp/p$p.img" >/dev/null 2>&1
+    start=$([ $p = 1 ] && echo 2048 || echo 34816)
+    dd if="$tmp/p$p.img" of="$img" bs=512 seek="$start" conv=notrunc status=none
+  done
+  mv "$img" "$T/test-gpt.img"
+fi
+
+rm -f "$T/test-nvme.img" "$T/test-nvme4k.img"
+truncate -s 32M "$T/test-nvme.img"
+truncate -s 16M "$T/test-nvme4k.img"

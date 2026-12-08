@@ -31,6 +31,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let ram = rust_os::init_memory(boot_info); // heap, then ACPI + APIC + PCIe
 
     fs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    keyboard::init(); // scancode queue, before any keyboard can deliver
+    println!("usb: {}", rust_os::usb::init());
     match rust_os::ext2::init() {
         Ok(desc) => println!("/disk: {}", desc),
         Err(e) => println!("/disk: not mounted ({})", e),
@@ -39,8 +41,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Ok(desc) => { println!("net: {}", desc); true }
         Err(e) => { println!("net: down ({})", e); false }
     };
+    if net_up { rust_os::net::netconsole_from_config(); }
+    println!("hardware: {}", rust_os::hw::summary());
     process::init();
-    keyboard::init();
     println!("{} MiB RAM, {} MiB kernel heap, {} programs in /bin, CPU ~{} MHz", ram >> 20,
         allocator::heap_size() >> 20, programs::PROGRAMS.len(), rust_os::time::tsc_mhz());
     serial_println!("[serial] kernel up");
@@ -53,6 +56,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     executor.spawn(Task::new("status-bar", statusbar::run()));
     executor.spawn(Task::new("init", init_supervisor()));
     if net_up { executor.spawn(Task::new("net", rust_os::net::run())); }
+    executor.spawn(Task::new("usb", rust_os::usb::run()));
     executor.run(); // pid 0: runs async tasks, otherwise idles while processes run
 }
 

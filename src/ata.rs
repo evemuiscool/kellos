@@ -231,7 +231,7 @@ impl Ata {
     }
 }
 
-impl crate::block::BlockDevice for Ata {
+impl crate::block::BlockDriver for Ata {
     fn name(&self) -> alloc::string::String {
         alloc::format!("ata{}{}", if self.io == 0x1F0 { 0 } else { 1 }, if self.slave { "s" } else { "m" })
     }
@@ -240,6 +240,8 @@ impl crate::block::BlockDevice for Ata {
         Ata::read(self, u32::try_from(lba).map_err(|_| "LBA beyond LBA28")?, buf)
     }
     fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
+        // block.rs already refuses writes to physical disks on bare metal; re-check.
+        if !crate::block::real_disk_writes_allowed() { return Err("device is read-only"); }
         Ata::write(self, u32::try_from(lba).map_err(|_| "LBA beyond LBA28")?, data)
     }
     fn model(&self) -> alloc::string::String { alloc::string::String::from_utf8_lossy(&self.model).trim().into() }

@@ -53,6 +53,7 @@ pub mod nr {
     pub const GETRUSAGE: u64 = 98;
     pub const SYSINFO: u64 = 99;
     pub const TIMES: u64 = 100;
+    pub const SYSLOG: u64 = 103;
     pub const SETUID: u64 = 105;
     pub const SETGID: u64 = 106;
     pub const SETREUID: u64 = 113;
@@ -340,6 +341,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::GETRUSAGE => sys_getrusage(a0, a1),
         nr::TIMES => sys_times(a0),
         nr::SYSINFO => sys_sysinfo(a0),
+        nr::SYSLOG => sys_syslog(a0, a1, a2),
         nr::GETTIMEOFDAY => {
             if a0 != 0 { let ns = crate::time::realtime_ns(); write_user(a0, [ns / 1_000_000_000, ns % 1_000_000_000 / 1000])?; }
             Ok(0)
@@ -1101,7 +1103,7 @@ fn sys_getsockname(fd: u64, addr: u64, lenp: u64, peer: bool) -> SysResult {
     let (ip, port) = if peer {
         crate::net::peer(id).ok_or(ENOTCONN)?
     } else {
-        (crate::net::OUR_IP, crate::net::local_port(id))
+        (crate::net::local_ip(), crate::net::local_port(id))
     };
     write_sockaddr(addr, lenp, ip, port).map(|_| 0)
 }
@@ -1345,6 +1347,19 @@ fn sys_sysinfo(buf: u64) -> SysResult {
     b[104..108].copy_from_slice(&1u32.to_le_bytes());                    // mem_unit
     user_slice_mut(buf, 112)?.copy_from_slice(&b);
     Ok(0)
+}
+
+/// syslog(2) (glibc/musl `klogctl`): read or clear the kernel log (klog.rs).
+fn sys_syslog(action: u64, buf: u64, len: u64) -> SysResult {
+    let len = (len as i64).max(0) as usize;
+    match crate::klog::syslog(action, len)? {
+        crate::klog::SyslogResult::Value(v) => Ok(v as u64),
+        crate::klog::SyslogResult::Data(d) => {
+            if d.is_empty() { return Ok(0); }
+            user_slice_mut(buf, d.len() as u64)?.copy_from_slice(&d);
+            Ok(d.len() as u64)
+        }
+    }
 }
 
 fn sys_clock_nanosleep(clock: u64, flags: u64, req: u64) -> SysResult {

@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rust_os::block::{self, BlockDevice};
+use rust_os::block::{self, BlockDevice, BlockDriver, DiskKind};
 use rust_os::{ahci, entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
@@ -29,7 +29,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 
-fn disk(name: &str) -> Arc<dyn BlockDevice> {
+fn disk(name: &str) -> Arc<BlockDevice> {
     block::devices().into_iter().find(|d| d.name() == name).unwrap_or_else(|| panic!("no {}", name))
 }
 
@@ -51,7 +51,7 @@ fn finds_both_disks_with_identify() {
 #[test_case]
 fn ext2_mounts_from_ahci() {
     let desc = rust_os::ext2::init().expect("test disk did not mount");
-    assert!(desc.contains("on ahci0p1"), "{}", desc);
+    assert!(desc.contains("on ahci0p1 (EmulatedDisk)"), "{}", desc);
 }
 
 /// A vmalloc buffer whose pages are physically scattered.
@@ -107,9 +107,9 @@ fn bounds_are_checked() {
     assert!(d.write(d.sectors(), &b[..512]).is_err());
 }
 
-/// A device that counts driver writes.
-struct Probe { ro: bool, writes: AtomicU64 }
-impl BlockDevice for Probe {
+/// A driver that counts the writes that reach it.
+struct Probe { kind: DiskKind, writes: AtomicU64 }
+impl BlockDriver for Probe {
     fn name(&self) -> String { "probe".into() }
     fn sectors(&self) -> u64 { 100 }
     fn read(&self, _: u64, _: &mut [u8]) -> Result<(), &'static str> { Ok(()) }
@@ -117,19 +117,37 @@ impl BlockDevice for Probe {
         self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-    fn read_only(&self) -> bool { self.ro }
+    fn kind(&self) -> DiskKind { self.kind }
 }
 
 #[test_case]
 fn read_only_devices_refuse_writes_in_the_block_layer() {
-    let ro: Arc<dyn BlockDevice> = Arc::new(Probe { ro: true, writes: AtomicU64::new(0) });
-    assert_eq!(ro.write(0, &[0u8; 512]), Err("device is read-only"));
-    let rw = Arc::new(Probe { ro: false, writes: AtomicU64::new(0) });
-    let rw_dyn: Arc<dyn BlockDevice> = rw.clone();
-    rw_dyn.write(0, &[0u8; 512]).unwrap();
-    assert_eq!(rw.writes.load(Ordering::Relaxed), 1);
+    use rust_os::block::SIMULATE_BARE_METAL;
     // Under QEMU (a hypervisor) real-disk drivers may write; on bare metal only with
     // the `real-disk-writes` feature.
     assert!(block::under_hypervisor());
     assert!(block::real_disk_writes_allowed());
+    let phys = Arc::new(Probe { kind: DiskKind::Physical, writes: AtomicU64::new(0) });
+    BlockDevice::new(phys.clone(), false).write(0, &[0u8; 512]).unwrap();
+    assert_eq!(phys.writes.load(Ordering::Relaxed), 1);
+    // "Bare metal": a physical disk is read-only and the driver never sees the write.
+    SIMULATE_BARE_METAL.store(true, Ordering::Relaxed);
+    assert!(!block::under_hypervisor());
+    assert_eq!(block::real_disk_writes_allowed(), cfg!(feature = "real-disk-writes"));
+    let ro = BlockDevice::new(phys.clone(), false);
+    assert!(ro.read_only());
+    let refused = block::WRITES_REFUSED.load(Ordering::Relaxed);
+    assert_eq!(ro.write(0, &[0u8; 512]), Err("device is read-only"));
+    assert_eq!(phys.writes.load(Ordering::Relaxed), 1, "the write reached the driver");
+    assert_eq!(block::WRITES_REFUSED.load(Ordering::Relaxed), refused + 1);
+    // The RAM disk stays writable; a partition inherits its disk's flag.
+    let ram = Arc::new(Probe { kind: DiskKind::Ram, writes: AtomicU64::new(0) });
+    BlockDevice::new(ram.clone(), false).write(0, &[0u8; 512]).unwrap();
+    assert_eq!(ram.writes.load(Ordering::Relaxed), 1);
+    let part = Arc::new(Probe { kind: DiskKind::Partition, writes: AtomicU64::new(0) });
+    assert!(BlockDevice::new(part.clone(), true).write(0, &[0u8; 512]).is_err());
+    // The test disk would not be mounted on bare metal (not a RAM disk or RUSTOS partition).
+    assert_eq!(rust_os::ext2::mount_source(&disk("ahci0p1")), None);
+    SIMULATE_BARE_METAL.store(false, Ordering::Relaxed);
+    assert_eq!(rust_os::ext2::mount_source(&disk("ahci0p1")), Some(rust_os::ext2::MountSource::EmulatedDisk));
 }

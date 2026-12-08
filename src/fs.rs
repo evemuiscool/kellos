@@ -117,10 +117,10 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     let has_bash = programs.iter().any(|(n, _)| *n == "bash");
     let motd: &'static [u8] = if has_bash {
         b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
-          The shell is GNU bash (BusyBox ash is /bin/sh). Python: python3. /disk is persistent.\n"
+          The shell is GNU bash (BusyBox ash is /bin/sh). Python: python3. /disk: ext2 (see /proc/mounts).\n"
     } else if busybox.is_some() {
         b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
-          The shell is BusyBox ash. rust-os's own tools are in /usr/bin; /disk is persistent.\n"
+          The shell is BusyBox ash. rust-os's own tools are in /usr/bin; /disk: ext2 (see /proc/mounts).\n"
     } else {
         b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
           Builtins: cd, pwd, exit, help.  Supports  cmd &,  cmd > file,  cmd >> file,  cmd < file,  a | b\n"
@@ -132,7 +132,12 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     add(&proc_, "meminfo", new_node(S_IFREG | 0o444, NodeKind::Proc(proc_meminfo)));
     add(&proc_, "ps", new_node(S_IFREG | 0o444, NodeKind::Proc(proc_ps)));
     add(&proc_, "net", new_node(S_IFREG | 0o444, NodeKind::Proc(proc_net)));
-    add(&etc, "resolv.conf", new_node(S_IFREG | 0o644, NodeKind::File(FileData::Static(b"nameserver 10.0.2.3\n"))));
+    // The DNS server comes from DHCP (option 6), so resolv.conf is generated.
+    add(&etc, "resolv.conf", new_node(S_IFREG | 0o444, NodeKind::Proc(etc_resolv_conf)));
+    add(&proc_, "kmsg", new_node(S_IFREG | 0o444, NodeKind::Proc(crate::klog::snapshot)));
+    add(&proc_, "partitions", new_node(S_IFREG | 0o444, NodeKind::Proc(proc_partitions)));
+    add(&proc_, "usb", new_node(S_IFREG | 0o444, NodeKind::Proc(proc_usb)));
+    add(&proc_, "hardware", new_node(S_IFREG | 0o444, NodeKind::Proc(proc_hardware)));
     add(&r, "bin", bin);
     add(&r, "etc", etc.clone());
     add(&r, "tmp", new_node(S_IFDIR | 0o777, NodeKind::Dir(BTreeMap::new())));
@@ -169,6 +174,7 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
                       ("console", Device::Tty), ("tty0", Device::Tty)] {
         add(&dev, name, new_node(S_IFCHR | 0o666, NodeKind::Dev(d)));
     }
+    add(&dev, "kmsg", new_node(S_IFCHR | 0o444, NodeKind::Proc(crate::klog::kmsg_records)));
     add(&r, "dev", dev);
     PROC_INO.store(proc_.lock().ino, Ordering::Relaxed);
     add(&r, "proc", proc_);
@@ -894,7 +900,35 @@ fn proc_loadavg() -> Vec<u8> {
 
 fn proc_mounts() -> Vec<u8> {
     let mut s = String::from("rootfs / ramfs rw 0 0\nproc /proc proc rw 0 0\n");
-    if crate::ext2::mounted() { s += "/dev/hdb /disk ext2 rw 0 0\n"; }
+    if let Some((dev, ro)) = crate::ext2::mount_info() { s += &format!("/dev/{} /disk ext2 {} 0 0\n", dev, if ro { "ro" } else { "rw" }); }
+    s.into_bytes()
+}
+
+fn proc_usb() -> Vec<u8> { crate::usb::describe().into_bytes() }
+
+fn proc_hardware() -> Vec<u8> {
+    let mut s = String::new();
+    for (what, why) in crate::hw::skipped_list() { s += &format!("skipped {}: {}\n", what, why); }
+    s += &format!("ps2 keyboard: {}\nusb: {}\ntsc: {} MHz ({})\n", if crate::ps2::present() { "yes" } else { "no" },
+        crate::usb::summary(), crate::time::tsc_mhz(), crate::time::tsc_source());
+    s.into_bytes()
+}
+
+fn etc_resolv_conf() -> Vec<u8> {
+    match crate::net::dns_server() {
+        Some(ip) => format!("nameserver {}\n", crate::net::fmt_ip(ip)).into_bytes(),
+        None => b"# no DNS server yet (waiting for DHCP)\n".to_vec(),
+    }
+}
+
+/// Block devices and partitions, like Linux's (size in KiB) plus where they came from.
+fn proc_partitions() -> Vec<u8> {
+    let mut s = String::from("major minor  #blocks  name        flags\n\n");
+    for (i, d) in crate::block::devices().iter().enumerate() {
+        s += &format!("{:>5} {:>5} {:>9}  {:<11} {}{}\n", 8, i, d.sectors() / 2, d.name(),
+            if d.read_only() { "ro" } else { "rw" },
+            d.label().map(|l| format!(" \"{}\"", l)).unwrap_or_default());
+    }
     s.into_bytes()
 }
 

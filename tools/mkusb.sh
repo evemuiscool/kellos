@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Build a bootable USB image for real hardware:
+#
+#   target/usb/rust-os-usb.img   GPT disk, one FAT EFI system partition holding
+#                                \EFI\BOOT\BOOTX64.EFI (bootloader 0.11), the kernel and
+#                                the ramdisk (a copy of disk.img: /disk on the machine)
+#
+#   tools/mkusb.sh [--netconsole IP:PORT] [--release]
+#
+# --netconsole writes /etc/netconsole.conf into the ramdisk copy (disk.img itself is
+# not touched), so the kernel log goes out as UDP once DHCP is up. On the receiving
+# machine: `nc -klu PORT` (or socat -u UDP-RECV:PORT -).
+#
+# This script only writes image files. To put the image on a stick, find the stick's
+# device with `lsblk` and copy it yourself (destroys everything on that device):
+#   sudo dd if=target/usb/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
+set -euo pipefail
+export PATH="$PATH:/sbin:/usr/sbin"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+netconsole="" profile=debug cargo_flags=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --netconsole) netconsole="$2"; shift 2 ;;
+    --release) profile=release; cargo_flags+=(--release); shift ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    *) echo "mkusb: unknown argument $1" >&2; exit 1 ;;
+  esac
+done
+if [ -n "$netconsole" ] && ! [[ "$netconsole" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]]; then
+  echo "mkusb: --netconsole wants IP:PORT, got '$netconsole'" >&2; exit 1
+fi
+
+cargo build "${cargo_flags[@]}"   # also (re)creates disk.img if it's missing (build.rs)
+kernel="$ROOT/target/x86_64-rust_os/$profile/rust-os"
+out="$ROOT/target/usb"
+mkdir -p "$out"
+
+# The ramdisk: a copy of disk.img, so the stick boots with the same /disk.
+cp disk.img "$out/ramdisk.img"
+if [ -n "$netconsole" ]; then
+  printf '%s\n' "$netconsole" > "$out/netconsole.conf"
+  # debugfs's mkdir on an existing directory corrupts nothing but fails; only make /etc
+  # when it isn't there.
+  if ! debugfs -R "stat /etc" "$out/ramdisk.img" 2>/dev/null | grep -q "Type: directory"; then
+    debugfs -w -R "mkdir /etc" "$out/ramdisk.img" >/dev/null 2>&1
+  fi
+  debugfs -w -R "rm /etc/netconsole.conf" "$out/ramdisk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "write $out/netconsole.conf /etc/netconsole.conf" "$out/ramdisk.img" >/dev/null 2>&1
+  e2fsck -fn "$out/ramdisk.img" >/dev/null 2>&1 || { echo "mkusb: ramdisk fails fsck after writing netconsole.conf" >&2; exit 1; }
+  echo "netconsole: $netconsole (in /etc/netconsole.conf on the ramdisk)"
+fi
+
+# Built from outside the kernel tree (see tools/runner.sh).
+ib="$ROOT/target/image-builder/release/image-builder"
+( cd / && cargo +nightly build -q --release --manifest-path "$ROOT/tools/image-builder/Cargo.toml" \
+    --target-dir "$ROOT/target/image-builder" )
+"$ib" "$kernel" --uefi "$out/rust-os-usb.img" --ramdisk "$out/ramdisk.img"
+rm -f "$out/netconsole.conf"
+echo
+echo "USB image: $out/rust-os-usb.img ($(du -h --apparent-size "$out/rust-os-usb.img" | cut -f1))"
+sfdisk -l "$out/rust-os-usb.img" 2>/dev/null | sed -n '/^Device/,$p'
+echo
+echo "Write it to a stick (check the device with lsblk first; this erases it):"
+echo "  sudo dd if=$out/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress"

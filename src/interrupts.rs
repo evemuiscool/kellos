@@ -12,7 +12,7 @@
 //!
 //! Vector map: 0x20..0x2F remapped 8259 (masked once the APIC is up), 0x30..0xEF
 //! allocatable (I/O APIC routes, MSI), 0xF0 LAPIC timer, 0xFE LAPIC error, 0xFF spurious.
-use crate::{acpi, gdt, hlt_loop, ioapic, lapic, println, process, serial_println, tty};
+use crate::{acpi, gdt, hlt_loop, ioapic, lapic, println, process, serial_println};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
@@ -228,8 +228,8 @@ lazy_static! {
 
 pub fn init_idt() { IDT.load(); }
 
-/// Early boot, before memory is up: 8259 remapped to 0x20, PIT on IRQ0, keyboard on
-/// IRQ1. `init_apic` replaces all of this.
+/// Early boot, before memory is up: 8259 remapped to 0x20, PIT on IRQ0. `init_apic`
+/// replaces all of this.
 pub fn init_pic() {
     set_handler(PIC_1_OFFSET, timer_tick).unwrap();
     set_handler(lapic::TIMER_VECTOR, timer_tick).unwrap();
@@ -240,7 +240,7 @@ pub fn init_pic() {
         pics.initialize();
         pics.write_masks(0b1111_1010, 0b1111_1111); // IRQ0 (PIT) + IRQ2 (cascade)
     }
-    request_irq(IrqSource::Isa(1), keyboard_irq).expect("keyboard IRQ");
+    // The keyboard (IRQ 1) is requested by ps2::init once the controller is probed.
 }
 
 /// Switch from the 8259 to the local APIC + I/O APIC: LAPIC timer as the tick, every
@@ -370,16 +370,10 @@ fn timer_tick() -> u8 {
     crate::signal::tick_alarms(now);
     process::account_tick();
     crate::task::timer::on_tick();
+    let keys = crate::usb::hid::tick(now); // USB key repeat
     // Preemption: only user code is preempted, so kernel code never loses the CPU while
     // holding a lock.
-    IRQ_RESCHEDULE | IRQ_SIGNALS
-}
-
-fn keyboard_irq() -> u8 {
-    let scancode: u8 = unsafe { Port::new(0x60).read() };
-    let delivered = crate::task::keyboard::ctrl_signal_byte(scancode).is_some_and(tty::interrupt);
-    if !delivered { crate::task::keyboard::add_scancode(scancode); }
-    if delivered { IRQ_SIGNALS } else { IRQ_NONE }
+    IRQ_RESCHEDULE | IRQ_SIGNALS | keys
 }
 
 fn lapic_error() -> u8 {

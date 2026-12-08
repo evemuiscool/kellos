@@ -1,7 +1,22 @@
 //! Wall-clock time (CMOS RTC, read once at boot) and a fine-grained monotonic clock
 //! from the CPU timestamp counter, calibrated against the PIT.
+//!
+//! Missing hardware: if the PIT never ticks (boards may omit or gate it), the TSC
+//! frequency comes from CPUID (leaf 0x15/0x16) for the moment and is measured again
+//! against the ACPI PM timer once the ACPI tables are parsed (`calibrate_late`). A
+//! missing CMOS RTC (all registers read 0xFF) leaves the wall clock at the epoch.
 use crate::interrupts::{TICKS, TICKS_PER_SEC_X10000};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static PIT_OK: AtomicBool = AtomicBool::new(false);
+static RTC_OK: AtomicBool = AtomicBool::new(false);
+/// How the TSC was calibrated (for the log).
+static TSC_SOURCE: spin::Mutex<&'static str> = spin::Mutex::new("none");
+
+/// Did the PIT tick during boot?
+pub fn pit_present() -> bool { PIT_OK.load(Ordering::Relaxed) }
+pub fn rtc_present() -> bool { RTC_OK.load(Ordering::Relaxed) }
+pub fn tsc_source() -> &'static str { *TSC_SOURCE.lock() }
 use x86_64::instructions::port::Port;
 
 static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
@@ -26,8 +41,14 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn read_rtc() -> u64 {
-    while cmos(0x0A) & 0x80 != 0 {} // wait out an update in progress
+/// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
+fn read_rtc() -> Option<u64> {
+    if cmos(0x0A) == 0xFF && cmos(0x0B) == 0xFF && cmos(0x00) == 0xFF { return None; }
+    // Wait out an update in progress (it lasts < 2 ms; bounded in case the chip is odd).
+    let raw_end = unsafe { core::arch::x86_64::_rdtsc() } + 50_000_000;
+    while cmos(0x0A) & 0x80 != 0 {
+        if unsafe { core::arch::x86_64::_rdtsc() } > raw_end { return None; }
+    }
     let (mut s, mut mi, mut h, mut d, mut mo, mut y) = (cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9));
     let b = cmos(0x0B);
     let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
@@ -35,23 +56,99 @@ fn read_rtc() -> u64 {
     h &= 0x7F;
     if b & 0x04 == 0 { s = bcd(s); mi = bcd(mi); h = bcd(h); d = bcd(d); mo = bcd(mo); y = bcd(y); }
     if b & 0x02 == 0 && pm { h = (h % 12) + 12; } // 12-hour mode
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
     let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
-    (days * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64
+    Some((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64)
 }
 
-/// Read the RTC and calibrate the TSC over 10 timer ticks (~100 ms). Needs interrupts on.
+/// TSC frequency from CPUID: leaf 0x15 (crystal ratio; ECX = crystal Hz if given) or
+/// leaf 0x16 (base frequency in MHz).
+fn tsc_hz_from_cpuid() -> Option<u64> {
+    use core::arch::x86_64::__cpuid;
+    let max = __cpuid(0).eax;
+    if max >= 0x15 {
+        let l = __cpuid(0x15);
+        if l.eax != 0 && l.ebx != 0 && l.ecx != 0 { return Some(l.ecx as u64 * l.ebx as u64 / l.eax as u64); }
+    }
+    if max >= 0x16 {
+        let mhz = __cpuid(0x16).eax & 0xFFFF;
+        if mhz != 0 { return Some(mhz as u64 * 1_000_000); }
+    }
+    None
+}
+
+/// Read the RTC and calibrate the TSC over 10 PIT ticks (~100 ms). Needs interrupts on.
+/// Neither may hang: a missing RTC or PIT is noted and worked around.
 pub fn init() {
-    BOOT_UNIX.store(read_rtc(), Ordering::Relaxed);
+    match read_rtc() {
+        Some(t) => { BOOT_UNIX.store(t, Ordering::Relaxed); RTC_OK.store(true, Ordering::Relaxed); }
+        None => crate::serial_println!("[time] no CMOS RTC answers: wall clock starts at the epoch"),
+    }
+    // Wait for a PIT tick, but not forever: ~1 s at up to 4 GHz (the TSC isn't known yet;
+    // hlt still returns on other interrupts, so count TSC cycles, not wakeups).
     let wait_tick = || {
         let t = TICKS.load(Ordering::Relaxed);
-        while TICKS.load(Ordering::Relaxed) == t { x86_64::instructions::hlt(); }
+        let give_up = unsafe { core::arch::x86_64::_rdtsc() } + 4_000_000_000;
+        while TICKS.load(Ordering::Relaxed) == t {
+            if unsafe { core::arch::x86_64::_rdtsc() } > give_up { return false; }
+            core::hint::spin_loop();
+        }
+        true
     };
-    wait_tick();
+    if wait_tick() {
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut ok = true;
+        for _ in 0..10 { ok &= wait_tick(); }
+        let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+        if ok {
+            TSC_HZ.store((t1 - t0) * TICKS_PER_SEC_X10000 / 100_000, Ordering::Relaxed);
+            TSC_BASE.store(t0, Ordering::Relaxed);
+            PIT_OK.store(true, Ordering::Relaxed);
+            *TSC_SOURCE.lock() = "PIT";
+            return;
+        }
+    }
+    // No PIT: provisional TSC rate from CPUID (or a guess) until calibrate_late.
+    let (hz, src) = match tsc_hz_from_cpuid() { Some(h) => (h, "CPUID"), None => (2_000_000_000, "guess (2 GHz)") };
+    TSC_HZ.store(hz, Ordering::Relaxed);
+    TSC_BASE.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
+    *TSC_SOURCE.lock() = src;
+    crate::serial_println!("[time] PIT is not ticking: TSC {} MHz from {} for now", hz / 1_000_000, src);
+}
+
+/// After ACPI: without a PIT, measure the TSC against the ACPI PM timer (3.579545 MHz).
+/// Also records what was skipped.
+pub fn calibrate_late() {
+    if !rtc_present() { crate::hw::skipped("cmos-rtc", "no CMOS RTC (registers read 0xFF)"); }
+    if let Some(f) = crate::acpi::get().and_then(|a| a.fadt) {
+        if f.cmos_absent() && rtc_present() { crate::serial_println!("[time] FADT says no CMOS RTC, but one answered"); }
+    }
+    if pit_present() { return; }
+    crate::hw::skipped("pit", "8254 PIT does not tick");
+    let Some(f) = crate::acpi::get().and_then(|a| a.fadt) else { return };
+    let Some(port) = f.pm_timer else { return };
+    let mask: u32 = if f.pm_timer_32bit { u32::MAX } else { 0x00FF_FFFF };
+    let rd = || unsafe { x86_64::instructions::port::Port::<u32>::new(port).read() } & mask;
+    const PM_HZ: u64 = 3_579_545;
+    let want = PM_HZ / 20; // 50 ms
+    let p0 = rd();
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-    for _ in 0..10 { wait_tick(); }
+    let give_up = t0 + 20_000_000_000;
+    let mut dp;
+    loop {
+        dp = (rd().wrapping_sub(p0) & mask) as u64;
+        if dp >= want { break; }
+        if unsafe { core::arch::x86_64::_rdtsc() } > give_up { crate::serial_println!("[time] ACPI PM timer doesn't count"); return; }
+    }
     let t1 = unsafe { core::arch::x86_64::_rdtsc() };
-    TSC_HZ.store((t1 - t0) * TICKS_PER_SEC_X10000 / 100_000, Ordering::Relaxed);
-    TSC_BASE.store(t0, Ordering::Relaxed);
+    let hz = (t1 - t0) as u128 * PM_HZ as u128 / dp as u128;
+    // Keep monotonic time continuous across the change of rate.
+    let now = monotonic_ns();
+    TSC_HZ.store(hz as u64, Ordering::Relaxed);
+    let back = (now as u128 * hz / 1_000_000_000) as u64;
+    TSC_BASE.store(t1.saturating_sub(back), Ordering::Relaxed);
+    *TSC_SOURCE.lock() = "ACPI PM timer";
+    crate::serial_println!("[time] TSC {} MHz measured against the ACPI PM timer at port {:#x}", hz / 1_000_000, port);
 }
 
 /// Nanoseconds since calibration (monotonic, sub-microsecond resolution).

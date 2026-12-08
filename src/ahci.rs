@@ -18,8 +18,8 @@
 //! with `sti; hlt` between interrupts and also checks the port, so a lost interrupt
 //! costs at most one timer tick. Without MSI it polls.
 //!
-//! Disks on real hardware are registered read-only (block.rs).
-use crate::block::{self, BlockDevice, SECTOR};
+//! Disks on real hardware are read-only (block.rs decides; the driver re-checks).
+use crate::block::{self, BlockDriver, SECTOR};
 use crate::dma::{self, BusAddr, Direction, DmaDevice};
 use crate::pci::{self, Device};
 use crate::serial_println;
@@ -407,17 +407,17 @@ impl AhciDisk {
     pub fn controller(&self) -> &Controller { &self.ctrl }
 }
 
-impl BlockDevice for AhciDisk {
+impl BlockDriver for AhciDisk {
     fn name(&self) -> String { alloc::format!("ahci{}p{}", self.ctrl.index, self.port) }
     fn sectors(&self) -> u64 { self.sectors }
     fn model(&self) -> String { self.model.clone() }
-    fn read_only(&self) -> bool { self.read_only }
     fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
         if buf.len() % SECTOR != 0 { return Err("length is not a multiple of 512"); }
         self.rw(lba, buf.as_mut_ptr(), buf.len(), false)
     }
     fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
-        if self.read_only { return Err("device is read-only"); } // never reached via `write`
+        // Second line of defence: block.rs refuses writes to read-only disks first.
+        if self.read_only { return Err("device is read-only"); }
         if data.len() % SECTOR != 0 { return Err("length is not a multiple of 512"); }
         self.rw(lba, data.as_ptr() as *mut u8, data.len(), true)?;
         self.command(ATA_FLUSH_EXT, 0, 0, core::ptr::null_mut(), 0, Direction::ToDevice)

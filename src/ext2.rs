@@ -6,7 +6,7 @@
 //! consistent so `e2fsck` is happy. Not supported (yet): hashed-directory indexes (we
 //! clear the index flag when we modify a directory, like a non-htree kernel would),
 //! symlinks, hard links via link(), journaling (that would be ext3).
-use crate::block::BlockDevice;
+use crate::block::{BlockDevice, DiskKind};
 use alloc::sync::Arc;
 use crate::syscall::errno::*;
 use alloc::collections::BTreeMap;
@@ -59,7 +59,9 @@ impl Inode {
 }
 
 pub struct Ext2 {
-    disk: Arc<dyn BlockDevice>,
+    disk: Arc<BlockDevice>,
+    /// Mounted read-only (the device refuses writes): every change fails with EROFS.
+    ro: bool,
     bs: usize,
     sb: Vec<u8>,
     gdt: Vec<u8>,
@@ -75,7 +77,7 @@ pub struct Ext2 {
 pub struct Stat { pub ino: u32, pub mode: u16, pub size: u64, pub links: u16, pub mtime: u32 }
 
 impl Ext2 {
-    pub fn mount(disk: Arc<dyn BlockDevice>) -> Result<Ext2, &'static str> {
+    pub fn mount(disk: Arc<BlockDevice>) -> Result<Ext2, &'static str> {
         let mut sb = vec![0u8; 1024];
         disk.read_checked(2, &mut sb)?; // superblock lives at byte 1024
         if rd16(&sb, 56) != 0xEF53 { return Err("no ext2 filesystem (bad magic)"); }
@@ -91,7 +93,7 @@ impl Ext2 {
         let inode_size = if rd32(&sb, 76) >= 1 { rd16(&sb, 88) as usize } else { 128 };
         let groups = (blocks_count - first_data).div_ceil(bpg);
         let mut fs = Ext2 {
-            disk, bs, sb, gdt: Vec::new(), groups, ipg, bpg, first_data, blocks_count, inode_size,
+            ro: disk.read_only(), disk, bs, sb, gdt: Vec::new(), groups, ipg, bpg, first_data, blocks_count, inode_size,
             cache: BTreeMap::new(),
         };
         let gdt_blocks = (groups as usize * 32).div_ceil(bs);
@@ -103,6 +105,8 @@ impl Ext2 {
     }
 
     pub fn block_size(&self) -> usize { self.bs }
+    pub fn read_only(&self) -> bool { self.ro }
+    fn writable(&self) -> Result<(), i64> { if self.ro { Err(EROFS) } else { Ok(()) } }
     pub fn free_blocks(&self) -> u32 { rd32(&self.sb, 12) }
     pub fn total_blocks(&self) -> u32 { self.blocks_count }
     pub fn label(&self) -> String {
@@ -124,6 +128,7 @@ impl Ext2 {
 
     /// Write-through: the disk is always up to date.
     fn write_block(&mut self, b: u32, data: &[u8]) -> Result<(), i64> {
+        self.writable()?;
         let spb = (self.bs / 512) as u32;
         self.disk.write(b as u64 * spb as u64, data).map_err(|_| EIO)?;
         self.cache.insert(b, data.to_vec());
@@ -322,6 +327,7 @@ impl Ext2 {
     }
 
     pub fn write(&mut self, ino: u32, offset: u64, data: &[u8]) -> Result<usize, i64> {
+        self.writable()?;
         let mut inode = self.read_inode(ino)?;
         let bs = self.bs as u64;
         let mut done = 0;
@@ -347,6 +353,7 @@ impl Ext2 {
     }
 
     pub fn truncate(&mut self, ino: u32) -> Result<(), i64> {
+        self.writable()?;
         let mut inode = self.read_inode(ino)?;
         self.truncate_inode(&mut inode)?;
         inode.touch();
@@ -355,6 +362,7 @@ impl Ext2 {
 
     /// Set a file's length (shrinking keeps the first `len` bytes; growing leaves a hole).
     pub fn truncate_to(&mut self, ino: u32, len: u64) -> Result<(), i64> {
+        self.writable()?;
         let size = self.read_inode(ino)?.size();
         if len == size { return Ok(()); }
         if len > size {
@@ -515,6 +523,7 @@ impl Ext2 {
     }
 
     pub fn create(&mut self, dir: u32, name: &str, perm: u16) -> Result<u32, i64> {
+        self.writable()?;
         if !self.is_dir(dir)? { return Err(ENOTDIR); }
         if self.lookup(dir, name).is_ok() { return Err(EEXIST); }
         let ino = self.alloc_bit(true, false)?;
@@ -527,6 +536,7 @@ impl Ext2 {
     }
 
     pub fn mkdir(&mut self, parent: u32, name: &str) -> Result<u32, i64> {
+        self.writable()?;
         if !self.is_dir(parent)? { return Err(ENOTDIR); }
         if self.lookup(parent, name).is_ok() { return Err(EEXIST); }
         let ino = self.alloc_bit(true, true)?;
@@ -549,6 +559,7 @@ impl Ext2 {
     }
 
     pub fn unlink(&mut self, dir: u32, name: &str) -> Result<(), i64> {
+        self.writable()?;
         let ino = self.lookup(dir, name)?;
         let mut inode = self.read_inode(ino)?;
         if inode.is_dir() { return Err(EISDIR); }
@@ -587,6 +598,7 @@ impl Ext2 {
     }
 
     pub fn rename(&mut self, od: u32, oname: &str, nd: u32, nname: &str) -> Result<(), i64> {
+        self.writable()?;
         if oname == "." || oname == ".." || nname == "." || nname == ".." { return Err(EINVAL); }
         let ino = self.lookup(od, oname)?;
         let is_dir = self.is_dir(ino)?;
@@ -619,6 +631,7 @@ impl Ext2 {
     }
 
     pub fn rmdir(&mut self, parent: u32, name: &str) -> Result<(), i64> {
+        self.writable()?;
         if name == "." || name == ".." { return Err(EINVAL); }
         let ino = self.lookup(parent, name)?;
         let mut inode = self.read_inode(ino)?;
@@ -638,29 +651,69 @@ impl Ext2 {
 
 static DISK: Once<Mutex<Ext2>> = Once::new();
 
-/// Find the data disk and mount it: the first writable block device holding an ext2
-/// filesystem (QEMU's `disk.img` / test disk: on PIIX IDE or AHCI). Read-only devices
-/// (real disks, see block.rs) are never mounted. Returns a description for the log.
+/// Where /disk may be mounted from. This is the safety rule for real hardware: the
+/// machine's own disks hold another OS, so ext2 is only ever mounted from
+///
+/// 1. the RAM disk the bootloader loaded (`ram0`), or
+/// 2. a GPT partition whose name is exactly `RUSTOS` (read-only if its disk is, which
+///    on real hardware it is unless built with `real-disk-writes`), or
+/// 3. under a hypervisor only: a whole writable disk holding ext2 (QEMU's `disk.img`
+///    and the test disk are image files). Never on bare metal.
+///
+/// Nothing else is mounted, read-write or otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MountSource { RamDisk, RustosPartition, EmulatedDisk }
+
+pub fn mount_source(d: &BlockDevice) -> Option<MountSource> {
+    match d.kind() {
+        DiskKind::Ram => Some(MountSource::RamDisk),
+        DiskKind::Partition if d.gpt_name().as_deref() == Some("RUSTOS") => Some(MountSource::RustosPartition),
+        DiskKind::Physical if crate::block::under_hypervisor() && !d.read_only() => Some(MountSource::EmulatedDisk),
+        _ => None,
+    }
+}
+
+fn has_ext2(d: &BlockDevice) -> bool {
+    let mut sb = vec![0u8; 1024];
+    d.read(2, &mut sb).is_ok() && rd16(&sb, 56) == 0xEF53
+}
+
+/// The device /disk should come from, by the rule above (first: RAM disk, then a
+/// RUSTOS partition, then an emulated whole disk).
+pub fn choose_device(devs: &[Arc<BlockDevice>]) -> Option<(Arc<BlockDevice>, MountSource)> {
+    let mut c: Vec<(MountSource, Arc<BlockDevice>)> = devs.iter()
+        .filter_map(|d| mount_source(d).map(|s| (s, d.clone())))
+        .filter(|(_, d)| has_ext2(d))
+        .collect();
+    c.sort_by_key(|(s, _)| *s);
+    c.into_iter().next().map(|(s, d)| (d, s))
+}
+
+static MOUNTED: Once<(String, bool)> = Once::new();
+
+/// Find the data disk and mount it at /disk (see `MountSource`). Returns a description
+/// for the log.
 pub fn init() -> Result<String, &'static str> {
     crate::block::probe();
-    let mut why = "no block device holds an ext2 filesystem";
-    let mut found = None;
-    for d in crate::block::devices() {
-        if d.read_only() { continue; }
-        let mut sb = vec![0u8; 1024];
-        if d.read_checked(2, &mut sb).is_err() || rd16(&sb, 56) != 0xEF53 { continue; }
-        match Ext2::mount(d.clone()) {
-            Ok(fs) => { found = Some((d, fs)); break; }
-            Err(e) => why = e,
+    let devs = crate::block::devices();
+    for d in &devs {
+        if mount_source(d).is_none() && has_ext2(d) {
+            crate::serial_println!("[ext2] not mounting {}: not the RAM disk or a RUSTOS partition", d.name());
         }
     }
-    let (disk, fs) = found.ok_or(why)?;
+    let (disk, src) = choose_device(&devs).ok_or("no RAM disk, RUSTOS partition or emulated disk holds ext2")?;
+    let fs = Ext2::mount(disk.clone())?;
     let mb = disk.sectors() * 512 >> 20;
-    let desc = alloc::format!("{} MiB ext2 \"{}\" on {}, {} KiB blocks, {} of {} blocks free",
-        mb, fs.label(), disk.name(), fs.block_size() / 1024, fs.free_blocks(), fs.total_blocks());
+    let desc = alloc::format!("{} MiB ext2 \"{}\" on {} ({:?}{}), {} KiB blocks, {} of {} blocks free",
+        mb, fs.label(), disk.name(), src, if fs.read_only() { ", read-only" } else { "" },
+        fs.block_size() / 1024, fs.free_blocks(), fs.total_blocks());
+    MOUNTED.call_once(|| (disk.name(), fs.read_only()));
     DISK.call_once(|| Mutex::new(fs));
     Ok(desc)
 }
+
+/// (device name, read-only) of /disk.
+pub fn mount_info() -> Option<(String, bool)> { MOUNTED.get().cloned() }
 
 pub fn mounted() -> bool { DISK.get().is_some() }
 

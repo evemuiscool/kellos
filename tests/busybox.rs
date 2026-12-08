@@ -107,7 +107,7 @@ df /disk | tail -n 1 | awk '{print $1, $6}'
 exit
 "#);
     expect(&out, &["/disk/bb\n/disk/bb/g\n/disk/bb/moved\n/disk/bb/moved/f", "data\ndata",
-                   "bb/\nbb/g", "Welcome to rust-os!", "No such file or directory", "/dev/hdb /disk"]);
+                   "bb/\nbb/g", "Welcome to rust-os!", "No such file or directory", "/dev/ahci0p1 /disk"]);
 }
 
 #[test_case]
@@ -136,4 +136,22 @@ fn terminal_answers_cursor_position_report() {
     tty::write(b"\x1b[5;10H\x1b[6n");
     assert_eq!(tty::available(), b"\x1b[5;10R".len());
     tty::set_termios(saved, true);
+}
+
+/// The kernel log: BusyBox dmesg reads it through syslog(2) (SYSLOG_ACTION_READ_ALL);
+/// /proc/kmsg and /dev/kmsg are the same ring as text and as kmsg records.
+#[test_case]
+fn dmesg_reads_the_kernel_log() {
+    if !have_busybox() { return; }
+    rust_os::serial_println!("kmsg-marker-8842");
+    let (st, out) = ash("dmesg | grep -c kmsg-marker-8842\ndmesg | grep -m1 -o 'ACPI rev [0-9]'\ngrep -c kmsg-marker-8842 /proc/kmsg\ngrep -m1 -o '^6,[0-9]*,[0-9]*,-;.*kmsg-marker-8842' /dev/kmsg\nexit\n");
+    assert_eq!(st, 0, "{}", out);
+    expect(&out, &["ACPI rev ", ",-;"]); // rev 2 under OVMF, 0 under SeaBIOS
+    let ones = out.lines().filter(|l| l.trim() == "1").count();
+    assert!(ones >= 2, "marker once in dmesg and once in /proc/kmsg: {}", out);
+    // Timestamps: "[    1.234567] " on every line.
+    let snap = rust_os::klog::snapshot();
+    let text = core::str::from_utf8(&snap).unwrap();
+    let line = text.lines().find(|l| l.contains("kmsg-marker-8842")).unwrap();
+    assert!(line.starts_with('[') && line.as_bytes()[13] == b']', "{}", line);
 }

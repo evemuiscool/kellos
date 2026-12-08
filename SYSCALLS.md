@@ -24,6 +24,7 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 109, 111, 121 | setpgid, getpgrp, getpgid | process groups (used for Ctrl+C job control) |
 | 24 | sched_yield | |
 | 102/104/107/108 | getuid/getgid/geteuid/getegid | always 0 (everyone is root) |
+| 103 | syslog | kernel log ring (actions 0-10: read, read-all, read-clear, clear, console level, size); used by `dmesg` |
 
 ## Files
 | # | Name | Notes |

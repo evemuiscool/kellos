@@ -63,6 +63,32 @@ pub struct McfgEntry { pub base: u64, pub segment: u16, pub start_bus: u8, pub e
 #[derive(Debug, Clone, Copy)]
 pub struct Hpet { pub address: u64, pub number: u8, pub min_tick: u16 }
 
+/// The parts of the FADT ("FACP") the kernel uses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fadt {
+    pub revision: u8,
+    /// IAPC_BOOT_ARCH (valid from FADT revision 2; 0 before that).
+    pub boot_arch: u16,
+    pub flags: u32,
+    /// ACPI PM timer: I/O port, and whether it counts 32 bits (else 24).
+    pub pm_timer: Option<u16>,
+    pub pm_timer_32bit: bool,
+}
+
+pub const BOOT_ARCH_LEGACY_DEVICES: u16 = 1 << 0;
+pub const BOOT_ARCH_8042: u16 = 1 << 1;
+pub const BOOT_ARCH_VGA_NOT_PRESENT: u16 = 1 << 2;
+pub const BOOT_ARCH_MSI_NOT_SUPPORTED: u16 = 1 << 3;
+pub const BOOT_ARCH_CMOS_RTC_NOT_PRESENT: u16 = 1 << 5;
+
+impl Fadt {
+    /// Does the firmware say an 8042 (PS/2 controller) exists? Pre-2.0 FADTs have no
+    /// IAPC_BOOT_ARCH: assume the PC default (yes) and let the probe decide.
+    pub fn has_8042(&self) -> bool { self.revision < 2 || self.boot_arch & BOOT_ARCH_8042 != 0 }
+    pub fn vga_absent(&self) -> bool { self.revision >= 2 && self.boot_arch & BOOT_ARCH_VGA_NOT_PRESENT != 0 }
+    pub fn cmos_absent(&self) -> bool { self.revision >= 2 && self.boot_arch & BOOT_ARCH_CMOS_RTC_NOT_PRESENT != 0 }
+}
+
 #[derive(Debug, Clone)]
 pub struct Acpi {
     pub rsdp_address: u64,
@@ -76,6 +102,7 @@ pub struct Acpi {
     pub madt: Option<Madt>,
     pub mcfg: Vec<McfgEntry>,
     pub hpet: Option<Hpet>,
+    pub fadt: Option<Fadt>,
 }
 
 static ACPI: Once<Acpi> = Once::new();
@@ -184,6 +211,22 @@ fn parse_hpet(t: &[u8]) -> Option<Hpet> {
     Some(Hpet { address: u64_at(t, 44), number: t[52], min_tick: u16_at(t, 53) })
 }
 
+fn parse_fadt(t: &[u8]) -> Fadt {
+    let revision = t[8];
+    let g = |o: usize| if t.len() >= o + 4 { u32_at(t, o) } else { 0 };
+    let boot_arch = if revision >= 2 && t.len() >= 111 { u16_at(t, 109) } else { 0 };
+    let flags = g(112);
+    // PM timer: X_PM_TMR_BLK (generic address at 208, ACPI 2.0+) if it is in I/O space,
+    // else the 32-bit PM_TMR_BLK port at 76 (with PM_TMR_LEN at 91 == 4).
+    let mut pm_timer = None;
+    if t.len() >= 220 && t[208] == 1 && u64_at(t, 212) != 0 && u64_at(t, 212) <= 0xFFFF {
+        pm_timer = Some(u64_at(t, 212) as u16);
+    } else if t.len() >= 92 && g(76) != 0 && g(76) <= 0xFFFF && t[91] == 4 {
+        pm_timer = Some(g(76) as u16);
+    }
+    Fadt { revision, boot_arch, flags, pm_timer, pm_timer_32bit: flags & (1 << 8) != 0 }
+}
+
 /// Parse the tables reachable from `rsdp` (found by scanning if `None`).
 pub fn parse(rsdp: Option<u64>) -> Result<Acpi, &'static str> {
     let rsdp_address = match rsdp {
@@ -200,7 +243,7 @@ pub fn parse(rsdp: Option<u64>) -> Result<Acpi, &'static str> {
     let root = sdt(root_address)?;
     if &root[0..4] != if xsdt { b"XSDT" } else { b"RSDT" } { return Err("root table has the wrong signature"); }
     let width = if xsdt { 8 } else { 4 };
-    let mut acpi = Acpi { rsdp_address, revision, oem_id, root_address, xsdt, tables: Vec::new(), madt: None, mcfg: Vec::new(), hpet: None };
+    let mut acpi = Acpi { rsdp_address, revision, oem_id, root_address, xsdt, tables: Vec::new(), madt: None, mcfg: Vec::new(), hpet: None, fadt: None };
     for o in (36..root.len()).step_by(width).take_while(|o| o + width <= root.len()) {
         let addr = if xsdt { u64_at(root, o) } else { u32_at(root, o) as u64 };
         let Ok(t) = sdt(addr) else { continue }; // skip tables that fail validation
@@ -210,6 +253,7 @@ pub fn parse(rsdp: Option<u64>) -> Result<Acpi, &'static str> {
             b"APIC" => acpi.madt = Some(parse_madt(t)),
             b"MCFG" => acpi.mcfg = parse_mcfg(t),
             b"HPET" => acpi.hpet = parse_hpet(t),
+            b"FACP" => acpi.fadt = Some(parse_fadt(t)),
             _ => {}
         }
     }
@@ -241,6 +285,12 @@ impl Acpi {
             None => s.push_str("; no MCFG"),
         }
         if let Some(h) = &self.hpet { let _ = write!(s, "; HPET {:#x}", h.address); }
+        if let Some(f) = &self.fadt {
+            let _ = write!(s, "; FADT rev {} boot_arch {:#x} (8042 {}, VGA {}, CMOS {}), PM timer {}", f.revision, f.boot_arch,
+                if f.has_8042() { "yes" } else { "no" }, if f.vga_absent() { "no" } else { "yes" },
+                if f.cmos_absent() { "no" } else { "yes" },
+                f.pm_timer.map(|p| alloc::format!("{:#x}{}", p, if f.pm_timer_32bit { "/32" } else { "/24" })).unwrap_or_else(|| "none".into()));
+        }
         s
     }
 

@@ -1,13 +1,20 @@
 //! A small TCP/IP stack: Ethernet, ARP, IPv4, ICMP (echo + Linux-style ping sockets),
-//! UDP and a minimal TCP client, on top of the e1000 driver.
+//! UDP and TCP, on top of any `NetDevice` (e1000, igb).
 //!
-//! Configuration is static and matches QEMU's user-mode network ("slirp"):
-//! we are 10.0.2.15/24, the gateway (and NAT to the real internet) is 10.0.2.2, and
-//! 10.0.2.3 is a DNS forwarder. Name resolution happens in user space (UDP to port 53).
+//! The interface is configured by DHCP (dhcp.rs): address, netmask, gateway and DNS
+//! server (exported as /etc/resolv.conf; name resolution happens in user space). Until
+//! the first ACK the interface has no address. Loopback (127/8) is normalised to the
+//! configured address (127.0.0.1 while there is none), so it uses the same checksums
+//! and socket matching as everything else.
+//!
+//! Netconsole: kernel log lines (klog.rs) go out as UDP datagrams to a collector set at
+//! build time (`RUSTOS_NETCONSOLE=ip:port cargo build`) or in `/disk/etc/netconsole.conf`.
 //!
 //! Packets are processed by whoever calls `poll()`: a kernel task every timer tick, and
 //! any process inside a socket system call.
+pub mod dhcp;
 pub mod e1000;
+pub mod igb;
 mod tcp;
 
 use crate::syscall::errno::*;
@@ -17,14 +24,59 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 pub use tcp::Tcb;
 
 pub type Ip = [u8; 4];
-pub const OUR_IP: Ip = [10, 0, 2, 15];
-pub const GATEWAY: Ip = [10, 0, 2, 2];
-pub const NETMASK: Ip = [255, 255, 255, 0];
+
+/// A network card driver.
+pub trait NetDevice: Send {
+    fn name(&self) -> String;
+    fn mac(&self) -> [u8; 6];
+    fn link_up(&self) -> bool;
+    /// How it interrupts (for the log).
+    fn irq_desc(&self) -> String;
+    /// Queue one Ethernet frame; false if the ring is full.
+    fn send(&mut self, frame: &[u8]) -> bool;
+    /// Next received frame, if any.
+    fn recv(&mut self) -> Option<Vec<u8>>;
+    /// Called every poll: Some(new state) when the link went up or down.
+    fn poll_link(&mut self) -> Option<bool> { None }
+}
+
+/// Address of a byte whose bit 0 is set once the NIC has filled the next receive
+/// descriptor (its DD bit), so the scheduler can see incoming packets without a lock.
+pub(crate) static RX_DD: AtomicU64 = AtomicU64::new(0);
+
+/// Interface configuration from DHCP (0.0.0.0 = none yet). Atomics, so loopback
+/// normalisation and checksums can read it without the stack lock.
+static CFG_IP: AtomicU32 = AtomicU32::new(0);
+static CFG_MASK: AtomicU32 = AtomicU32::new(0);
+static CFG_GW: AtomicU32 = AtomicU32::new(0);
+static CFG_DNS: AtomicU32 = AtomicU32::new(0);
+
+fn load(a: &AtomicU32) -> Ip { a.load(Ordering::Relaxed).to_be_bytes() }
+
+/// The configured address, 0.0.0.0 before DHCP has bound.
+pub fn our_ip() -> Ip { load(&CFG_IP) }
+pub fn netmask() -> Ip { load(&CFG_MASK) }
+pub fn gateway() -> Ip { load(&CFG_GW) }
+pub fn configured() -> bool { our_ip() != [0; 4] }
+/// The DNS server DHCP gave us (option 6).
+pub fn dns_server() -> Option<Ip> { Some(load(&CFG_DNS)).filter(|ip| *ip != [0; 4]) }
+/// The address our own packets carry: the configured one, or 127.0.0.1 before that
+/// (so loopback works without a network).
+pub fn local_ip() -> Ip { if configured() { our_ip() } else { [127, 0, 0, 1] } }
+
+pub(crate) fn set_config(l: Option<dhcp::Lease>) {
+    let l = l.unwrap_or_default();
+    CFG_MASK.store(u32::from_be_bytes(l.mask), Ordering::Relaxed);
+    CFG_GW.store(u32::from_be_bytes(l.router), Ordering::Relaxed);
+    CFG_DNS.store(u32::from_be_bytes(l.dns), Ordering::Relaxed);
+    CFG_IP.store(u32::from_be_bytes(l.ip), Ordering::Relaxed);
+    bump();
+}
 
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
@@ -37,7 +89,13 @@ pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
 fn bump() { GEN.fetch_add(1, Ordering::Relaxed); }
 
 /// Something a blocked process is waiting for might have happened.
-pub fn maybe_ready(gen: u64) -> bool { generation() != gen || e1000::rx_pending() }
+pub fn maybe_ready(gen: u64) -> bool { generation() != gen || rx_pending() }
+
+/// The NIC has a received frame waiting (lock-free; see `RX_DD`).
+pub fn rx_pending() -> bool {
+    let a = RX_DD.load(Ordering::Relaxed);
+    a != 0 && unsafe { core::ptr::read_volatile(a as *const u8) } & 1 != 0
+}
 
 pub enum Proto { Icmp, Udp, Tcp(Tcb) }
 
@@ -61,7 +119,12 @@ pub struct Socket {
 pub struct Stats { pub rx: u64, pub tx: u64, pub rx_dropped: u64, pub arp_q: u64 }
 
 pub struct Net {
-    nic: e1000::E1000,
+    nic: alloc::boxed::Box<dyn NetDevice>,
+    pub dhcp: dhcp::Dhcp,
+    /// Netconsole collector, and how much of the kernel log has been sent.
+    pub netconsole: Option<(Ip, u16)>,
+    nc_cursor: u64,
+    pub nc_sent: u64,
     pub mac: [u8; 6],
     arp: BTreeMap<Ip, [u8; 6]>,
     /// IP packets waiting for an ARP reply: (next hop, packet, queued at tick).
@@ -131,7 +194,7 @@ impl Net {
         let mut p = Vec::with_capacity(28);
         p.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]); // Ethernet/IPv4, request
         p.extend_from_slice(&self.mac);
-        p.extend_from_slice(&OUR_IP);
+        p.extend_from_slice(&our_ip()); // 0.0.0.0 before DHCP: an ARP probe
         p.extend_from_slice(&[0; 6]);
         p.extend_from_slice(&ip);
         self.send_frame([0xFF; 6], 0x0806, &p);
@@ -143,13 +206,13 @@ impl Net {
         let smac: [u8; 6] = p[8..14].try_into().unwrap();
         let sip: Ip = p[14..18].try_into().unwrap();
         let tip: Ip = p[24..28].try_into().unwrap();
-        if tip != OUR_IP { return; }
+        if !configured() || tip != our_ip() { return; }
         self.arp.insert(sip, smac);
         if op == 1 {
             let mut r = Vec::with_capacity(28);
             r.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]); // reply
             r.extend_from_slice(&self.mac);
-            r.extend_from_slice(&OUR_IP);
+            r.extend_from_slice(&our_ip());
             r.extend_from_slice(&smac);
             r.extend_from_slice(&sip);
             self.send_frame(smac, 0x0806, &r);
@@ -162,7 +225,9 @@ impl Net {
 
     // ---------------- IPv4 ----------------
 
-    pub fn send_ip(&mut self, dst: Ip, proto: u8, payload: &[u8]) {
+    pub fn send_ip(&mut self, dst: Ip, proto: u8, payload: &[u8]) { self.send_ip_from(local_ip(), dst, proto, payload) }
+
+    pub fn send_ip_from(&mut self, src: Ip, dst: Ip, proto: u8, payload: &[u8]) {
         self.ip_id = self.ip_id.wrapping_add(1);
         let total = 20 + payload.len();
         let mut p = Vec::with_capacity(total);
@@ -170,19 +235,22 @@ impl Net {
         p.extend_from_slice(&(total as u16).to_be_bytes());
         p.extend_from_slice(&self.ip_id.to_be_bytes());
         p.extend_from_slice(&[0x40, 0, 64, proto, 0, 0]); // don't fragment, TTL 64
-        p.extend_from_slice(&OUR_IP);
+        p.extend_from_slice(&src);
         p.extend_from_slice(&dst);
         let c = checksum(&[&p[..20]]);
         p[10..12].copy_from_slice(&c.to_be_bytes());
         p.extend_from_slice(payload);
 
-        if dst == OUR_IP {
+        if dst == local_ip() || dst[0] == 127 {
             self.loopback.push_back(p);
             return;
         }
-        let local = (0..4).all(|i| dst[i] & NETMASK[i] == OUR_IP[i] & NETMASK[i]);
-        let hop = if dst == [255; 4] { dst } else if local { dst } else { GATEWAY };
-        if hop == [255; 4] { return self.send_frame([0xFF; 6], 0x0800, &p); }
+        if dst == [255; 4] || (configured() && dst == broadcast_addr()) { return self.send_frame([0xFF; 6], 0x0800, &p); }
+        if !configured() { self.stats.rx_dropped += 1; return; } // no address, no route
+        let (ip, mask) = (our_ip(), netmask());
+        let local = (0..4).all(|i| dst[i] & mask[i] == ip[i] & mask[i]);
+        let hop = if local { dst } else { gateway() };
+        if hop == [0; 4] { return; } // off-link and no router
         match self.arp.get(&hop) {
             Some(&mac) => self.send_frame(mac, 0x0800, &p),
             None => {
@@ -193,20 +261,24 @@ impl Net {
         }
     }
 
-    fn handle_ip(&mut self, p: &[u8]) {
+    fn handle_ip(&mut self, p: &[u8], from_loopback: bool) {
         if p.len() < 20 || p[0] >> 4 != 4 { return; }
         let ihl = (p[0] & 0x0F) as usize * 4;
         let total = be16(p, 2) as usize;
         if total > p.len() || ihl < 20 || total < ihl { return; }
         if be16(p, 6) & 0x3FFF != 0 { self.stats.rx_dropped += 1; return; } // fragments: unsupported
         let dst: Ip = p[16..20].try_into().unwrap();
-        if dst != OUR_IP && dst != [255; 4] { return; }
+        let for_us = dst == local_ip() || dst == [255; 4] || (configured() && dst == broadcast_addr())
+            || (from_loopback && dst[0] == 127)
+            // Before DHCP has bound, a server may unicast its OFFER/ACK to the new address.
+            || (!configured() && p[9] == PROTO_UDP);
+        if !for_us { return; }
         let src: Ip = p[12..16].try_into().unwrap();
         let body = &p[ihl..total];
         match p[9] {
             PROTO_ICMP => self.handle_icmp(src, body),
-            PROTO_UDP => self.handle_udp(src, body),
-            PROTO_TCP => self.handle_tcp(src, body),
+            PROTO_UDP => self.handle_udp(src, dst, body),
+            PROTO_TCP => self.handle_tcp(src, dst, body),
             _ => {}
         }
     }
@@ -238,10 +310,20 @@ impl Net {
 
     // ---------------- UDP ----------------
 
-    fn handle_udp(&mut self, src: Ip, u: &[u8]) {
+    fn handle_udp(&mut self, src: Ip, dst: Ip, u: &[u8]) {
         if u.len() < 8 { return; }
         let (sport, dport, len) = (be16(u, 0), be16(u, 2), be16(u, 4) as usize);
         if len < 8 || len > u.len() { return; }
+        if be16(u, 6) != 0 && checksum(&[&src, &dst, &[0, PROTO_UDP], &(len as u16).to_be_bytes(), &u[..len]]) != 0 {
+            self.stats.rx_dropped += 1;
+            return;
+        }
+        if dport == dhcp::CLIENT_PORT && sport == dhcp::SERVER_PORT {
+            let msg = u[8..len].to_vec();
+            dhcp::Dhcp::input(self, &msg);
+            if self.dhcp.state == dhcp::State::Bound { let r = gateway(); if r != [0; 4] { self.arp_request(r); } }
+            return;
+        }
         if let Some(s) = self.sockets.values_mut().find(|s| matches!(s.proto, Proto::Udp) && s.local_port == dport) {
             if let Some((rip, rport)) = s.remote {
                 if rip != src || rport != sport { return; } // connected: only from the peer
@@ -250,7 +332,12 @@ impl Net {
         }
     }
 
-    pub fn send_udp(&mut self, sport: u16, dst: Ip, dport: u16, data: &[u8]) {
+    pub fn send_udp(&mut self, sport: u16, dst: Ip, dport: u16, data: &[u8]) { self.send_udp_src(local_ip(), sport, dst, dport, data) }
+
+    /// From our configured address (0.0.0.0 before DHCP has bound: DHCP itself).
+    pub fn send_udp_from(&mut self, sport: u16, dst: Ip, dport: u16, data: &[u8]) { self.send_udp_src(our_ip(), sport, dst, dport, data) }
+
+    fn send_udp_src(&mut self, src: Ip, sport: u16, dst: Ip, dport: u16, data: &[u8]) {
         let len = 8 + data.len();
         let mut u = Vec::with_capacity(len);
         u.extend_from_slice(&sport.to_be_bytes());
@@ -258,17 +345,17 @@ impl Net {
         u.extend_from_slice(&(len as u16).to_be_bytes());
         u.extend_from_slice(&[0, 0]);
         u.extend_from_slice(data);
-        let c = checksum(&[&OUR_IP, &dst, &[0, PROTO_UDP], &(len as u16).to_be_bytes(), &u]);
+        let c = checksum(&[&src, &dst, &[0, PROTO_UDP], &(len as u16).to_be_bytes(), &u]);
         u[6..8].copy_from_slice(&(if c == 0 { 0xFFFF } else { c }).to_be_bytes());
-        self.send_ip(dst, PROTO_UDP, &u);
+        self.send_ip_from(src, dst, PROTO_UDP, &u);
     }
 
     // ---------------- TCP ----------------
 
-    fn handle_tcp(&mut self, src: Ip, t: &[u8]) {
+    fn handle_tcp(&mut self, src: Ip, dst: Ip, t: &[u8]) {
         if t.len() < 20 { return; }
         let len = (t.len() as u16).to_be_bytes();
-        if checksum(&[&src, &OUR_IP, &[0, PROTO_TCP], &len, t]) != 0 { self.stats.rx_dropped += 1; return; }
+        if checksum(&[&src, &dst, &[0, PROTO_TCP], &len, t]) != 0 { self.stats.rx_dropped += 1; return; }
         let (sport, dport) = (be16(t, 0), be16(t, 2));
         let seg = tcp::Segment::parse(t);
         let found = self.sockets.values().any(|s| {
@@ -349,10 +436,20 @@ impl Net {
             if f.len() < 14 { continue; }
             match be16(&f, 12) {
                 0x0806 => self.handle_arp(&f[14..]),
-                0x0800 => self.handle_ip(&f[14..]),
+                0x0800 => self.handle_ip(&f[14..], false),
                 _ => {}
             }
         }
+        if let Some(up) = self.nic.poll_link() {
+            did = true;
+            if !up && self.dhcp.state != dhcp::State::Init {
+                // Link lost: the lease may not be valid on whatever we get plugged into next.
+                self.dhcp = dhcp::Dhcp::new(crate::syscall::rand_u64());
+                set_config(None);
+            }
+        }
+        dhcp::Dhcp::tick(self);
+        did |= self.netconsole_flush();
         // Give up on packets whose next hop never answered ARP (3 s).
         let now = timer::ticks();
         let before = self.arp_wait.len();
@@ -365,7 +462,7 @@ impl Net {
         for _ in 0..64 {
             if self.loopback.is_empty() { break; }
             did = true;
-            while let Some(p) = self.loopback.pop_front() { self.handle_ip(&p); }
+            while let Some(p) = self.loopback.pop_front() { self.handle_ip(&p, true); }
             self.tcp_timers();
         }
         did
@@ -387,30 +484,130 @@ static NIC_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::ne
 /// The NIC's PCI interrupt line (its Interrupt Line register), 0 if none.
 pub fn nic_irq_line() -> u8 { NIC_LINE.load(core::sync::atomic::Ordering::Relaxed) }
 
-pub fn init() -> Result<String, &'static str> {
-    let nic = e1000::E1000::init()?;
-    let mac = nic.mac;
-    let irq = nic.irq;
-    let link = nic.link_up();
+/// Find a NIC (igb family first, then e1000), start the stack, and wait up to
+/// `dhcp_wait_ms` for DHCP to configure the interface (it keeps trying in the
+/// background after that). Returns a description for the boot log.
+pub fn init() -> Result<String, &'static str> { init_with_timeout(6000) }
+
+pub fn init_with_timeout(dhcp_wait_ms: u64) -> Result<String, &'static str> {
+    if NET.lock().is_some() { return Ok(String::from("already up")); }
+    let nic: alloc::boxed::Box<dyn NetDevice> = if let Some(dev) = igb::Igb::probe() {
+        alloc::boxed::Box::new(igb::Igb::init(dev)?)
+    } else if let Some(dev) = crate::pci::find(0x8086, 0x100E) {
+        let e = e1000::E1000::init(dev)?;
+        NIC_LINE.store(e.irq, Ordering::Relaxed);
+        alloc::boxed::Box::new(e)
+    } else {
+        crate::hw::skipped("nic", "no igb-family or e1000 network card on the PCI bus");
+        return Err("no supported network card");
+    };
+    let mac = nic.mac();
+    let desc = format!("{} {}, {}", nic.name(), fmt_mac(mac), nic.irq_desc());
     let seed = crate::syscall::rand_u64();
-    let mut net = Net {
-        nic, mac, arp: BTreeMap::new(), arp_wait: Vec::new(), arp_last_req: BTreeMap::new(),
+    let net = Net {
+        nic, mac, dhcp: dhcp::Dhcp::new(seed), netconsole: netconsole_build_config(), nc_cursor: 0, nc_sent: 0,
+        arp: BTreeMap::new(), arp_wait: Vec::new(), arp_last_req: BTreeMap::new(),
         sockets: BTreeMap::new(), loopback: VecDeque::new(), next_sock: 1, next_port: 49152 + (seed % 10000) as u16,
         ip_id: seed as u16, stats: Stats::default(),
     };
-    net.arp_request(GATEWAY); // learn the gateway's address right away
+    crate::serial_println!("[net] {}", desc);
     *NET.lock() = Some(net);
-    use crate::interrupts::{request_irq, IrqSource, IRQ_RESCHEDULE};
-    // Reading ICR acknowledges the card (deasserting its level-triggered line). Packets
-    // are processed by `poll`; the interrupt's job is to wake the CPU from `hlt` so a
-    // process blocked on a socket gets scheduled promptly.
-    fn nic_irq() -> u8 { e1000::ack_irq(); IRQ_RESCHEDULE }
-    if irq != 0 && irq != 0xFF {
-        if let Err(e) = request_irq(IrqSource::PciIntx(irq), nic_irq) { crate::serial_println!("[net] irq {}: {}", irq, e); }
+    let bound = wait_configured(dhcp_wait_ms);
+    let link = with(|n| Ok(n.nic.link_up())).unwrap_or(false);
+    Ok(if bound {
+        format!("{}, {}/{} gw {} dns {} (DHCP)", desc, fmt_ip(our_ip()), dhcp::prefix_len(netmask()), fmt_ip(gateway()),
+            dns_server().map(fmt_ip).unwrap_or_else(|| "-".into()))
+    } else {
+        format!("{}, link {}, no DHCP lease yet (still trying)", desc, if link { "up" } else { "down" })
+    })
+}
+
+/// Poll the stack until DHCP has configured the interface or `ms` have passed.
+pub fn wait_configured(ms: u64) -> bool {
+    let end = crate::time::tsc_deadline_ms(ms);
+    while !configured() && !crate::time::tsc_passed(end) {
+        poll();
+        if x86_64::instructions::interrupts::are_enabled() { x86_64::instructions::hlt(); }
     }
-    NIC_LINE.store(irq, core::sync::atomic::Ordering::Relaxed);
-    Ok(format!("e1000 {} irq {}, {}/24 gw {}, link {}", fmt_mac(mac), irq, fmt_ip(OUR_IP), fmt_ip(GATEWAY),
-        if link { "up" } else { "down" }))
+    configured()
+}
+
+/// Subnet broadcast address of the configured interface.
+pub fn broadcast_addr() -> Ip {
+    let (ip, m) = (our_ip(), netmask());
+    [ip[0] | !m[0], ip[1] | !m[1], ip[2] | !m[2], ip[3] | !m[3]]
+}
+
+// ---------------- netconsole ----------------
+
+/// Source port of netconsole datagrams (Linux's default).
+pub const NETCONSOLE_SRC_PORT: u16 = 6665;
+
+/// Parse "a.b.c.d:port" (or "a.b.c.d port"; port defaults to 6666).
+pub fn parse_target(s: &str) -> Option<(Ip, u16)> {
+    let s = s.trim();
+    let (ip, port) = match s.split_once(|c| c == ':' || c == ' ') {
+        Some((a, b)) => (a, b.trim().parse().ok()?),
+        None => (s, 6666),
+    };
+    let mut out = [0u8; 4];
+    let mut parts = ip.split('.');
+    for o in out.iter_mut() { *o = parts.next()?.parse().ok()?; }
+    if parts.next().is_some() || port == 0 { return None; }
+    Some((out, port))
+}
+
+/// Collector from the build: `RUSTOS_NETCONSOLE=10.0.2.2:6666 cargo build`.
+fn netconsole_build_config() -> Option<(Ip, u16)> {
+    let t = option_env!("RUSTOS_NETCONSOLE").and_then(parse_target);
+    if let Some((ip, port)) = t { crate::serial_println!("[netconsole] built in: {}:{}", fmt_ip(ip), port); }
+    t
+}
+
+/// Point netconsole at a collector (None: off). Starts with the oldest log line still
+/// buffered, so the boot log arrives too.
+pub fn set_netconsole(target: Option<(Ip, u16)>) {
+    let _ = with(|n| { n.netconsole = target; n.nc_cursor = 0; Ok(()) });
+}
+
+pub fn netconsole_target() -> Option<(Ip, u16)> { with(|n| Ok(n.netconsole)).ok().flatten() }
+
+/// Read `/disk/etc/netconsole.conf` (first line that isn't a comment: "ip:port"), for a
+/// RAM disk set up by tools/mkusb.sh. A build-time target wins.
+pub fn netconsole_from_config() {
+    if netconsole_target().is_some() { return; }
+    let Ok(text) = crate::ext2::with(|fs| { let ino = fs.walk(&["etc".into(), "netconsole.conf".into()])?; fs.read_all(ino) }) else { return };
+    let text = String::from_utf8_lossy(&text);
+    match text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).and_then(parse_target) {
+        Some(t) => {
+            crate::serial_println!("[netconsole] from /disk/etc/netconsole.conf: {}:{}", fmt_ip(t.0), t.1);
+            set_netconsole(Some(t));
+        }
+        None => crate::serial_println!("[netconsole] /disk/etc/netconsole.conf: no ip:port line"),
+    }
+}
+
+impl Net {
+    /// Send complete kernel-log lines not sent yet, one datagram each (at most 32 per
+    /// poll). Waits for an address: a collector off-link needs the gateway.
+    fn netconsole_flush(&mut self) -> bool {
+        let Some((ip, port)) = self.netconsole else { return false };
+        if !configured() { return false; }
+        let (text, end) = crate::klog::read_from(self.nc_cursor, 32 * 1024);
+        let start = end - text.len() as u64; // later than the cursor if text was overwritten
+        let mut sent = 0;
+        let mut pos = 0;
+        while sent < 32 {
+            let Some(nl) = text[pos..].iter().position(|&b| b == b'\n') else { break };
+            let line = &text[pos..pos + nl + 1];
+            if line.len() > 1 { self.send_udp(NETCONSOLE_SRC_PORT, ip, port, &line[..line.len().min(1400)]); }
+            pos += nl + 1;
+            sent += 1;
+        }
+        self.nc_cursor = start + pos as u64;
+        self.nc_sent += sent as u64;
+        sent > 0
+    }
 }
 
 /// Kernel task: keep the stack moving (ARP replies, TCP retransmissions) even when no
@@ -489,7 +686,7 @@ pub fn peer(id: u32) -> Option<(Ip, u16)> { with(|n| Ok(n.sockets.get(&id).and_t
 
 /// 127.0.0.0/8 is us. Addresses are normalised to our one real address, so loopback
 /// traffic uses the same checksums and socket matching as everything else.
-pub fn normalize(ip: Ip) -> Ip { if ip[0] == 127 { OUR_IP } else { ip } }
+pub fn normalize(ip: Ip) -> Ip { if ip[0] == 127 { local_ip() } else { ip } }
 
 /// Start connecting. For TCP this sends the SYN; wait with `connect_result`.
 pub fn connect(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
@@ -600,8 +797,10 @@ pub fn describe() -> String {
     let mut s = String::new();
     let g = NET.lock();
     let Some(n) = g.as_ref() else { return String::from("no network interface\n") };
-    let _ = writeln!(s, "eth0: e1000 {}  link {}", fmt_mac(n.mac), if n.nic.link_up() { "up" } else { "down" });
-    let _ = writeln!(s, "  inet {}/24  gateway {}  dns 10.0.2.3", fmt_ip(OUR_IP), fmt_ip(GATEWAY));
+    let _ = writeln!(s, "eth0: {} {}  link {}  {}", n.nic.name(), fmt_mac(n.mac), if n.nic.link_up() { "up" } else { "down" }, n.nic.irq_desc());
+    let _ = writeln!(s, "  inet {}/{}  gateway {}  dns {}  (DHCP {:?}, lease {} s from {})", fmt_ip(our_ip()), dhcp::prefix_len(netmask()),
+        fmt_ip(gateway()), dns_server().map(fmt_ip).unwrap_or_else(|| "-".into()), n.dhcp.state, n.dhcp.lease.secs, fmt_ip(n.dhcp.lease.server));
+    if let Some((ip, port)) = n.netconsole { let _ = writeln!(s, "  netconsole -> {}:{} ({} lines sent)", fmt_ip(ip), port, n.nc_sent); }
     let _ = writeln!(s, "  rx {} packets ({} dropped)  tx {} packets", n.stats.rx, n.stats.rx_dropped, n.stats.tx);
     let _ = writeln!(s, "arp:");
     for (ip, mac) in &n.arp { let _ = writeln!(s, "  {:<15} {}", fmt_ip(*ip), fmt_mac(*mac)); }

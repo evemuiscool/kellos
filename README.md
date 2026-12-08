@@ -47,7 +47,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - In-memory root filesystem (`/bin`, `/etc`, `/tmp`) ✅
 - `/proc` (ps, meminfo, uptime, per-process info) ✅
 - `/dev` (null, zero, random, tty, `/dev/fd/N`) ✅
-- ext2 read/write on disk (`/disk`, persistent) ✅
+- ext2 read/write at `/disk`: from the bootloader ramdisk, a GPT partition named `RUSTOS`, or (only under a hypervisor) a whole emulated disk ✅
+- GPT partition tables (CRC-checked, backup header), MBR fallback; `/proc/partitions` ✅
+- Kernel log ring: `/proc/kmsg`, `/dev/kmsg`, `dmesg` (syslog(2)) ✅
 - Symlinks ❌
 - Hard links on ext2 ✅
 - ext4 / FAT ❌
@@ -55,23 +57,28 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 ## Devices
 
 - Framebuffer console (UEFI GOP / VESA, any pixel format, write-combining, Terminus font) with VT100/ANSI escape codes; VGA text mode fallback ✅
-- PS/2 keyboard ✅
+- PS/2 keyboard (probed: FADT 8042 flag, controller self-test; skipped cleanly if absent) ✅
+- USB: xHCI (BIOS handoff, MSI-X/MSI/INTx), HID boot keyboards with key repeat, one level of USB 2 hubs; `/proc/usb` ✅
+- USB mass storage, mice, SuperSpeed hubs, hubs behind hubs ❌
 - PS/2 mouse ❌
 - Serial port (COM1) ✅
 - ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
 - AHCI SATA (BIOS handoff, DMA, MSI) ✅
-- Block device layer (disks on real hardware are read-only by default) ✅
-- NVMe / virtio-blk ❌
+- Block device layer: real disks (AHCI, ATA, NVMe) are read-only on bare metal unless built with `--features real-disk-writes`; RAM disk and QEMU disks writable ✅
+- NVMe (admin + one I/O queue pair, MSI-X, PRP lists, 512 B and 4 KiB sectors) ✅
+- Bootloader ramdisk as a block device (`ram0`) ✅
+- virtio-blk ❌
 - PCI bus scan ✅
 - ACPI tables (RSDP/RSDT/XSDT, MADT, MCFG, HPET; no AML) ✅
 - PCIe ECAM config access from MCFG, extended capabilities, 64-bit BARs + sizing ✅ (port I/O fallback on i440fx)
 - e1000 network card ✅
+- Intel igb family: 82576 (QEMU), I350, I210/I211 (MAC from RAL/RAH, NVM or iNVM; advanced descriptors; MSI-X; link handling) ✅
+- Missing PS/2, PIT, HPET, CMOS, VGA, ATA or NIC: logged as skipped (`/proc/hardware`), boot continues ✅
 - virtio-net ❌
 - CMOS real-time clock ✅
 - Framebuffer graphics (console only) ✅
 - GPU acceleration ❌
 - Sound ❌
-- USB ❌
 
 ## Networking
 
@@ -81,7 +88,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - TCP server (`listen` / `accept`) ✅
 - Loopback (127.0.0.1) ✅
 - DNS (resolver in user space) ✅
-- DHCP (static QEMU config) ❌
+- DHCP client (lease renewal/rebinding, DNS from option 6 into `/etc/resolv.conf`) ✅
+- Netconsole (kernel log as UDP: `RUSTOS_NETCONSOLE=ip:port` at build time, or `/disk/etc/netconsole.conf`) ✅
 - IPv6 ❌
 - TLS / HTTPS ❌
 - Unix domain sockets ❌
@@ -113,10 +121,33 @@ tools/install-python.sh     # put Python on disk.img
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
 ./run-headless.sh           # boot without a window, save screen.png + serial.log
+tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/rust-os-usb.img
 ```
+
+`tools/mkusb.sh` builds a GPT disk image with one EFI system partition holding the
+bootloader, the kernel and a ramdisk (a copy of `disk.img`, 256 MiB) that becomes `/disk`
+on the machine. It only writes image files; copying it to a stick is up to you (this
+erases the stick, check the device name with `lsblk` first):
+
+```sh
+sudo dd if=target/usb/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+On real hardware the machine's own disks are only ever read: writes to AHCI/ATA/NVMe
+disks are refused in the block layer unless the kernel is built with
+`cargo build --features real-disk-writes`, and ext2 is only mounted from the ramdisk or a
+GPT partition named exactly `RUSTOS` (read-only, like its disk). Test-boot the image in
+QEMU as a USB stick: `RUSTOS_DISK=none RUSTOS_USB=1 RUSTOS_QEMU_EXTRA="-drive if=none,id=stick,format=raw,snapshot=on,file=target/usb/rust-os-usb.img -device usb-storage,bus=xhci.0,drive=stick" cargo run`.
 
 Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `tools/runner.sh`):
 `RUSTOS_BOOT=bios` (SeaBIOS instead of OVMF), `RUSTOS_MACHINE=pc` (i440fx with PIIX IDE
-instead of q35), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`.
+instead of q35), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
+`RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
+`RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard).
+
+Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
+scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
+`ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`),
+`igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC).
 
 `cargo run` forwards host `localhost:8080` to guest port 80 and `localhost:2323` to guest port 23.

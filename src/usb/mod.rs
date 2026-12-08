@@ -1,0 +1,147 @@
+//! USB: xHCI host controllers (xhci.rs) and HID boot keyboards (hid.rs).
+//!
+//! - `handoff_all` (platform init, before the PS/2 probe): take every xHCI controller
+//!   from the firmware.
+//! - `init` (boot, after the heap and PCI): start every controller and enumerate what's
+//!   plugged in. Never hangs: every wait is bounded, and no controller means nothing to do.
+//! - `run` (kernel task): root-port hot-plug, and events if interrupts don't arrive.
+//! - `/proc/usb` lists the devices.
+pub mod hid;
+pub mod xhci;
+
+use crate::pci::{self, Device};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use spin::Mutex;
+
+/// xHCI controllers found by `handoff_all`: (PCI function, mapped MMIO base).
+static FOUND: Mutex<Vec<(Device, u64)>> = Mutex::new(Vec::new());
+static CONTROLLERS: Mutex<Vec<Arc<Mutex<xhci::Xhci>>>> = Mutex::new(Vec::new());
+
+fn is_xhci(d: &Device) -> bool { d.read(0x08) >> 8 == 0x0C_03_30 }
+
+/// Find xHCI controllers, map them and do the BIOS/OS handoff. Idempotent.
+pub fn handoff_all() {
+    static DONE: spin::Once<()> = spin::Once::new();
+    DONE.call_once(|| {
+        for d in pci::scan().into_iter().filter(is_xhci) {
+            let Some(pci::Bar::Memory { addr, size, .. }) = d.bar_info(0) else {
+                crate::serial_println!("[xhci] {:02x}:{:02x}.{}: BAR0 is not MMIO, skipped", d.bus, d.dev, d.func);
+                continue;
+            };
+            let base = match crate::vmm::ioremap(addr, size.max(0x1000), crate::pat::CacheType::Uncached) {
+                Ok(b) => b,
+                Err(e) => { crate::serial_println!("[xhci] ioremap failed: {}", e); continue; }
+            };
+            d.enable_bus_master();
+            let r = xhci::handoff(base);
+            crate::serial_println!("[xhci] {:02x}:{:02x}.{} {:04x}:{:04x}: BIOS handoff: {}", d.bus, d.dev, d.func, d.vendor, d.device, r);
+            x86_64::instructions::interrupts::without_interrupts(|| FOUND.lock().push((d, base)));
+        }
+    });
+}
+
+/// MSI-X, MSI or INTx for a controller; one handler serves all of them.
+pub(crate) fn setup_irq(d: &Device) -> String {
+    if let Ok(x) = crate::msi::enable_msix(d, 1, irq_handler) {
+        let s = alloc::format!("MSI-X vector {:#x}", x.vectors[0]);
+        core::mem::forget(x);
+        return s;
+    }
+    if let Ok(m) = crate::msi::enable_msi(d, 1, irq_handler) {
+        return alloc::format!("MSI vector {:#x}", m.vector);
+    }
+    use crate::interrupts::{request_irq, IrqSource};
+    match request_irq(IrqSource::PciIntx(d.irq_line()), irq_handler) {
+        Ok(v) => alloc::format!("INTx line {} (vector {:#x})", d.irq_line(), v),
+        Err(e) => alloc::format!("no interrupt ({}): polled", e),
+    }
+}
+
+fn irq_handler() -> u8 {
+    xhci::IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut action = 0;
+    // Interrupt context: never spin on a lock. If the controller is busy (enumerating),
+    // its owner is reading the event ring anyway.
+    if let Some(list) = CONTROLLERS.try_lock() {
+        for c in list.iter() {
+            if let Some(mut x) = c.try_lock() { action |= x.poll(); }
+        }
+    }
+    action
+}
+
+/// Start every controller found by `handoff_all` and enumerate its devices. Returns
+/// a summary for the boot log. Idempotent.
+pub fn init() -> String {
+    handoff_all();
+    static DONE: spin::Once<String> = spin::Once::new();
+    DONE.call_once(|| {
+        let found = x86_64::instructions::interrupts::without_interrupts(|| FOUND.lock().clone());
+        if found.is_empty() {
+            crate::hw::skipped("xhci", "no USB 3 (xHCI) controller");
+            return String::from("no xHCI controller");
+        }
+        for (i, (d, base)) in found.into_iter().enumerate() {
+            match xhci::Xhci::init(d, i, base) {
+                Ok(x) => {
+                    let c = Arc::new(Mutex::new(x));
+                    x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().push(c.clone()));
+                    c.lock().scan_ports();
+                }
+                Err(e) => crate::serial_println!("[xhci] {}: {:04x}:{:04x} not started: {}", i, d.vendor, d.device, e),
+            }
+        }
+        summary()
+    }).clone()
+}
+
+pub fn summary() -> String {
+    let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
+    let (mut devs, mut kbds) = (0, 0);
+    for c in &list {
+        let x = c.lock();
+        devs += x.devices().len();
+        kbds += x.keyboards();
+    }
+    alloc::format!("{} xHCI controller(s), {} device(s), {} keyboard(s)", list.len(), devs, kbds)
+}
+
+/// Keyboards currently attached (all controllers).
+pub fn keyboards() -> usize {
+    let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
+    list.iter().map(|c| c.lock().keyboards()).sum()
+}
+
+/// /proc/usb
+pub fn describe() -> String {
+    let mut s = String::new();
+    let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
+    if list.is_empty() { s.push_str("no xHCI controller\n"); }
+    for c in &list {
+        let x = c.lock();
+        let _ = writeln!(s, "xhci{}: {:04x}:{:04x}, {} root ports, {}", x.index, x.pci.vendor, x.pci.device, x.max_ports, x.irq);
+        for d in x.devices() {
+            let _ = writeln!(s, "  slot {:>2}  port {} route {:#07x}  {:<5} speed  {}{}", d.slot, d.port, d.route, d.speed, d.desc,
+                if d.hub_ports > 0 { alloc::format!(" ({} ports)", d.hub_ports) } else { String::new() });
+        }
+    }
+    s
+}
+
+/// Kernel task: hot-plug on root ports, and a safety net for lost interrupts.
+pub async fn run() {
+    loop {
+        crate::task::timer::sleep_ms(250).await;
+        let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
+        for c in &list {
+            // Interrupts off while we hold it: the IRQ handler only try_locks, but a
+            // keyboard report shouldn't wait out a whole enumeration either way.
+            let mut x = c.lock();
+            x.poll();
+            if x.port_events != 0 { x.handle_port_changes(); }
+        }
+    }
+}

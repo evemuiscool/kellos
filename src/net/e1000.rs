@@ -37,14 +37,6 @@ const BUF: usize = 2048;
 const MMIO_SIZE: u64 = 128 * 1024;
 
 static MMIO: AtomicU64 = AtomicU64::new(0);
-/// Address of the status byte of the next receive descriptor, so the scheduler can
-/// check for incoming packets without taking any lock.
-static RX_STATUS: AtomicU64 = AtomicU64::new(0);
-
-pub fn rx_pending() -> bool {
-    let a = RX_STATUS.load(Ordering::Relaxed);
-    a != 0 && unsafe { read_volatile(a as *const u8) } & 1 != 0
-}
 
 pub struct E1000 {
     mmio: u64,
@@ -79,8 +71,7 @@ impl E1000 {
         0
     }
 
-    pub fn init() -> Result<E1000, &'static str> {
-        let dev = pci::find(0x8086, 0x100E).ok_or("no e1000 NIC on the PCI bus")?;
+    pub fn init(dev: pci::Device) -> Result<E1000, &'static str> {
         dev.enable_bus_master();
         let bar0 = dev.bar(0);
         if bar0 & 1 != 0 { return Err("e1000 BAR0 is I/O, expected MMIO"); }
@@ -157,16 +148,29 @@ impl E1000 {
         nic.w(TIPG, 0x0060_200A);
 
         MMIO.store(nic.mmio, Ordering::Relaxed);
-        RX_STATUS.store(nic.rx_ring + 12, Ordering::Relaxed);
+        super::RX_DD.store(nic.rx_ring + 12, Ordering::Relaxed);
         nic.w(IMS, 1 << 7 | 1 << 4 | 1 << 6 | 1 << 2); // RXT0 | RXDMT0 | RXO | LSC
         let _ = nic.r(ICR);
+        // Reading ICR acknowledges the card (deasserting its level-triggered line).
+        // Packets are processed by the stack's `poll`; the interrupt's job is to wake
+        // the CPU from `hlt` so a process blocked on a socket gets scheduled promptly.
+        fn nic_irq() -> u8 { ack_irq(); crate::interrupts::IRQ_RESCHEDULE }
+        if nic.irq != 0 && nic.irq != 0xFF {
+            use crate::interrupts::{request_irq, IrqSource};
+            if let Err(e) = request_irq(IrqSource::PciIntx(nic.irq), nic_irq) { crate::serial_println!("[e1000] irq {}: {}", nic.irq, e); }
+        }
         Ok(nic)
     }
+}
 
-    pub fn link_up(&self) -> bool { self.r(STATUS) & 2 != 0 }
+impl super::NetDevice for E1000 {
+    fn name(&self) -> alloc::string::String { "e1000".into() }
+    fn mac(&self) -> [u8; 6] { self.mac }
+    fn irq_desc(&self) -> alloc::string::String { alloc::format!("INTx line {}", self.irq) }
+    fn link_up(&self) -> bool { self.r(STATUS) & 2 != 0 }
 
     /// Next received frame, if any.
-    pub fn recv(&mut self) -> Option<Vec<u8>> {
+    fn recv(&mut self) -> Option<Vec<u8>> {
         loop {
             let d = self.rx_ring + 16 * self.rx_next as u64;
             let status = unsafe { read_volatile((d + 12) as *const u8) };
@@ -184,14 +188,14 @@ impl E1000 {
             unsafe { write_volatile((d + 12) as *mut u8, 0) };
             let done = self.rx_next;
             self.rx_next = (self.rx_next + 1) % RING;
-            RX_STATUS.store(self.rx_ring + 16 * self.rx_next as u64 + 12, Ordering::Relaxed);
+            super::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 12, Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::SeqCst);
             self.w(RDT, done as u32); // hand the descriptor back to the card
             if frame.is_some() { return frame; }
         }
     }
 
-    pub fn send(&mut self, frame: &[u8]) -> bool {
+    fn send(&mut self, frame: &[u8]) -> bool {
         if frame.len() > BUF { return false; }
         let d = self.tx_ring + 16 * self.tx_next as u64;
         for _ in 0..1_000_000 {

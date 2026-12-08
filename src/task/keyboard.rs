@@ -104,6 +104,17 @@ pub(crate) fn ctrl_signal_byte(scancode: u8) -> Option<u8> {
     }
 }
 
+/// One scancode-set-1 byte from any keyboard: the PS/2 interrupt, or a USB HID report
+/// translated by usb/hid.rs. Ctrl+C/Z/\\ become signals right here (so they work even when
+/// nobody reads input); everything else is queued for the tty. Returns the interrupt
+/// action. Interrupt context: no allocation, no locks.
+pub fn feed_scancode(sc: u8) -> u8 {
+    use crate::interrupts::{IRQ_NONE, IRQ_SIGNALS};
+    let delivered = ctrl_signal_byte(sc).is_some_and(crate::tty::interrupt);
+    if !delivered { add_scancode(sc); }
+    if delivered { IRQ_SIGNALS } else { IRQ_NONE }
+}
+
 /// Called from the keyboard interrupt handler. Must not allocate or block.
 pub(crate) fn add_scancode(scancode: u8) {
     if let Ok(queue) = SCANCODE_QUEUE.try_get() {

@@ -47,8 +47,17 @@ lazy_static! {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
+    // Everything goes to the kernel log as well (dmesg, /proc/kmsg, netconsole).
+    struct Tee<'a>(&'a mut Serial);
+    impl fmt::Write for Tee<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            crate::klog::write(s);
+            self.0.write_str(s)
+        }
+    }
     x86_64::instructions::interrupts::without_interrupts(|| {
-        SERIAL1.lock().write_fmt(args).unwrap();
+        let mut s = SERIAL1.lock();
+        let _ = Tee(&mut s).write_fmt(args);
     });
 }
 

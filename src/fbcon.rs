@@ -165,6 +165,9 @@ pub fn set_base(virt: u64) {
     if let Some(fb) = FB.lock().fb.as_mut() { fb.base = virt; }
 }
 
+/// A framebuffer console is set up.
+pub fn present() -> bool { FB.lock().fb.is_some() }
+
 /// The current mapping's address and size in bytes.
 pub fn mapping() -> Option<(u64, usize)> {
     FB.lock().fb.as_ref().map(|f| (f.base, f.pitch * f.height))

@@ -10,10 +10,18 @@
 #   RUSTOS_SERIAL=stdio       QEMU -serial target for `cargo run` (e.g. file:serial.log)
 #   RUSTOS_QEMU_EXTRA="..."   extra QEMU arguments
 #   RUSTOS_TEST_TIMEOUT=300   seconds before a test kernel is killed
+#   RUSTOS_RAMDISK=file       load `file` as the bootloader ramdisk (mounted at /disk)
+#   RUSTOS_DISK=file          data disk for `cargo run` (default disk.img; "none" = no disk)
+#   RUSTOS_SNAPSHOT=1         don't write the data disk (QEMU snapshot)
+#   RUSTOS_NIC=e1000|igb|none network card for `cargo run` (default e1000)
+#   RUSTOS_USB=1              `cargo run` with an xHCI controller and a USB keyboard
 #
 # Test kernels (anything under target/*/deps/) get isa-debug-exit, no display, the
 # test disk as a snapshot, and the per-test devices below; the runner turns QEMU's
-# exit code into pass/fail.
+# exit code into pass/fail. Part B tests by name: nvme* (NVMe scratch disks + a GPT
+# disk), ramdisk* (bootloader ramdisk), xhci* (xHCI, USB keyboards, a hub, and key
+# presses injected over QMP), igb* (82576 instead of e1000), nohw* (no PS/2, PIT,
+# HPET, VGA or NIC).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -40,6 +48,12 @@ test_mode=false
 img="$OUT/$name-$BOOT.img"
 ib_args=("$exe" "--$BOOT" "$img")
 $test_mode && ib_args+=(--quiet)
+ramdisk="${RUSTOS_RAMDISK:-}"
+if $test_mode; then
+  "$ROOT/tools/mktestdisks.sh" "$ROOT/target" # scratch disks: fresh every run
+  case "$name" in ramdisk*) ramdisk="$ROOT/target/test-ramdisk.img" ;; esac
+fi
+[ -n "$ramdisk" ] && ib_args+=(--ramdisk "$ramdisk")
 "$IB" "${ib_args[@]}"
 
 # ---- QEMU command line ----
@@ -62,22 +76,63 @@ fi
 # the PIIX IDE primary channel (master/slave) on pc, on AHCI ports 0/1 on q35.
 q+=(-drive "format=raw,file=$img,if=ide,index=0")
 
+qmp=""
 if $test_mode; then
   q+=(-device isa-debug-exit,iobase=0xf4,iosize=0x04 -display none
       -drive "file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"
-      -netdev user,id=net0 -device e1000,netdev=net0
       # edu (PCI 1234:11e8) raises MSIs on command; nvme (1b36:0010, no namespace) is
       # the MSI-X test device. See tests/msi.rs.
       -device edu -device nvme,serial=rustos-msix)
   case "$name" in
+    igb*|nohw*) ;;
+    *) q+=(-netdev user,id=net0 -device e1000,netdev=net0) ;;
+  esac
+  case "$name" in
     pcie_q35*) q+=(-machine q35 -device pcie-root-port,id=rp0,chassis=1,bus=pcie.0) ;;
+    nvme*)
+      # A 512-byte-sector scratch disk, a 4 KiB-sector scratch namespace, and a GPT disk
+      # (RUSTOS + OTHER partitions, read through a snapshot).
+      q+=(-drive "file=$ROOT/target/test-nvme.img,if=none,id=nvm0,format=raw"
+          -device nvme,serial=rustos-nvme0,drive=nvm0
+          -device nvme,serial=rustos-nvme4k,id=nvme4k
+          -drive "file=$ROOT/target/test-nvme4k.img,if=none,id=nvm1,format=raw"
+          -device nvme-ns,drive=nvm1,bus=nvme4k,nsid=1,logical_block_size=4096,physical_block_size=4096
+          -drive "file=$ROOT/target/test-gpt.img,if=none,id=nvm2,format=raw,snapshot=on"
+          -device nvme,serial=rustos-gpt,drive=nvm2) ;;
+    xhci*)
+      # A keyboard on a root port and another behind a hub; tools/qmp-keys.py types on
+      # them. QMP input-send-event can only address a keyboard through the display it is
+      # bound to, so each gets its own (vga0, vga1). No vc consoles (-monitor/-parallel
+      # none): QEMU 10 aborts looking up a device name among fixed text consoles.
+      qmp="$OUT/$name.qmp"
+      q+=(-vga none -device VGA,id=vga0 -device secondary-vga,id=vga1 -monitor none -parallel none
+          -device qemu-xhci,id=xhci
+          -device usb-kbd,id=kbd0,bus=xhci.0,port=1,display=vga0
+          -device usb-hub,id=hub0,bus=xhci.0,port=2
+          -device usb-kbd,id=kbd1,bus=xhci.0,port=2.1,display=vga1
+          -qmp "unix:$qmp,server=on,wait=off") ;;
+    igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
+    nohw*)
+      # No 8042, PIT or HPET (q35 options), no VGA, no NIC: boot must carry on. Under
+      # SeaBIOS the VGA stays: bootloader 0.11's BIOS stage needs VBE to set a video mode
+      # and hangs before the kernel without it (UEFI boots fine with -vga none).
+      q+=(-machine q35,i8042=off,pit=off,hpet=off -nic none)
+      [ "$BOOT" = uefi ] && q+=(-vga none) ;;
   esac
 else
   # Host localhost:8080 -> guest :80 (try `httpd -f -p 80 -h /etc &`, then curl
   # localhost:8080/motd), localhost:2323 -> guest :23 (telnetd / nc -l -p 23).
-  q+=(-drive "file=$ROOT/disk.img,format=raw,if=ide,index=1"
-      -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23"
-      -device e1000,netdev=net0)
+  disk="${RUSTOS_DISK:-$ROOT/disk.img}"
+  snap=""; [ "${RUSTOS_SNAPSHOT:-0}" = 1 ] && snap=",snapshot=on"
+  [ "$disk" != none ] && q+=(-drive "file=$disk,format=raw,if=ide,index=1$snap")
+  fwd="hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23"
+  case "${RUSTOS_NIC:-e1000}" in
+    e1000) q+=(-netdev "user,id=net0,$fwd" -device e1000,netdev=net0) ;;
+    igb)   q+=(-netdev "user,id=net0,$fwd" -device igb,netdev=net0) ;;
+    none)  q+=(-nic none) ;;
+    *) echo "runner: unknown RUSTOS_NIC=${RUSTOS_NIC}" >&2; exit 1 ;;
+  esac
+  [ "${RUSTOS_USB:-0}" = 1 ] && q+=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0)
   [ -n "${RUSTOS_DISPLAY:-}" ] && q+=(-display "$RUSTOS_DISPLAY")
 fi
 # shellcheck disable=SC2206
@@ -90,8 +145,15 @@ fi
 
 # isa-debug-exit: QEMU exits with (code << 1) | 1; the kernel writes 0x10 for success.
 set +e
+keys_pid=""
+if [ -n "$qmp" ]; then
+  rm -f "$qmp"
+  python3 "$ROOT/tools/qmp-keys.py" "$qmp" &
+  keys_pid=$!
+fi
 timeout --foreground "${RUSTOS_TEST_TIMEOUT:-300}" "${q[@]}"
 rc=$?
+[ -n "$keys_pid" ] && { kill "$keys_pid" 2>/dev/null; wait "$keys_pid" 2>/dev/null; }
 set -e
 case $rc in
   33) exit 0 ;;
