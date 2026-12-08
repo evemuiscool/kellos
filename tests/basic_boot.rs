@@ -8,8 +8,9 @@
 use core::panic::PanicInfo;
 use rust_os::println;
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+rust_os::entry_point!(main, config = &rust_os::BOOTLOADER_CONFIG);
+
+fn main(_boot_info: &'static mut rust_os::BootInfo) -> ! {
     test_main();
     loop {}
 }

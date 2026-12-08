@@ -8,20 +8,25 @@
 //!
 //! | slot     | virtual address          | use                                                   |
 //! |----------|--------------------------|-------------------------------------------------------|
-//! | 0        | 0x0000_0000_0000_0000    | first GiB: kernel image (0x20_0000..), low 1 MiB, VGA |
-//! |          |                          | (bootloader's tables, no USER bit). PML3 entries      |
-//! |          |                          | 1..511 = user space, private PML3 per process         |
-//! |          |                          | (0x4000_0000..0x80_0000_0000, see process.rs)         |
-//! | 2        | 0x0000_0100_0000_0000    | bootloader BootInfo page                              |
-//! | 31       | 0x0000_0F80_0000_0000    | bootloader leftover: empty table of its temp. page    |
+//! | 0        | 0x0000_0000_0000_0000    | user space only: each process has a private PML3 here |
+//! |          |                          | (0x4000_0000..0x80_0000_0000, see process.rs). The    |
+//! |          |                          | kernel's own PML4[0] is emptied at boot (it only held |
+//! |          |                          | the bootloader's identity-mapped trampoline + GDT).   |
 //! | 256..271 | 0xFFFF_8000_0000_0000    | physical memory map (bootloader, 2 MiB pages, WB).    |
-//! |          |                          | It spans 0..the highest E820 address, which on QEMU   |
-//! |          |                          | is ~1 TiB (a reserved entry at 0xFD_0000_0000), so it |
-//! |          |                          | uses slots 256-258 and covers the PCI holes too.      |
+//! |          |                          | It spans 0..max(highest memory-map address, 4 GiB);   |
+//! |          |                          | ioremap handles anything above that.                  |
 //! | 288      | 0xFFFF_9000_0000_0000    | kernel heap (grows on demand, `allocator.rs`)          |
 //! | 320      | 0xFFFF_A000_0000_0000    | vmalloc (`vmm.rs`)                                    |
-//! | 384      | 0xFFFF_C000_0000_0000    | ioremap (`vmm.rs`)                                    |
-//! | 511      | 0xFFFF_FF80_0000_0000    | boot kernel stack (bootloader; pid 0's stack)         |
+//! | 384      | 0xFFFF_C000_0000_0000    | ioremap (`vmm.rs`); the framebuffer console's WC map  |
+//! | 448      | 0xFFFF_E000_0000_0000    | bootloader: BootInfo + memory map (kept)              |
+//! | 449      | 0xFFFF_E080_0000_0000    | bootloader: framebuffer (emptied once the console has |
+//! |          |                          | its own WC mapping)                                   |
+//! | 450      | 0xFFFF_E100_0000_0000    | bootloader: ramdisk                                   |
+//! | 451..459 | 0xFFFF_E180_0000_0000    | bootloader "dynamic" range (expected to stay empty)   |
+//! | 511      | 0xFFFF_FF80_0000_0000    | boot kernel stack (guard page + 512 KiB; pid 0's)     |
+//! |          | 0xFFFF_FFFF_8000_0000    | kernel image (linked here, code-model=kernel)         |
+//!
+//! `check_pml4` verifies this at boot: any other slot in use is a panic.
 //!
 //! Every other slot is unused. A process's PML4 is a copy of the kernel's taken at
 //! creation (`process::new_address_space`) with only slot 0 replaced, so kernel
@@ -185,7 +190,16 @@ impl RegionTables {
     pub fn map_2m(&self, va: u64, pa: u64, flags: u64) -> Result<(), &'static str> {
         let l2 = Self::next(&mut raw_table(self.l3)[self.idx(va, 3)], true)?.unwrap();
         let e = &mut raw_table(l2)[self.idx(va, 2)];
-        if *e & pte::PRESENT != 0 { return Err("page already mapped"); }
+        if *e & pte::PRESENT != 0 {
+            // A page table left behind by earlier 4 KiB mappings (`unmap` keeps them)
+            // is in the way only if something in it is still mapped.
+            if *e & pte::HUGE != 0 { return Err("page already mapped"); }
+            let l1 = *e & pte::ADDR;
+            if raw_table(l1).iter().any(|&x| x & pte::PRESENT != 0) { return Err("page already mapped"); }
+            *e = 0;
+            x86_64::instructions::tlb::flush_all(); // paging-structure caches may hold the old L1
+            crate::frame::free_frame(x86_64::PhysAddr::new(l1));
+        }
         *e = (pa & pte::ADDR & !0x1F_FFFF) | flags | pte::HUGE;
         Ok(())
     }
@@ -302,17 +316,54 @@ static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Bring up physical memory management and the kernel heap: the buddy frame allocator
 /// (from the boot memory map), then the heap, then the global `Memory`.
-pub fn init(boot_info: &'static bootloader::BootInfo) {
-    let phys_offset = VirtAddr::new(boot_info.physical_memory_offset);
+pub fn init(boot_info: &'static bootloader_api::BootInfo) {
+    let h = crate::boot::take(boot_info);
+    let phys_offset = VirtAddr::new(crate::boot::PHYS_OFFSET);
     PHYS_OFFSET.store(phys_offset.as_u64(), Ordering::Relaxed);
-    unsafe { crate::frame::init(&boot_info.memory_map, phys_offset.as_u64()) };
+    unsafe { crate::frame::init(h.memory_regions, phys_offset.as_u64()) };
     MEMORY_KERNEL_L4.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
+    drop_low_identity_maps();
+    check_pml4();
     reserve_kernel_slots();
     crate::allocator::init_heap().expect("heap initialization failed");
     *MEMORY.lock() = Some(Memory {
         phys_offset, frames: GlobalFrames, kernel_l4: Cr3::read().0, shared: BTreeMap::new(),
     });
     log_pml4();
+}
+
+/// The bootloader identity-maps its context-switch page and its GDT in PML4[0] (at
+/// whatever physical address they had, possibly inside the user range). Neither is
+/// needed once we run on our own GDT (`gdt::init`, which must run first), and PML4[0]
+/// must be free for user space, so unhook it. The tables themselves are bootloader
+/// memory and stay reserved.
+fn drop_low_identity_maps() {
+    let l4 = unsafe { &mut *((phys_offset() + Cr3::read().0.start_address().as_u64()) as *mut PageTable) };
+    let gdtr = x86_64::instructions::tables::sgdt();
+    assert!(gdtr.base.as_u64() >= crate::boot::KERNEL_BASE, "gdt::init must run before memory::init");
+    if !l4[0].is_unused() {
+        l4[0].set_unused();
+        x86_64::instructions::tlb::flush_all();
+    }
+}
+
+/// Panic if the boot page table uses a PML4 slot outside the documented map.
+fn check_pml4() {
+    use crate::boot::*;
+    let l4 = unsafe { &*((phys_offset() + Cr3::read().0.start_address().as_u64()) as *const PageTable) };
+    for (i, e) in l4.iter().enumerate() {
+        if e.is_unused() { continue; }
+        let ok = PHYSMAP_SLOTS.contains(&i) || i == BOOT_INFO_SLOT || i == BOOT_FB_SLOT || i == RAMDISK_SLOT || i == 511;
+        assert!(ok, "bootloader mapped something in PML4 slot {} (not in the slot map)", i);
+    }
+}
+
+/// Unmap a whole PML4 slot of the kernel's table (e.g. the bootloader's framebuffer
+/// mapping once nothing uses it). Must happen before the first process copies the PML4.
+pub fn clear_kernel_slot(slot: usize) {
+    let l4 = unsafe { &mut *((phys_offset() + Cr3::read().0.start_address().as_u64()) as *mut PageTable) };
+    l4[slot].set_unused();
+    x86_64::instructions::tlb::flush_all();
 }
 
 /// Log which PML4 slots the kernel's page table uses.

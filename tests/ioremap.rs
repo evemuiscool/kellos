@@ -8,7 +8,7 @@
 
 extern crate alloc;
 
-use bootloader::{entry_point, BootInfo};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use rust_os::memory::{self, pte};
@@ -16,9 +16,9 @@ use rust_os::pat::CacheType;
 use rust_os::{pci, serial_println, vmm};
 use x86_64::instructions::port::Port;
 
-entry_point!(main);
+entry_point!(main, config = &BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     test_main();
@@ -94,15 +94,20 @@ fn vbe_read(index: u16) -> u16 {
 fn framebuffer_write_combining() {
     let vga = pci::find(0x1234, 0x1111).expect("no QEMU std VGA (1234:1111)");
     vga.enable_bus_master(); // memory decoding on
-    let lfb = vga.bar_address(0).expect("BAR0");
     let id = vbe_read(0);
     assert!((0xB0C0..=0xB0CF).contains(&id), "Bochs VBE id {:#x}", id);
     let (w, h) = (640u64, 480u64);
+    // The console owns the start of VRAM (and has it mapped WC): draw at an offset
+    // past it, shown via the Y offset, and put the console's mode back afterwards.
+    let saved: [u16; 4] = [vbe_read(1), vbe_read(2), vbe_read(3), vbe_read(4)];
+    let first_row = 3280u64; // 3280 * 640 * 4 = 0x80_2000: page aligned, past the console
+    let lfb = vga.bar_address(0).expect("BAR0") + first_row * w * 4;
     vbe_write(4, 0); // disable
     vbe_write(1, w as u16);
     vbe_write(2, h as u16);
     vbe_write(3, 32);
-    vbe_write(4, 0x01 | 0x40); // enable | linear framebuffer
+    vbe_write(4, 0x01 | 0x40 | 0x80); // enable | linear framebuffer | don't clear VRAM
+    vbe_write(9, first_row as u16); // Y offset
     let size = w * h * 4;
     let fb = vmm::ioremap(lfb, size, CacheType::WriteCombining).expect("ioremap WC");
     assert_eq!(mapped_type(fb), Some(CacheType::WriteCombining));
@@ -146,6 +151,10 @@ fn framebuffer_write_combining() {
         while unsafe { core::arch::x86_64::_rdtsc() } < end { core::hint::spin_loop(); }
     }
     vmm::iounmap(fb);
+    vbe_write(4, 0);
+    for (i, v) in saved.iter().enumerate().take(3) { vbe_write(i as u16 + 1, *v); }
+    vbe_write(9, 0);
+    vbe_write(4, saved[3] | 0x80);
 }
 
 // ---- above 4 GiB: move the NVMe controller's 64-bit BAR0 to 64 GiB ----
@@ -194,7 +203,7 @@ fn ioremap_huge_pages_and_va_reuse() {
     let vga = pci::find(0x1234, 0x1111).unwrap();
     let lfb = vga.bar_address(0).unwrap();
     let before = vmm::ioremap_stats();
-    let v = vmm::ioremap(lfb, 4 << 20, CacheType::WriteCombining).unwrap();
+    let v = vmm::ioremap(lfb, 4 << 20, CacheType::WriteCombining).unwrap_or_else(|e| panic!("ioremap: {}", e));
     assert_eq!(v % (2 << 20), 0);
     let (_, level) = memory::kernel_leaf_entry(v).unwrap();
     assert_eq!(level, 2, "2 MiB page");

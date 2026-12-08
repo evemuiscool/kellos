@@ -231,6 +231,20 @@ impl Ata {
     }
 }
 
+impl crate::block::BlockDevice for Ata {
+    fn name(&self) -> alloc::string::String {
+        alloc::format!("ata{}{}", if self.io == 0x1F0 { 0 } else { 1 }, if self.slave { "s" } else { "m" })
+    }
+    fn sectors(&self) -> u64 { self.sectors as u64 }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        Ata::read(self, u32::try_from(lba).map_err(|_| "LBA beyond LBA28")?, buf)
+    }
+    fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
+        Ata::write(self, u32::try_from(lba).map_err(|_| "LBA beyond LBA28")?, data)
+    }
+    fn model(&self) -> alloc::string::String { alloc::string::String::from_utf8_lossy(&self.model).trim().into() }
+}
+
 fn dma_failed(why: &str) {
     if why == "misaligned buffer" { return; } // expected for odd user buffers
     static LOGGED: AtomicU64 = AtomicU64::new(0);

@@ -11,7 +11,7 @@
 
 extern crate alloc;
 
-use bootloader::{entry_point, BootInfo};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -20,9 +20,9 @@ use rust_os::pci::{self, Bar};
 use rust_os::{memory, msi};
 use x86_64::PhysAddr;
 
-entry_point!(main);
+entry_point!(main, config = &BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     test_main();
@@ -207,7 +207,9 @@ fn capability_walk_matches_known_devices() {
         other => panic!("e1000 BAR0 {:?}", other),
     }
     assert!(matches!(nic.bar_info(1), Some(Bar::Io { size: 64, .. })), "{:?}", nic.bar_info(1));
-    // No ECAM on i440fx: extended config space reads as absent.
-    assert_eq!(pci::config_space_size(), 256);
+    // i440fx has no ECAM (256-byte config space); q35 has it, but the e1000 is a
+    // conventional PCI device there and lists no extended capabilities either way.
+    let q35 = pci::find(0x8086, 0x29C0).is_some();
+    assert_eq!(pci::config_space_size(), if q35 { 4096 } else { 256 });
     assert!(nic.extended_capabilities().is_empty());
 }

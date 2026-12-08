@@ -77,3 +77,19 @@ pub fn tsc_mhz() -> u64 { TSC_HZ.load(Ordering::Relaxed) / 1_000_000 }
 
 /// Unix time at boot (seconds).
 pub fn boot_unix() -> u64 { BOOT_UNIX.load(Ordering::Relaxed) }
+
+/// TSC value `ms` milliseconds from now (for driver timeouts; assumes 3 GHz if the
+/// TSC isn't calibrated yet).
+pub fn tsc_deadline_ms(ms: u64) -> u64 {
+    let hz = match TSC_HZ.load(Ordering::Relaxed) { 0 => 3_000_000_000, h => h };
+    unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(ms.saturating_mul(hz / 1000))
+}
+
+/// Has the TSC passed `deadline` (from `tsc_deadline_ms`)?
+pub fn tsc_passed(deadline: u64) -> bool { (unsafe { core::arch::x86_64::_rdtsc() }) >= deadline }
+
+/// Busy-wait `ms` milliseconds.
+pub fn delay_ms(ms: u64) {
+    let end = tsc_deadline_ms(ms);
+    while !tsc_passed(end) { core::hint::spin_loop(); }
+}

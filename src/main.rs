@@ -6,7 +6,6 @@
 
 extern crate alloc;
 
-use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::task::executor::Executor;
@@ -14,10 +13,13 @@ use rust_os::task::timer::sleep_ms;
 use rust_os::task::{keyboard, Task};
 use rust_os::vga::{Color, WRITER};
 use rust_os::{allocator, fs, println, process, programs, serial_println, statusbar, tty};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 
-entry_point!(kernel_main);
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
-fn kernel_main(boot_info: &'static BootInfo) -> ! {
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
+    rust_os::init_console(boot_info); // framebuffer or VGA text, before anything prints
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut w = WRITER.lock();
         w.clear_screen();
@@ -81,8 +83,8 @@ async fn init_supervisor() {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     x86_64::instructions::interrupts::disable();
-    println!("KERNEL PANIC: {}", info);
     serial_println!("KERNEL PANIC: {}", info);
+    rust_os::panic_to_screen(info);
     rust_os::hlt_loop();
 }
 

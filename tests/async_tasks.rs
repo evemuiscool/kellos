@@ -8,16 +8,16 @@
 extern crate alloc;
 
 use alloc::{rc::Rc, vec::Vec};
-use bootloader::{entry_point, BootInfo};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::cell::RefCell;
 use core::panic::PanicInfo;
 use rust_os::task::executor::{spawn, Executor};
 use rust_os::task::timer::{sleep_ms, ticks};
 use rust_os::task::{yield_now, Task};
 
-entry_point!(main);
+entry_point!(main, config = &BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info); // timer is the LAPIC's from here on
     test_main();

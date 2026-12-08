@@ -4,9 +4,9 @@
 //! is used. Physical addresses are read through the bootloader's physical-memory map;
 //! the tables live in ACPI/reserved E820 regions, which that map covers.
 //!
-//! bootloader 0.9 (BIOS) does not hand over the RSDP, so `init(None)` scans the EBDA
-//! and 0xE0000..0xFFFFF for it. A UEFI loader can pass the address from the system
-//! table straight to `init(Some(addr))` instead.
+//! bootloader 0.11 hands over the RSDP (UEFI: from the system table; BIOS: its own
+//! scan), passed in as `init(Some(addr))`. Only if it has none does `init(None)` scan
+//! the EBDA and 0xE0000..0xFFFFF (the BIOS fallback).
 use crate::memory;
 use alloc::string::String;
 use alloc::vec::Vec;

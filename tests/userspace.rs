@@ -10,15 +10,15 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use bootloader::{entry_point, BootInfo};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use rust_os::process::{self, signaled, exited};
 use rust_os::task::timer::uptime_ms;
 use rust_os::{fs, programs, tty};
 
-entry_point!(main);
+entry_point!(main, config = &BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     fs::init(programs::PROGRAMS);

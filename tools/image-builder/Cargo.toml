@@ -1,0 +1,13 @@
+# Host tool: turns a kernel ELF into bootable UEFI / BIOS disk images with bootloader 0.11.
+# Built for the host by tools/runner.sh from *outside* the kernel tree, so the kernel's
+# .cargo/config.toml (custom target, build-std) doesn't apply to it.
+[package]
+name = "image-builder"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bootloader = "0.11.17"
+bootloader-boot-config = "0.11.17"
+
+[workspace]

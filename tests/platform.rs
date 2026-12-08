@@ -7,14 +7,14 @@
 
 extern crate alloc;
 
-use bootloader::{entry_point, BootInfo};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use rust_os::{acpi, memory};
 use x86_64::PhysAddr;
 
-entry_point!(main);
+entry_point!(main, config = &BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     test_main();

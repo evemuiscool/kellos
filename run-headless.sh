@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Build, boot in QEMU without a window, and save a screenshot to screen.png
+# Build, boot in QEMU without a window (same machine/firmware as `cargo run`, see
+# tools/runner.sh: RUSTOS_BOOT=bios and RUSTOS_MACHINE=pc work here too), save a
+# screenshot of the console to screen.png and the serial log to serial.log.
+#   ./run-headless.sh [seconds to wait before the screenshot, default 8]
 set -e
 cd "$(dirname "$0")"
-cargo bootimage
+cargo build
 S=$(mktemp -d)
-qemu-system-x86_64 -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust-os.bin \
-  -display none -monitor unix:$S/mon.sock,server,nowait -daemonize -pidfile $S/q.pid
-sleep 3
+RUSTOS_DISPLAY=none RUSTOS_SERIAL="file:$S/serial.log" \
+RUSTOS_QEMU_EXTRA="-monitor unix:$S/mon.sock,server,nowait -daemonize -pidfile $S/q.pid" \
+  tools/runner.sh target/x86_64-rust_os/debug/rust-os
+sleep "${1:-8}"
 echo "screendump $S/screen.ppm" | socat - unix-connect:$S/mon.sock >/dev/null
 sleep 1; kill "$(cat $S/q.pid)"
 convert $S/screen.ppm screen.png && echo "Saved screen.png"
+cp "$S/serial.log" serial.log && echo "Saved serial.log"
 rm -rf "$S"

@@ -1,7 +1,18 @@
-//! The VGA text console as a VT100/ANSI terminal (enough of xterm's dialect for
-//! BusyBox's line editor, vi, less and top), plus print!/println! for the kernel.
+//! The console as a VT100/ANSI terminal (enough of xterm's dialect for BusyBox's line
+//! editor, vi, less and top), plus print!/println! for the kernel.
 //!
-//! Row 0 belongs to the status bar; the terminal is rows 1..25 (24 x 80).
+//! The screen is a grid of VGA-style cells (attribute << 8 | code page 437 byte) kept in
+//! RAM. A display backend shows it:
+//! * `fbcon`: the boot framebuffer (UEFI GOP or VESA), rendered with a bitmap font. Only
+//!   cells that changed since the last `flush` are redrawn, and the framebuffer is never
+//!   read, so scrolling is a redraw from the grid.
+//! * VGA text mode at 0xB8000 (BIOS boots without a framebuffer): cells are mirrored
+//!   into the text buffer as they change.
+//! * none (before `attach`): output only accumulates in the grid and appears once a
+//!   backend is attached.
+//!
+//! Row 0 belongs to the status bar; the terminal is rows 1.. (80 x 24 on VGA text,
+//! whatever fits on a framebuffer).
 //! Supported: cursor movement and addressing, erase in line/display, insert/delete
 //! lines and characters, scroll regions, SGR colors (16 colors, bold, reverse),
 //! save/restore cursor, the alternate screen (?1049), cursor visibility (?25), cursor
@@ -9,7 +20,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
-use lazy_static::lazy_static;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 
@@ -23,11 +33,13 @@ pub enum Color {
 
 const fn color_code(fg: Color, bg: Color) -> u8 { (bg as u8) << 4 | fg as u8 }
 
-pub const HEIGHT: usize = 25;
-pub const WIDTH: usize = 80;
-/// Terminal rows (everything below the status bar).
-pub const ROWS: usize = HEIGHT - 1;
-const BUFFER: *mut u16 = 0xb8000 as *mut u16;
+/// Largest grid a framebuffer can get (bigger screens get a scaled font / margins).
+pub const MAX_COLS: usize = 256;
+pub const MAX_ROWS: usize = 128;
+const VGA_TEXT: u64 = 0xB8000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend { None, VgaText, Framebuffer }
 /// ANSI color number -> VGA color number.
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
 
@@ -35,6 +47,15 @@ const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
 enum Parse { Normal, Esc, Csi, Skip1 }
 
 pub struct Writer {
+    /// Screen size in cells; row 0 is the status bar, rows 1.. the terminal.
+    width: usize,
+    height: usize,
+    /// Terminal rows (height - 1).
+    rows: usize,
+    cells: [u16; MAX_COLS * MAX_ROWS],
+    /// Rows changed since the last flush (framebuffer backend).
+    dirty: [bool; MAX_ROWS],
+    backend: Backend,
     row: usize,
     col: usize,
     wrap_pending: bool,
@@ -58,15 +79,38 @@ pub struct Writer {
 }
 
 impl Writer {
-    fn put(row: usize, col: usize, cell: u16) {
-        unsafe { BUFFER.add(row * WIDTH + col).write_volatile(cell) }
+    pub const fn new() -> Writer {
+        Writer {
+            width: 80, height: 25, rows: 24,
+            cells: [0x0720; MAX_COLS * MAX_ROWS], dirty: [true; MAX_ROWS], backend: Backend::None,
+            row: 0, col: 0, wrap_pending: false,
+            default_fg: Color::LightGreen as u8, default_bg: 0, fg: Color::LightGreen as u8, bg: 0,
+            bold: false, reverse: false, top: 0, bottom: 23, saved: (0, 0),
+            state: Parse::Normal, params: [0; 16], nparams: 0, private: false, cursor_visible: true,
+            alt_saved: None, responses: Vec::new(),
+        }
     }
-    pub fn get(row: usize, col: usize) -> u16 {
-        unsafe { BUFFER.add(row * WIDTH + col).read_volatile() }
+
+    fn put(&mut self, row: usize, col: usize, cell: u16) {
+        if row >= self.height || col >= self.width { return; }
+        let i = row * MAX_COLS + col;
+        if self.cells[i] == cell { return; }
+        self.cells[i] = cell;
+        self.dirty[row] = true;
+        if self.backend == Backend::VgaText {
+            let p = (crate::boot::PHYS_OFFSET + VGA_TEXT) as *mut u16;
+            unsafe { p.add(row * 80 + col).write_volatile(cell) }
+        }
     }
+    /// The cell at a screen position (row 0 = status bar).
+    pub fn get(&self, row: usize, col: usize) -> u16 { self.cells[row * MAX_COLS + col] }
     /// Terminal row -> screen row.
-    fn cell(&self, r: usize, c: usize, v: u16) { Self::put(r + 1, c, v) }
-    fn cell_get(&self, r: usize, c: usize) -> u16 { Self::get(r + 1, c) }
+    fn cell(&mut self, r: usize, c: usize, v: u16) { self.put(r + 1, c, v) }
+    fn cell_get(&self, r: usize, c: usize) -> u16 { self.get(r + 1, c) }
+
+    /// Screen size in cells (columns, rows including the status bar).
+    pub fn size(&self) -> (usize, usize) { (self.width, self.height) }
+    pub fn backend(&self) -> Backend { self.backend }
 
     fn attr(&self) -> u8 {
         let fg = self.fg | if self.bold { 8 } else { 0 };
@@ -82,7 +126,7 @@ impl Writer {
     fn scroll_up(&mut self, top: usize, bottom: usize, n: usize) {
         let n = n.min(bottom + 1 - top);
         for r in top..=bottom {
-            for c in 0..WIDTH {
+            for c in 0..self.width {
                 let v = if r + n <= bottom { self.cell_get(r + n, c) } else { self.blank() };
                 self.cell(r, c, v);
             }
@@ -92,7 +136,7 @@ impl Writer {
     fn scroll_down(&mut self, top: usize, bottom: usize, n: usize) {
         let n = n.min(bottom + 1 - top);
         for r in (top..=bottom).rev() {
-            for c in 0..WIDTH {
+            for c in 0..self.width {
                 let v = if r >= top + n { self.cell_get(r - n, c) } else { self.blank() };
                 self.cell(r, c, v);
             }
@@ -101,11 +145,11 @@ impl Writer {
 
     fn line_feed(&mut self) {
         if self.row == self.bottom { self.scroll_up(self.top, self.bottom, 1); }
-        else if self.row < ROWS - 1 { self.row += 1; }
+        else if self.row < self.rows - 1 { self.row += 1; }
     }
 
     fn erase(&mut self, r: usize, from: usize, to: usize) {
-        for c in from..to.min(WIDTH) { self.cell(r, c, self.blank()); }
+        for c in from..to.min(self.width) { self.cell(r, c, self.blank()); }
     }
 
     fn print_char(&mut self, b: u8) {
@@ -115,7 +159,7 @@ impl Writer {
             self.line_feed();
         }
         self.cell(self.row, self.col, (self.attr() as u16) << 8 | b as u16);
-        if self.col == WIDTH - 1 { self.wrap_pending = true; } else { self.col += 1; }
+        if self.col == self.width - 1 { self.wrap_pending = true; } else { self.col += 1; }
     }
 
     // ---------------- the escape-sequence parser ----------------
@@ -127,7 +171,7 @@ impl Writer {
                 b'\n' | 0x0b | 0x0c => { self.col = 0; self.wrap_pending = false; self.line_feed(); } // \n implies \r (ONLCR)
                 b'\r' => { self.col = 0; self.wrap_pending = false; }
                 0x08 => { self.wrap_pending = false; self.col = self.col.saturating_sub(1); }
-                b'\t' => { self.col = ((self.col / 8 + 1) * 8).min(WIDTH - 1); }
+                b'\t' => { self.col = ((self.col / 8 + 1) * 8).min(self.width - 1); }
                 0x07 | 0x00 | 0x0e | 0x0f => {}
                 0x20..=0x7e => self.print_char(b),
                 0x80..=0xbf => {} // UTF-8 continuation bytes: the lead byte already drew a box
@@ -172,44 +216,44 @@ impl Writer {
         if cmd != b'm' { self.wrap_pending = false; }
         match cmd {
             b'A' => self.row = self.row.saturating_sub(n).max(if self.row >= self.top { self.top } else { 0 }),
-            b'B' => self.row = (self.row + n).min(if self.row <= self.bottom { self.bottom } else { ROWS - 1 }),
-            b'C' => self.col = (self.col + n).min(WIDTH - 1),
+            b'B' => self.row = (self.row + n).min(if self.row <= self.bottom { self.bottom } else { self.rows - 1 }),
+            b'C' => self.col = (self.col + n).min(self.width - 1),
             b'D' => self.col = self.col.saturating_sub(n),
-            b'E' => { self.row = (self.row + n).min(ROWS - 1); self.col = 0; }
+            b'E' => { self.row = (self.row + n).min(self.rows - 1); self.col = 0; }
             b'F' => { self.row = self.row.saturating_sub(n); self.col = 0; }
-            b'G' | b'`' => self.col = (n - 1).min(WIDTH - 1),
-            b'd' => self.row = (n - 1).min(ROWS - 1),
-            b'H' | b'f' => { self.row = (self.p(0, 1) - 1).min(ROWS - 1); self.col = (self.p(1, 1) - 1).min(WIDTH - 1); }
+            b'G' | b'`' => self.col = (n - 1).min(self.width - 1),
+            b'd' => self.row = (n - 1).min(self.rows - 1),
+            b'H' | b'f' => { self.row = (self.p(0, 1) - 1).min(self.rows - 1); self.col = (self.p(1, 1) - 1).min(self.width - 1); }
             b'J' => match self.p(0, 0) {
-                0 => { self.erase(self.row, self.col, WIDTH); for r in self.row + 1..ROWS { self.erase(r, 0, WIDTH); } }
-                1 => { for r in 0..self.row { self.erase(r, 0, WIDTH); } self.erase(self.row, 0, self.col + 1); }
-                _ => for r in 0..ROWS { self.erase(r, 0, WIDTH); },
+                0 => { self.erase(self.row, self.col, self.width); for r in self.row + 1..self.rows { self.erase(r, 0, self.width); } }
+                1 => { for r in 0..self.row { self.erase(r, 0, self.width); } self.erase(self.row, 0, self.col + 1); }
+                _ => for r in 0..self.rows { self.erase(r, 0, self.width); },
             },
             b'K' => match self.p(0, 0) {
-                0 => self.erase(self.row, self.col, WIDTH),
+                0 => self.erase(self.row, self.col, self.width),
                 1 => self.erase(self.row, 0, self.col + 1),
-                _ => self.erase(self.row, 0, WIDTH),
+                _ => self.erase(self.row, 0, self.width),
             },
             b'L' => if (self.top..=self.bottom).contains(&self.row) { self.scroll_down(self.row, self.bottom, n) },
             b'M' => if (self.top..=self.bottom).contains(&self.row) { self.scroll_up(self.row, self.bottom, n) },
             b'S' => self.scroll_up(self.top, self.bottom, n),
             b'T' => self.scroll_down(self.top, self.bottom, n),
             b'P' => {
-                for c in self.col..WIDTH {
-                    let v = if c + n < WIDTH { self.cell_get(self.row, c + n) } else { self.blank() };
+                for c in self.col..self.width {
+                    let v = if c + n < self.width { self.cell_get(self.row, c + n) } else { self.blank() };
                     self.cell(self.row, c, v);
                 }
             }
             b'@' => {
-                for c in (self.col..WIDTH).rev() {
+                for c in (self.col..self.width).rev() {
                     let v = if c >= self.col + n { self.cell_get(self.row, c - n) } else { self.blank() };
                     self.cell(self.row, c, v);
                 }
             }
             b'X' => self.erase(self.row, self.col, self.col + n),
             b'r' => {
-                let (t, b) = (self.p(0, 1) - 1, self.p(1, ROWS) - 1);
-                if t < b && b < ROWS { self.top = t; self.bottom = b; }
+                let (t, b) = (self.p(0, 1) - 1, self.p(1, self.rows) - 1);
+                if t < b && b < self.rows { self.top = t; self.bottom = b; }
                 self.row = 0; self.col = 0;
             }
             b's' => self.saved = (self.row, self.col),
@@ -276,13 +320,13 @@ impl Writer {
 
     fn alt_screen(&mut self, on: bool) {
         if on && self.alt_saved.is_none() {
-            let mut buf = alloc::vec![0u16; ROWS * WIDTH].into_boxed_slice();
-            for r in 0..ROWS { for c in 0..WIDTH { buf[r * WIDTH + c] = self.cell_get(r, c); } }
+            let mut buf = alloc::vec![0u16; self.rows * self.width].into_boxed_slice();
+            for r in 0..self.rows { for c in 0..self.width { buf[r * self.width + c] = self.cell_get(r, c); } }
             self.alt_saved = Some((buf, self.row, self.col));
-            for r in 0..ROWS { self.erase(r, 0, WIDTH); }
+            for r in 0..self.rows { self.erase(r, 0, self.width); }
         } else if !on {
             if let Some((buf, r0, c0)) = self.alt_saved.take() {
-                for r in 0..ROWS { for c in 0..WIDTH { self.cell(r, c, buf[r * WIDTH + c]); } }
+                for r in 0..self.rows { for c in 0..self.width { self.cell(r, c, buf[r * self.width + c]); } }
                 self.row = r0; self.col = c0;
             }
         }
@@ -290,27 +334,79 @@ impl Writer {
 
     fn reset(&mut self) {
         self.fg = self.default_fg; self.bg = self.default_bg; self.bold = false; self.reverse = false;
-        self.top = 0; self.bottom = ROWS - 1; self.cursor_visible = true;
-        for r in 0..ROWS { self.erase(r, 0, WIDTH); }
+        self.top = 0; self.bottom = self.rows - 1; self.cursor_visible = true;
+        for r in 0..self.rows { self.erase(r, 0, self.width); }
         self.row = 0; self.col = 0; self.wrap_pending = false;
     }
 
-    /// Move the blinking hardware cursor to where the terminal cursor is.
-    pub fn update_hw_cursor(&self) {
-        unsafe {
-            let mut idx = Port::<u8>::new(0x3D4);
-            let mut data = Port::<u8>::new(0x3D5);
-            if !self.cursor_visible {
-                idx.write(0x0A); data.write(0x20);
-                return;
-            }
-            idx.write(0x0A); data.write(13); // cursor: scanlines 13..14 (an underline)
-            idx.write(0x0B); data.write(14);
-            let pos = ((self.row + 1) * WIDTH + self.col.min(WIDTH - 1)) as u16;
-            idx.write(0x0F); data.write(pos as u8);
-            idx.write(0x0E); data.write((pos >> 8) as u8);
+    /// Show the cursor where the terminal cursor is: the hardware cursor in VGA text
+    /// mode; the framebuffer draws its own at the next flush.
+    pub fn update_hw_cursor(&mut self) {
+        match self.backend {
+            Backend::VgaText => unsafe {
+                let mut idx = Port::<u8>::new(0x3D4);
+                let mut data = Port::<u8>::new(0x3D5);
+                if !self.cursor_visible {
+                    idx.write(0x0A); data.write(0x20);
+                    return;
+                }
+                idx.write(0x0A); data.write(13); // cursor: scanlines 13..14 (an underline)
+                idx.write(0x0B); data.write(14);
+                let pos = ((self.row + 1) * 80 + self.col.min(79)) as u16;
+                idx.write(0x0F); data.write(pos as u8);
+                idx.write(0x0E); data.write((pos >> 8) as u8);
+            },
+            Backend::Framebuffer => self.flush(),
+            Backend::None => {}
         }
     }
+
+    /// Push changed cells to the framebuffer.
+    pub fn flush(&mut self) {
+        if self.backend != Backend::Framebuffer { return; }
+        let cursor = if self.cursor_visible { Some((self.row + 1, self.col.min(self.width - 1))) } else { None };
+        crate::fbcon::render(&self.cells, MAX_COLS, &mut self.dirty[..self.height], self.width, cursor);
+    }
+
+    /// Pick the display: the framebuffer when the bootloader found one, else VGA text.
+    /// Resizes the grid to fit; what was printed before stays (top-left).
+    pub fn attach(&mut self, backend: Backend, cols: usize, rows: usize) {
+        let (cols, rows) = match backend {
+            Backend::Framebuffer => (cols.clamp(20, MAX_COLS), rows.clamp(4, MAX_ROWS)),
+            _ => (80, 25),
+        };
+        // Keep the most recent lines when the new screen is shorter.
+        if rows < self.height {
+            let shift = (self.row + 2).saturating_sub(rows);
+            if shift > 0 {
+                for r in 1..rows {
+                    for c in 0..MAX_COLS {
+                        self.cells[r * MAX_COLS + c] = self.cells.get((r + shift) * MAX_COLS + c).copied().unwrap_or(0x0720);
+                    }
+                }
+                self.row -= shift;
+            }
+        }
+        let blank = (self.default_bg as u16) << 12 | (self.default_fg as u16) << 8 | b' ' as u16;
+        for r in 0..MAX_ROWS {
+            for c in 0..MAX_COLS {
+                if r >= self.height.min(rows) || c >= self.width.min(cols) { self.cells[r * MAX_COLS + c] = blank; }
+            }
+        }
+        self.width = cols; self.height = rows; self.rows = rows - 1;
+        self.top = 0; self.bottom = self.rows - 1;
+        self.row = self.row.min(self.rows - 1); self.col = self.col.min(cols - 1);
+        self.backend = backend;
+        self.dirty = [true; MAX_ROWS];
+        if backend == Backend::VgaText {
+            let p = (crate::boot::PHYS_OFFSET + VGA_TEXT) as *mut u16;
+            for r in 0..25 { for c in 0..80 { unsafe { p.add(r * 80 + c).write_volatile(self.cells[r * MAX_COLS + c]) } } }
+        }
+        self.update_hw_cursor();
+    }
+
+    /// Redraw everything at the next flush (the framebuffer moved).
+    pub fn invalidate(&mut self) { self.dirty = [true; MAX_ROWS]; }
 
     // ---------------- kernel-facing API ----------------
 
@@ -330,15 +426,16 @@ impl Writer {
     /// Write text at a fixed screen position without moving the cursor (the status bar).
     pub fn write_at(&mut self, row: usize, col: usize, text: &str, fg: Color, bg: Color) {
         let color = color_code(fg, bg) as u16;
-        for (i, b) in text.bytes().enumerate().take(WIDTH.saturating_sub(col)) {
-            Self::put(row, col + i, color << 8 | b as u16);
+        for (i, b) in text.bytes().enumerate().take(self.width.saturating_sub(col)) {
+            self.put(row, col + i, color << 8 | b as u16);
         }
+        self.flush();
     }
 
     pub fn disable_hw_cursor(&mut self) { self.cursor_visible = false; self.update_hw_cursor(); }
 
     pub fn clear_screen(&mut self) {
-        for r in 0..ROWS { self.erase(r, 0, WIDTH); }
+        for r in 0..self.rows { self.erase(r, 0, self.width); }
         self.row = 0; self.col = 0;
         self.cursor_visible = true;
         self.update_hw_cursor();
@@ -349,15 +446,10 @@ impl fmt::Write for Writer {
     fn write_str(&mut self, s: &str) -> fmt::Result { self.write_string(s); Ok(()) }
 }
 
-lazy_static! {
-    pub static ref WRITER: Mutex<Writer> = Mutex::new(Writer {
-        row: 0, col: 0, wrap_pending: false,
-        default_fg: Color::LightGreen as u8, default_bg: 0, fg: Color::LightGreen as u8, bg: 0,
-        bold: false, reverse: false, top: 0, bottom: ROWS - 1, saved: (0, 0),
-        state: Parse::Normal, params: [0; 16], nparams: 0, private: false, cursor_visible: true,
-        alt_saved: None, responses: Vec::new(),
-    });
-}
+pub static WRITER: Mutex<Writer> = Mutex::new(Writer::new());
+
+/// Screen size in cells (columns, rows including the status bar).
+pub fn size() -> (usize, usize) { x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().size()) }
 
 #[macro_export]
 macro_rules! print {
@@ -405,7 +497,7 @@ fn println_lands_on_screen() {
         write!(w, "\n{}", s).unwrap();
         let row = w.row();
         for (i, c) in s.chars().enumerate() {
-            assert_eq!(char::from(Writer::get(row, i) as u8), c);
+            assert_eq!(char::from(w.get(row, i) as u8), c);
         }
         writeln!(w).unwrap();
     });
@@ -415,11 +507,12 @@ fn println_lands_on_screen() {
 fn escape_sequences() {
     // (No heap in this test kernel, so no cursor-report check here: see tests/terminal.rs.)
     // Clear, move to row 3 col 5, write in reverse video, then insert a char before it.
+    let get = |r, c| x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().get(r, c));
     print_bytes(b"\x1b[2J\x1b[3;5H\x1b[7mX\x1b[0m");
-    assert_eq!(char::from(Writer::get(3, 4) as u8), 'X');
-    assert_eq!(Writer::get(3, 4) >> 8, 0x20); // reversed light green on black: black on green
+    assert_eq!(char::from(get(3, 4) as u8), 'X');
+    assert_eq!(get(3, 4) >> 8, 0x20); // reversed light green on black: black on green
     print_bytes(b"\x1b[3;5H\x1b[@Y");
-    assert_eq!(char::from(Writer::get(3, 4) as u8), 'Y');
-    assert_eq!(char::from(Writer::get(3, 5) as u8), 'X');
+    assert_eq!(char::from(get(3, 4) as u8), 'Y');
+    assert_eq!(char::from(get(3, 5) as u8), 'X');
     print_bytes(b"\x1b[2J\x1b[H");
 }

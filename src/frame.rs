@@ -21,7 +21,7 @@
 //! Locking: one spin lock, taken with interrupts disabled. It is the innermost lock of
 //! the memory subsystem (see the order in memory.rs): code holding it calls nothing that
 //! takes another lock.
-use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
+use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::PhysAddr;
@@ -151,17 +151,31 @@ impl Buddy {
 
 static BUDDY: Mutex<Option<Buddy>> = Mutex::new(None);
 /// The boot memory map, kept for "is this RAM?" questions (ioremap).
-static MAP: spin::Once<&'static MemoryMap> = spin::Once::new();
+static MAP: spin::Once<&'static [MemoryRegion]> = spin::Once::new();
+
+/// Is a boot memory-map region RAM (free, used by the kernel/bootloader/firmware, or
+/// ACPI tables)? Reserved ranges, MMIO and bad memory are not.
+pub fn is_ram(kind: MemoryRegionKind) -> bool {
+    match kind {
+        MemoryRegionKind::Usable | MemoryRegionKind::Bootloader => true,
+        // UEFI types: 1-7 loader/boot services/runtime code+data, conventional;
+        // 9 ACPI reclaim, 10 ACPI NVS, 14 persistent memory.
+        MemoryRegionKind::UnknownUefi(t) => matches!(t, 1..=7 | 9 | 10 | 14),
+        // E820 types: 1 usable (already `Usable`), 3 ACPI, 4 NVS.
+        MemoryRegionKind::UnknownBios(t) => matches!(t, 1 | 3 | 4),
+        _ => false,
+    }
+}
 
 /// Does `[start, end)` overlap memory the firmware reported as RAM (usable, used by
 /// the kernel/bootloader, or ACPI tables)? Device memory never does.
 pub fn overlaps_ram(start: u64, end: u64) -> bool {
     let Some(map) = MAP.get() else { return false };
-    map.iter().any(|r| {
-        let ram = !matches!(r.region_type, MemoryRegionType::Reserved | MemoryRegionType::BadMemory | MemoryRegionType::Empty);
-        ram && r.range.start_addr() < end && start < r.range.end_addr()
-    })
+    map.iter().any(|r| is_ram(r.kind) && r.start < end && start < r.end)
 }
+
+/// The boot memory map (empty before `init`).
+pub fn memory_map() -> &'static [MemoryRegion] { MAP.get().copied().unwrap_or(&[]) }
 /// Frames reserved for the allocator's own state array.
 static META_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -169,11 +183,11 @@ fn with<R>(f: impl FnOnce(&mut Buddy) -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| f(BUDDY.lock().as_mut().expect("frame::init not called")))
 }
 
-fn usable(map: &MemoryMap) -> impl Iterator<Item = (u64, u64)> + '_ {
-    map.iter().filter(|r| r.region_type == MemoryRegionType::Usable).map(|r| {
+fn usable(map: &[MemoryRegion]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    map.iter().filter(|r| r.kind == MemoryRegionKind::Usable).map(|r| {
         // Frame 0 stays out (0 means "no block" in the free lists).
-        let s = ((r.range.start_addr() + PAGE - 1) & !(PAGE - 1)).max(PAGE);
-        let e = r.range.end_addr() & !(PAGE - 1);
+        let s = ((r.start + PAGE - 1) & !(PAGE - 1)).max(PAGE);
+        let e = r.end & !(PAGE - 1);
         (s, e.max(s))
     })
 }
@@ -183,7 +197,7 @@ fn usable(map: &MemoryMap) -> impl Iterator<Item = (u64, u64)> + '_ {
 ///
 /// # Safety
 /// Every `Usable` region must really be unused and mapped at `phys_offset`.
-pub unsafe fn init(map: &'static MemoryMap, phys_offset: u64) {
+pub unsafe fn init(map: &'static [MemoryRegion], phys_offset: u64) {
     MAP.call_once(|| map);
     let max_addr = usable(map).map(|(_, e)| e).max().expect("no usable memory");
     let max_pfn = max_addr / PAGE;

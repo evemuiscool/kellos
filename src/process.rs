@@ -9,15 +9,15 @@
 //! and is the idle thread, halting the CPU when nothing else can run.
 //!
 //! Address space layout (per process):
-//!   0x0000_0000..0x4000_0000      first GiB: kernel image, VGA, bootloader (kernel-only)
+//!   0x0000_0000..0x4000_0000      first GiB: unmapped (null-pointer guard)
 //!   0x4000_0000..0x80_0000_0000   user space, private to the process (~511 GiB)
 //!     0x4040_0000                 programs are linked here (< 2 GiB for the small code model)
 //!     0x10_0000_0000              mmap() region
 //!     0x7F_FFFF_F000              top of the user stack (guard page above)
 //!   higher half                   physical memory map, heap, kernel stack (shared)
 //!
-//! Each process has its own PML4 and its own PML3 for slot 0. Entry 0 of that PML3 points
-//! at the kernel's first-GiB tables (no USER bit); entries 1..512 belong to the process.
+//! Each process has its own PML4 and its own PML3 for slot 0 (entries 1..512 belong to the
+//! process; entry 0 stays empty). The kernel lives entirely in the higher half.
 use crate::elf::{self, PF_W, PF_X};
 use crate::fs::{self, FileRef};
 use crate::memory::{self, Memory};
@@ -745,11 +745,7 @@ fn new_address_space(m: &mut Memory) -> Result<PhysFrame, &'static str> {
         return Err("out of physical memory");
     };
     let kernel_l4 = table(m, m.kernel_l4);
-    let kernel_l3 = table(m, kernel_l4[0].frame().expect("kernel has no low mappings?"));
-    if let Some(i) = (1..512).find(|&i| !kernel_l3[i].is_unused()) {
-        panic!("kernel maps {:#x}, inside the user region", (i as u64) << 30);
-    }
-    table(m, l3)[0] = kernel_l3[0].clone();
+    assert!(kernel_l4[0].is_unused(), "the kernel maps something in PML4[0] (user space)");
     let new_l4 = table(m, l4);
     for i in 1..512 { new_l4[i] = kernel_l4[i].clone(); }
     new_l4[0].set_frame(l3, USER_TABLE_FLAGS);

@@ -11,11 +11,15 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 pub mod acpi;
+pub mod ahci;
 pub mod allocator;
 pub mod ata;
+pub mod block;
+pub mod boot;
 pub mod dma;
 pub mod elf;
 pub mod ext2;
+pub mod fbcon;
 pub mod frame;
 pub mod fs;
 pub mod gdt;
@@ -52,14 +56,62 @@ pub fn init() {
     time::init(); // RTC + TSC calibration (needs the timer running)
 }
 
+pub use boot::BOOTLOADER_CONFIG;
+pub use bootloader_api::{entry_point, BootInfo};
+
+/// Pick the console display from the boot information: the bootloader's framebuffer
+/// (UEFI GOP / VESA) if there is one, else VGA text mode. Safe to call before anything
+/// else (no heap needed) and more than once.
+pub fn init_console(boot_info: &'static BootInfo) {
+    let h = boot::take(boot_info);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut w = vga::WRITER.lock();
+        if w.backend() != vga::Backend::None { return; }
+        match h.framebuffer {
+            Some((virt, info)) => {
+                let (cols, rows) = fbcon::init(virt, info);
+                w.attach(vga::Backend::Framebuffer, cols, rows);
+            }
+            None => {
+                serial_println!("[console] no framebuffer: VGA text mode");
+                w.attach(vga::Backend::VgaText, 80, 25);
+            }
+        }
+    });
+}
+
+/// Re-map the framebuffer write-combining (much faster than the bootloader's mapping,
+/// which gets whatever the MTRRs say, usually UC) and drop the bootloader's mapping.
+fn remap_framebuffer_wc() {
+    let Some((virt, len)) = fbcon::mapping() else { return };
+    if memory::slot_base(boot::BOOT_FB_SLOT) > virt || virt >= memory::slot_base(boot::BOOT_FB_SLOT) + memory::SLOT_SIZE {
+        return; // already remapped
+    }
+    let Some(phys) = memory::kernel_virt_to_phys(virt) else { return };
+    match vmm::ioremap(phys, len as u64, pat::CacheType::WriteCombining) {
+        Ok(wc) => {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let _w = vga::WRITER.lock(); // no rendering while the base moves
+                fbcon::set_base(wc);
+                memory::clear_kernel_slot(boot::BOOT_FB_SLOT);
+            });
+            serial_println!("[fbcon] framebuffer {:#x} (+{:#x}) remapped write-combining at {:#x}", phys, len, wc);
+        }
+        Err(e) => serial_println!("[fbcon] keeping the bootloader's framebuffer mapping (ioremap: {})", e),
+    }
+}
+
 /// Paging, frame allocator and kernel heap, then the platform (ACPI tables, APIC
 /// interrupt routing, PCIe). Call after `init`. Returns usable RAM in bytes.
-pub fn init_memory(boot_info: &'static bootloader::BootInfo) -> u64 {
+pub fn init_memory(boot_info: &'static BootInfo) -> u64 {
+    init_console(boot_info);
     memory::init(boot_info);
+    remap_framebuffer_wc();
     pat::log_mtrrs();
     let ram = frame::stats().total_frames * 4096;
-    // bootloader 0.9 gives us no RSDP; a UEFI loader would pass it here.
-    init_platform(None);
+    // The bootloader passes the RSDP (UEFI: from the system table; BIOS: its own scan).
+    // acpi::init(None) falls back to scanning the BIOS areas.
+    init_platform(boot::handover().and_then(|h| h.rsdp));
     ram
 }
 
@@ -84,17 +136,25 @@ pub fn init_platform(rsdp: Option<u64>) {
 /// Turn on SSE for user programs: every x86_64 binary assumes SSE2 exists, and
 /// compilers vectorise ordinary loops with it. (The kernel itself is built soft-float,
 /// so it never touches these registers and there's nothing to save on syscalls.)
+///
+/// Everything is set explicitly rather than inherited: UEFI firmware may leave
+/// CR4.OSXSAVE on (then CPUID tells programs AVX state is OS-managed, but context
+/// switches only FXSAVE the SSE state), so it is turned off, like it is after a BIOS
+/// boot; programs then see no AVX and stick to SSE.
 fn enable_sse() {
     use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
     unsafe {
         Cr0::update(|f| {
-            f.remove(Cr0Flags::EMULATE_COPROCESSOR);
+            f.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
             f.insert(Cr0Flags::MONITOR_COPROCESSOR);
             // Ring 0 honours read-only pages too: a kernel write into a copy-on-write
             // page must fault rather than silently modify the other process's memory.
             f.insert(Cr0Flags::WRITE_PROTECT);
         });
-        Cr4::update(|f| f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
+        Cr4::update(|f| {
+            f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+            f.remove(Cr4Flags::OSXSAVE);
+        });
     }
 }
 
@@ -132,15 +192,29 @@ pub fn test_runner(tests: &[&dyn Testable]) {
 
 pub fn test_panic_handler(info: &PanicInfo) -> ! {
     serial_println!("[failed]\n\nError: {}\n", info);
+    panic_to_screen(info);
     exit_qemu(QemuExitCode::Failed);
     hlt_loop();
 }
 
-#[cfg(test)]
-bootloader::entry_point!(test_kernel_main);
+/// Print a panic message on the console even if the panicking code held its locks.
+pub fn panic_to_screen(info: &PanicInfo) {
+    use core::fmt::Write;
+    x86_64::instructions::interrupts::disable();
+    unsafe {
+        if vga::WRITER.is_locked() { vga::WRITER.force_unlock(); }
+        fbcon::force_unlock();
+    }
+    let mut w = vga::WRITER.lock();
+    let _ = write!(w, "\x1b[0m\x1b[1;37;41mKERNEL PANIC: {}\x1b[0m\n", info);
+}
 
 #[cfg(test)]
-fn test_kernel_main(_boot_info: &'static bootloader::BootInfo) -> ! {
+bootloader_api::entry_point!(test_kernel_main, config = &BOOTLOADER_CONFIG);
+
+#[cfg(test)]
+fn test_kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    init_console(boot_info);
     init();
     test_main();
     hlt_loop();

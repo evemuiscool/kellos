@@ -819,7 +819,7 @@ const TIOCGWINSZ: u64 = 0x5413;
 fn sys_ioctl(fd: u64, req: u64, arg: u64) -> SysResult {
     if !get_file(fd)?.lock().is_tty() { return Err(ENOTTY); }
     match req {
-        TIOCGWINSZ => { write_user(arg, [crate::vga::HEIGHT as u16 - 1, crate::vga::WIDTH as u16, 0u16, 0u16])?; Ok(0) }
+        TIOCGWINSZ => { let (w, h) = crate::vga::size(); write_user(arg, [h as u16 - 1, w as u16, 0u16, 0u16])?; Ok(0) }
         TCGETS => { write_user(arg, tty::termios())?; Ok(0) }
         TCSETS | TCSETSW | TCSETSF => { let t: tty::Termios = read_user(arg)?; tty::set_termios(t, req == TCSETSF); Ok(0) }
         TCFLSH => { if arg != 1 { tty::set_termios(tty::termios(), true); } Ok(0) }

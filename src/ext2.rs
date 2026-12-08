@@ -1,4 +1,4 @@
-//! ext2 filesystem, read/write, on the ATA disk. Mounted at /disk.
+//! ext2 filesystem, read/write, on any `BlockDevice`. Mounted at /disk.
 //!
 //! Supports what `mkfs.ext2` produces by default (revision 1, `filetype` feature, sparse
 //! superblocks, any block size): files with direct/indirect/double/triple-indirect
@@ -6,7 +6,8 @@
 //! consistent so `e2fsck` is happy. Not supported (yet): hashed-directory indexes (we
 //! clear the index flag when we modify a directory, like a non-htree kernel would),
 //! symlinks, hard links via link(), journaling (that would be ext3).
-use crate::ata::Ata;
+use crate::block::BlockDevice;
+use alloc::sync::Arc;
 use crate::syscall::errno::*;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -58,7 +59,7 @@ impl Inode {
 }
 
 pub struct Ext2 {
-    disk: Ata,
+    disk: Arc<dyn BlockDevice>,
     bs: usize,
     sb: Vec<u8>,
     gdt: Vec<u8>,
@@ -74,9 +75,9 @@ pub struct Ext2 {
 pub struct Stat { pub ino: u32, pub mode: u16, pub size: u64, pub links: u16, pub mtime: u32 }
 
 impl Ext2 {
-    pub fn mount(disk: Ata) -> Result<Ext2, &'static str> {
+    pub fn mount(disk: Arc<dyn BlockDevice>) -> Result<Ext2, &'static str> {
         let mut sb = vec![0u8; 1024];
-        disk.read(2, &mut sb)?; // superblock lives at byte 1024
+        disk.read_checked(2, &mut sb)?; // superblock lives at byte 1024
         if rd16(&sb, 56) != 0xEF53 { return Err("no ext2 filesystem (bad magic)"); }
         let incompat = if rd32(&sb, 76) >= 1 { rd32(&sb, 96) } else { 0 };
         if incompat & !INCOMPAT_FILETYPE != 0 {
@@ -115,7 +116,7 @@ impl Ext2 {
         if let Some(d) = self.cache.get(&b) { return Ok(d.clone()); }
         let mut buf = vec![0u8; self.bs];
         let spb = (self.bs / 512) as u32;
-        self.disk.read(b * spb, &mut buf).map_err(|_| EIO)?;
+        self.disk.read_checked(b as u64 * spb as u64, &mut buf).map_err(|_| EIO)?;
         if self.cache.len() > 2048 { self.cache.clear(); }
         self.cache.insert(b, buf.clone());
         Ok(buf)
@@ -124,7 +125,7 @@ impl Ext2 {
     /// Write-through: the disk is always up to date.
     fn write_block(&mut self, b: u32, data: &[u8]) -> Result<(), i64> {
         let spb = (self.bs / 512) as u32;
-        self.disk.write(b * spb, data).map_err(|_| EIO)?;
+        self.disk.write(b as u64 * spb as u64, data).map_err(|_| EIO)?;
         self.cache.insert(b, data.to_vec());
         Ok(())
     }
@@ -308,7 +309,7 @@ impl Ext2 {
                 while run < max && self.bmap(&mut inode, pos / bs + run as u64, false)? == b + run as u32 { run += 1; }
                 let bytes = run * self.bs;
                 let spb = (self.bs / 512) as u32;
-                self.disk.read(b * spb, &mut out[done..done + bytes]).map_err(|_| EIO)?;
+                self.disk.read_checked(b as u64 * spb as u64, &mut out[done..done + bytes]).map_err(|_| EIO)?;
                 done += bytes;
                 continue;
             } else {
@@ -637,13 +638,26 @@ impl Ext2 {
 
 static DISK: Once<Mutex<Ext2>> = Once::new();
 
-/// Probe the second IDE disk and mount it. Returns a description for the boot log.
+/// Find the data disk and mount it: the first writable block device holding an ext2
+/// filesystem (QEMU's `disk.img` / test disk: on PIIX IDE or AHCI). Read-only devices
+/// (real disks, see block.rs) are never mounted. Returns a description for the log.
 pub fn init() -> Result<String, &'static str> {
-    let disk = Ata::primary_slave().ok_or("no second IDE disk")?;
-    let mb = disk.sectors as u64 * 512 >> 20;
-    let fs = Ext2::mount(disk)?;
-    let desc = alloc::format!("{} MiB ext2 \"{}\", {} KiB blocks, {} of {} blocks free",
-        mb, fs.label(), fs.block_size() / 1024, fs.free_blocks(), fs.total_blocks());
+    crate::block::probe();
+    let mut why = "no block device holds an ext2 filesystem";
+    let mut found = None;
+    for d in crate::block::devices() {
+        if d.read_only() { continue; }
+        let mut sb = vec![0u8; 1024];
+        if d.read_checked(2, &mut sb).is_err() || rd16(&sb, 56) != 0xEF53 { continue; }
+        match Ext2::mount(d.clone()) {
+            Ok(fs) => { found = Some((d, fs)); break; }
+            Err(e) => why = e,
+        }
+    }
+    let (disk, fs) = found.ok_or(why)?;
+    let mb = disk.sectors() * 512 >> 20;
+    let desc = alloc::format!("{} MiB ext2 \"{}\" on {}, {} KiB blocks, {} of {} blocks free",
+        mb, fs.label(), disk.name(), fs.block_size() / 1024, fs.free_blocks(), fs.total_blocks());
     DISK.call_once(|| Mutex::new(fs));
     Ok(desc)
 }

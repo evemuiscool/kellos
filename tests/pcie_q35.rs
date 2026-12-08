@@ -9,13 +9,13 @@
 
 extern crate alloc;
 
-use bootloader::{entry_point, BootInfo};
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use rust_os::pci::{self, Bar};
 
-entry_point!(main);
+entry_point!(main, config = &BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     test_main();
@@ -29,9 +29,10 @@ fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 fn running_on_q35_with_mcfg() {
     let a = rust_os::acpi::get().expect("ACPI");
     let m = a.mcfg.first().expect("q35 has an MCFG table");
-    assert_eq!(m.base, 0xB000_0000);
+    // SeaBIOS puts q35's ECAM at 0xB000_0000, OVMF at 0xE000_0000.
+    assert!(m.base == 0xB000_0000 || m.base == 0xE000_0000, "MCFG base {:#x}", m.base);
     let e = pci::ecam().expect("ECAM not in use");
-    assert_eq!(e.phys, 0xB000_0000);
+    assert_eq!(e.phys, m.base);
     assert_eq!(pci::config_space_size(), 4096);
     assert!(rust_os::interrupts::apic_mode());
     // q35 host bridge
