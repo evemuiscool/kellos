@@ -56,6 +56,7 @@ pub mod time;
 pub mod tty;
 pub mod usb;
 pub mod vga;
+pub mod vfs;
 pub mod vmm;
 
 /// Bring up the CPU tables and hardware interrupts.

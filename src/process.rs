@@ -176,6 +176,9 @@ pub struct Process {
     fx: Box<FxArea>,
     pub fds: Vec<Option<Fd>>,
     pub cwd: String,
+    /// Root and working directory in the VFS. Taken out (never dropped) under SCHED:
+    /// dropping the last reference to a dentry may do I/O.
+    pub fs: Option<crate::vfs::FsContext>,
     /// Pending/blocked signals, handlers, alarm.
     pub sig: crate::signal::SigState,
     /// argv joined with NULs (/proc/<pid>/cmdline) and the program path (/proc/<pid>/exe).
@@ -199,7 +202,7 @@ impl Process {
         Process {
             pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false,
             kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
-            fds: Vec::new(), cwd: "/".to_string(),
+            fds: Vec::new(), cwd: "/".to_string(), fs: None,
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
