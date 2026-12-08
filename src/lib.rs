@@ -10,6 +10,7 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
+pub mod acpi;
 pub mod allocator;
 pub mod ata;
 pub mod elf;
@@ -17,7 +18,10 @@ pub mod ext2;
 pub mod fs;
 pub mod gdt;
 pub mod interrupts;
+pub mod ioapic;
+pub mod lapic;
 pub mod memory;
+pub mod msi;
 pub mod net;
 pub mod pci;
 pub mod pipe;
@@ -38,15 +42,41 @@ pub fn init() {
     interrupts::init_idt();
     enable_sse();
     syscall::init();
-    interrupts::init_pit();
-    unsafe {
-        let mut pics = interrupts::PICS.lock();
-        pics.initialize();
-        // Only timer (IRQ0), keyboard (IRQ1) and the cascade (IRQ2) until drivers ask for more.
-        pics.write_masks(0b1111_1000, 0b1111_1111);
-    }
+    interrupts::init_pic(); // 8259 + PIT until init_memory switches to the APIC
     x86_64::instructions::interrupts::enable();
     time::init(); // RTC + TSC calibration (needs the timer running)
+}
+
+/// Paging, frame allocator and kernel heap, then the platform (ACPI tables, APIC
+/// interrupt routing, PCIe). Call after `init`. Returns usable RAM in bytes.
+pub fn init_memory(boot_info: &'static bootloader::BootInfo) -> u64 {
+    let phys = x86_64::VirtAddr::new(boot_info.physical_memory_offset);
+    let mut mapper = unsafe { memory::init(phys) };
+    let mut frames = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    let ram = frames.usable_bytes();
+    allocator::init_heap(&mut mapper, &mut frames).expect("heap initialization failed");
+    memory::install(phys, frames);
+    // bootloader 0.9 gives us no RSDP; a UEFI loader would pass it here.
+    init_platform(None);
+    ram
+}
+
+/// Firmware tables and interrupt controllers. Needs `memory::install`.
+pub fn init_platform(rsdp: Option<u64>) {
+    match acpi::init(rsdp) {
+        Ok(a) => serial_println!("[acpi] {}", a.summary()),
+        Err(e) => serial_println!("[acpi] unavailable: {}", e),
+    }
+    if let Err(e) = interrupts::init_apic() {
+        serial_println!("[apic] not used ({}), staying on the 8259 PIC", e);
+    }
+    match acpi::get().filter(|a| !a.mcfg.is_empty()) {
+        Some(a) => match pci::init_ecam(&a.mcfg) {
+            Ok(e) => serial_println!("[pci] ECAM at {:#x}, buses {}-{} (4 KiB config space)", e.phys, e.start_bus, e.end_bus),
+            Err(e) => serial_println!("[pci] ECAM unusable ({}), using port I/O", e),
+        },
+        None => serial_println!("[pci] no MCFG: legacy port I/O config access (256 bytes)"),
+    }
 }
 
 /// Turn on SSE for user programs: every x86_64 binary assumes SSE2 exists, and

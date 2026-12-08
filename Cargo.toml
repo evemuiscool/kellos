@@ -34,7 +34,10 @@ run-args = ["-m", "1G", "-serial", "stdio",
 # Tests get a pristine copy of a separate test disk every boot (snapshot=on discards writes).
 test-args = ["-m", "1G", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio", "-display", "none",
     "-drive", "file=target/test-disk.img,format=raw,if=ide,index=1,snapshot=on",
-    "-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
+    "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
+    "-device", "edu", "-device", "nvme,serial=rustos-msix"]
+# edu (PCI 1234:11e8) raises MSIs on command; nvme (1b36:0010, no drive attached) is
+# the MSI-X test device. See tests/msi.rs.
 test-success-exit-code = 33 # (0x10 << 1) | 1
 test-timeout = 300
 

@@ -14,17 +14,12 @@ use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use rust_os::process::{self, exited};
 use rust_os::{fs, net, programs, tty};
-use x86_64::VirtAddr;
 
 entry_point!(main);
 
 fn main(boot_info: &'static BootInfo) -> ! {
     rust_os::init();
-    let phys = VirtAddr::new(boot_info.physical_memory_offset);
-    let mut mapper = unsafe { rust_os::memory::init(phys) };
-    let mut frames = unsafe { rust_os::memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
-    rust_os::allocator::init_heap(&mut mapper, &mut frames).expect("heap init failed");
-    rust_os::memory::install(phys, frames);
+    rust_os::init_memory(boot_info);
     fs::init(programs::PROGRAMS);
     net::init().expect("no network");
     process::init();
@@ -62,6 +57,27 @@ fn ping_the_gateway() {
     assert!(out.contains("2 packets transmitted, 2 received, 0% packet loss"), "{}", out);
     assert!(!out.contains("[exit"), "ping should exit 0: {}", out);
     assert_eq!(st, exited(0));
+}
+
+/// The NIC's PCI INTx line is routed through the I/O APIC (level-triggered) and its
+/// interrupts actually arrive: ping completing alone doesn't prove it, the stack polls.
+#[test_case]
+fn nic_interrupts_arrive_through_ioapic() {
+    use rust_os::interrupts::{self, IrqSource, COUNTS};
+    use core::sync::atomic::Ordering;
+    assert!(interrupts::apic_mode());
+    let line = net::nic_irq_line();
+    let v = interrupts::irq_vector(IrqSource::PciIntx(line)).expect("NIC line not routed");
+    let (gsi, level, _) = rust_os::ioapic::resolve(IrqSource::PciIntx(line));
+    let entry = rust_os::ioapic::entry(gsi).unwrap();
+    assert_eq!(entry & 0xFF, v as u64);
+    assert!(level && entry & (1 << 15) != 0, "PCI INTx must be level-triggered");
+    assert_eq!(entry & (1 << 16), 0, "NIC line is masked");
+    let before = COUNTS[v as usize].load(Ordering::Relaxed);
+    let (_, out) = sh("ping -c 2 10.0.2.2\nexit\n");
+    assert!(out.contains("2 received"), "{}", out);
+    let after = COUNTS[v as usize].load(Ordering::Relaxed);
+    assert!(after > before, "no NIC interrupts on vector {:#x}", v);
 }
 
 #[test_case]

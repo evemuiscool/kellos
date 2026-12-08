@@ -1,8 +1,19 @@
-//! IDT: CPU exceptions + hardware interrupts (timer, keyboard) via the 8259 PIC.
+//! IDT, exceptions, and hardware-interrupt dispatch.
 //!
 //! Exceptions raised by user code terminate the process with the matching signal
 //! (like Linux) instead of panicking the kernel. The timer preempts user code.
-use crate::{gdt, hlt_loop, println, process, serial_println, tty};
+//!
+//! Every vector 32..=255 has a tiny stub that calls `dispatch(vector)`, which runs the
+//! handlers registered for that vector (several, for shared PCI INTx lines), sends the
+//! EOI to whichever controller delivered it, then preempts / delivers signals if the
+//! interrupt arrived from user mode. Drivers register through `request_irq` (legacy
+//! IRQ lines: the 8259 PIC or the I/O APIC, whichever is active) or `alloc_vector` +
+//! `set_handler` (MSI/MSI-X) and never touch the controllers themselves.
+//!
+//! Vector map: 0x20..0x2F remapped 8259 (masked once the APIC is up), 0x30..0xEF
+//! allocatable (I/O APIC routes, MSI), 0xF0 LAPIC timer, 0xFE LAPIC error, 0xFF spurious.
+use crate::{acpi, gdt, hlt_loop, ioapic, lapic, println, process, serial_println, tty};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin::Mutex;
@@ -14,25 +25,190 @@ pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
 
 pub static PICS: Mutex<ChainedPics> = Mutex::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
 
-#[derive(Debug, Clone, Copy)]
-#[repr(u8)]
-pub enum InterruptIndex { Timer = PIC_1_OFFSET, Keyboard }
-
-impl InterruptIndex {
-    fn as_u8(self) -> u8 { self as u8 }
-}
-
 /// PIT input clock is 1.193182 MHz; divisor 11932 gives ~100 Hz (10 ms ticks, 10 ms time slices).
+/// The LAPIC timer, once it takes over, is programmed to this same rate so every
+/// tick-based conversion in the kernel stays valid.
 const PIT_DIVISOR: u16 = 11932;
 pub const TICKS_PER_SEC_X10000: u64 = 1_193_182 * 10_000 / PIT_DIVISOR as u64;
 
+/// Channel 0 in mode 2 (rate generator: one short low pulse per period). Mode 3
+/// (square wave) is fine through the 8259, but QEMU 10's PIT routed through the I/O
+/// APIC (edge) then raises *two* interrupts per period (measured: 20 in 100 ms).
 pub fn init_pit() {
     unsafe {
-        Port::<u8>::new(0x43).write(0x36); // channel 0, lo/hi byte, mode 3 (square wave)
+        Port::<u8>::new(0x43).write(0x34); // channel 0, lo/hi byte, mode 2 (rate generator)
         Port::<u8>::new(0x40).write((PIT_DIVISOR & 0xFF) as u8);
         Port::<u8>::new(0x40).write((PIT_DIVISOR >> 8) as u8);
     }
 }
+
+/// Stop PIT channel 0: mode 0 with no count loaded waits forever and its output stays low.
+pub fn stop_pit() {
+    unsafe { Port::<u8>::new(0x43).write(0x30) };
+}
+
+// ---------- handler table ----------
+
+/// What the interrupted context should do after the EOI (only acted on if the
+/// interrupt came from user mode: kernel code is never preempted).
+pub const IRQ_NONE: u8 = 0;
+pub const IRQ_RESCHEDULE: u8 = 1;
+pub const IRQ_SIGNALS: u8 = 2;
+
+pub type IrqHandler = fn() -> u8;
+
+const MAX_SHARED: usize = 4;
+static HANDLERS: [[AtomicUsize; MAX_SHARED]; 256] = [const { [const { AtomicUsize::new(0) }; MAX_SHARED] }; 256];
+static UNHANDLED: AtomicU64 = AtomicU64::new(0);
+/// Interrupts delivered per vector (for tests and /proc-style stats).
+pub static COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// True once the LAPIC + I/O APIC deliver interrupts (EOIs go to the LAPIC).
+static APIC_MODE: AtomicBool = AtomicBool::new(false);
+pub fn apic_mode() -> bool { APIC_MODE.load(Ordering::Relaxed) }
+
+/// Add `h` to the handlers of `vector` (shared vectors call every handler).
+pub fn set_handler(vector: u8, h: IrqHandler) -> Result<(), &'static str> {
+    let slots = &HANDLERS[vector as usize];
+    if slots.iter().any(|s| s.load(Ordering::Relaxed) == h as usize) { return Ok(()); }
+    for s in slots {
+        if s.compare_exchange(0, h as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok() { return Ok(()); }
+    }
+    Err("too many handlers sharing one vector")
+}
+
+/// Remove `h` from `vector`.
+pub fn clear_handler(vector: u8, h: IrqHandler) {
+    for s in &HANDLERS[vector as usize] {
+        let _ = s.compare_exchange(h as usize, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+// ---------- vector allocator ----------
+
+pub const ALLOC_FIRST: u8 = 0x30;
+pub const ALLOC_LAST: u8 = 0xEF;
+static USED: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+
+/// Allocate `n` consecutive free vectors (n a power of two), aligned to `n` as
+/// multi-message MSI requires. Returns the first.
+pub fn alloc_vectors(n: u8) -> Option<u8> {
+    if n == 0 || !n.is_power_of_two() { return None; }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut used = USED.lock();
+        let free = |u: &[u64; 4], v: u8| u[v as usize / 64] & (1 << (v % 64)) == 0;
+        let mut v = (ALLOC_FIRST as u32).next_multiple_of(n as u32);
+        while v + n as u32 - 1 <= ALLOC_LAST as u32 {
+            if (v..v + n as u32).all(|x| free(&used, x as u8)) {
+                for x in v..v + n as u32 { used[x as usize / 64] |= 1 << (x % 64); }
+                return Some(v as u8);
+            }
+            v += n as u32;
+        }
+        None
+    })
+}
+
+pub fn alloc_vector() -> Option<u8> { alloc_vectors(1) }
+
+pub fn free_vector(v: u8) {
+    for s in &HANDLERS[v as usize] { s.store(0, Ordering::Release); }
+    x86_64::instructions::interrupts::without_interrupts(|| USED.lock()[v as usize / 64] &= !(1 << (v % 64)));
+}
+
+// ---------- legacy IRQ lines (PIC or I/O APIC) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqSource {
+    /// ISA IRQ 0..15 (edge, active high), remapped by MADT source overrides.
+    Isa(u8),
+    /// PCI INTx: the value of the device's Interrupt Line register.
+    PciIntx(u8),
+}
+
+const MAX_LINES: usize = 16;
+/// Every line requested, so the switch from PIC to I/O APIC can re-route them.
+static LINES: Mutex<[Option<(IrqSource, IrqHandler)>; MAX_LINES]> = Mutex::new([None; MAX_LINES]);
+
+/// Route an interrupt line to `h`. Works the same before and after the APIC switch;
+/// returns the vector it was given.
+pub fn request_irq(src: IrqSource, h: IrqHandler) -> Result<u8, &'static str> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        {
+            let mut lines = LINES.lock();
+            if !lines.iter().any(|l| *l == Some((src, h))) {
+                let slot = lines.iter_mut().find(|l| l.is_none()).ok_or("too many IRQ lines")?;
+                *slot = Some((src, h));
+            }
+        }
+        route(src, h)
+    })
+}
+
+/// Undo `request_irq`. The line is masked once no handler is left on its vector.
+pub fn free_irq(src: IrqSource, h: IrqHandler) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        for l in LINES.lock().iter_mut() { if *l == Some((src, h)) { *l = None; } }
+        let Some(vector) = irq_vector(src) else { return };
+        clear_handler(vector, h);
+        if HANDLERS[vector as usize].iter().all(|s| s.load(Ordering::Relaxed) == 0) {
+            if apic_mode() { ioapic::mask(src); } else {
+                let (IrqSource::Isa(irq) | IrqSource::PciIntx(irq)) = src;
+                unsafe {
+                    let mut pics = PICS.lock();
+                    let [mut m1, mut m2] = pics.read_masks();
+                    if irq < 8 { m1 |= 1 << irq; } else if irq < 16 { m2 |= 1 << (irq - 8); }
+                    pics.write_masks(m1, m2);
+                }
+            }
+        }
+    });
+}
+
+/// Vector a requested line is delivered on, if routed.
+pub fn irq_vector(src: IrqSource) -> Option<u8> {
+    if apic_mode() { ioapic::vector(src) } else {
+        let (IrqSource::Isa(irq) | IrqSource::PciIntx(irq)) = src;
+        (irq < 16).then_some(PIC_1_OFFSET + irq)
+    }
+}
+
+/// 8259 interrupt masks (master, slave).
+pub fn pic_masks() -> [u8; 2] { unsafe { PICS.lock().read_masks() } }
+
+fn route(src: IrqSource, h: IrqHandler) -> Result<u8, &'static str> {
+    if apic_mode() {
+        let vector = ioapic::route(src)?;
+        set_handler(vector, h)?;
+        ioapic::unmask(src);
+        Ok(vector)
+    } else {
+        let (IrqSource::Isa(irq) | IrqSource::PciIntx(irq)) = src;
+        if irq >= 16 { return Err("PIC has only 16 lines"); }
+        let vector = PIC_1_OFFSET + irq;
+        set_handler(vector, h)?;
+        pic_unmask(irq);
+        Ok(vector)
+    }
+}
+
+fn pic_unmask(irq: u8) {
+    unsafe {
+        let mut pics = PICS.lock();
+        let [mut m1, mut m2] = pics.read_masks();
+        if irq < 8 { m1 &= !(1 << irq); } else { m2 &= !(1 << (irq - 8)); m1 &= !(1 << 2); }
+        pics.write_masks(m1, m2);
+    }
+}
+
+// ---------- IDT ----------
+
+extern "x86-interrupt" fn stub<const V: u8>(f: InterruptStackFrame) { dispatch(V, &f) }
+
+macro_rules! stubs {
+    ($($v:literal)*) => { [$(stub::<$v> as extern "x86-interrupt" fn(InterruptStackFrame)),*] };
+}
+static STUBS: [extern "x86-interrupt" fn(InterruptStackFrame); 224] = stubs!(32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
 
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
@@ -45,39 +221,83 @@ lazy_static! {
         unsafe {
             idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
         }
-        idt[InterruptIndex::Timer.as_u8()].set_handler_fn(timer_handler);
-        idt[InterruptIndex::Keyboard.as_u8()].set_handler_fn(keyboard_handler);
-        // PCI interrupt lines QEMU's PIIX chipset routes to (the e1000 usually gets 11).
-        idt[PIC_1_OFFSET + 9].set_handler_fn(pci_irq9);
-        idt[PIC_1_OFFSET + 10].set_handler_fn(pci_irq10);
-        idt[PIC_1_OFFSET + 11].set_handler_fn(pci_irq11);
+        for (i, s) in STUBS.iter().enumerate() { idt[32 + i as u8].set_handler_fn(*s); }
         idt
     };
 }
 
 pub fn init_idt() { IDT.load(); }
 
-/// Unmask a legacy IRQ line at the PIC.
-pub fn enable_irq(irq: u8) {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+/// Early boot, before memory is up: 8259 remapped to 0x20, PIT on IRQ0, keyboard on
+/// IRQ1. `init_apic` replaces all of this.
+pub fn init_pic() {
+    set_handler(PIC_1_OFFSET, timer_tick).unwrap();
+    set_handler(lapic::TIMER_VECTOR, timer_tick).unwrap();
+    set_handler(lapic::ERROR_VECTOR, lapic_error).unwrap();
+    init_pit();
+    unsafe {
         let mut pics = PICS.lock();
-        let [mut m1, mut m2] = pics.read_masks();
-        if irq < 8 { m1 &= !(1 << irq); } else { m2 &= !(1 << (irq - 8)); m1 &= !(1 << 2); }
-        pics.write_masks(m1, m2);
-    });
+        pics.initialize();
+        pics.write_masks(0b1111_1010, 0b1111_1111); // IRQ0 (PIT) + IRQ2 (cascade)
+    }
+    request_irq(IrqSource::Isa(1), keyboard_irq).expect("keyboard IRQ");
 }
 
-/// Shared PCI interrupt: acknowledge the NIC (reading ICR deasserts the level-triggered
-/// line). Packets are processed by `net::poll`; the interrupt's job is to wake the CPU
-/// from `hlt` so a process blocked on a socket gets scheduled promptly.
-fn pci_irq(vector: u8, frame: &InterruptStackFrame) {
-    crate::net::e1000::ack_irq();
-    unsafe { PICS.lock().notify_end_of_interrupt(vector) };
-    if from_user(frame) { process::schedule(); }
+/// Switch from the 8259 to the local APIC + I/O APIC: LAPIC timer as the tick, every
+/// requested line re-routed through the I/O APIC, 8259 fully masked, PIT stopped.
+pub fn init_apic() -> Result<(), &'static str> {
+    let a = acpi::get().ok_or("no ACPI tables")?;
+    let madt = a.madt.as_ref().ok_or("no MADT")?;
+    x86_64::instructions::interrupts::without_interrupts(|| -> Result<(), &'static str> {
+        lapic::init(Some(madt), false)?; // first: the I/O APIC needs our APIC ID
+        ioapic::init(madt)?;
+        // Mask every 8259 line (it stays remapped to 0x20..0x2F, so a stray spurious
+        // IRQ7/15 can't masquerade as an exception), and stop the PIT.
+        unsafe { PICS.lock().write_masks(0xFF, 0xFF) };
+        stop_pit();
+        for v in PIC_1_OFFSET..PIC_1_OFFSET + 16 {
+            for s in &HANDLERS[v as usize] { s.store(0, Ordering::Release); }
+        }
+        APIC_MODE.store(true, Ordering::SeqCst);
+        let lines = *LINES.lock();
+        for (src, h) in lines.iter().flatten() { route(*src, *h)?; }
+        let hz = lapic::start_timer(TICKS_PER_SEC_X10000)?;
+        serial_println!("[apic] LAPIC id {} v{:#x} at {:#x}, timer {} kHz (count {}), {}",
+            lapic::id(), lapic::version(), lapic::phys_base(), hz / 1000, lapic::timer_count(), ioapic::summary());
+        Ok(())
+    })
 }
-extern "x86-interrupt" fn pci_irq9(f: InterruptStackFrame) { pci_irq(PIC_1_OFFSET + 9, &f) }
-extern "x86-interrupt" fn pci_irq10(f: InterruptStackFrame) { pci_irq(PIC_1_OFFSET + 10, &f) }
-extern "x86-interrupt" fn pci_irq11(f: InterruptStackFrame) { pci_irq(PIC_1_OFFSET + 11, &f) }
+
+/// Common entry for vectors 32..=255.
+fn dispatch(vector: u8, frame: &InterruptStackFrame) {
+    COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
+    if vector == lapic::SPURIOUS_VECTOR { return; } // no EOI for spurious interrupts
+    let mut action = IRQ_NONE;
+    let mut handled = false;
+    for s in &HANDLERS[vector as usize] {
+        let h = s.load(Ordering::Acquire);
+        if h != 0 {
+            handled = true;
+            action |= unsafe { core::mem::transmute::<usize, IrqHandler>(h) }();
+        }
+    }
+    if !handled && UNHANDLED.fetch_add(1, Ordering::Relaxed) < 8 {
+        serial_println!("[irq] unhandled vector {:#x}", vector);
+    }
+    eoi(vector);
+    if from_user(frame) {
+        if action & IRQ_RESCHEDULE != 0 { process::schedule(); }
+        if action & IRQ_SIGNALS != 0 { process::check_signals(); }
+    }
+}
+
+fn eoi(vector: u8) {
+    if (PIC_1_OFFSET..PIC_1_OFFSET + 16).contains(&vector) && !apic_mode() {
+        unsafe { PICS.lock().notify_end_of_interrupt(vector) };
+    } else if lapic::is_enabled() {
+        lapic::eoi();
+    }
+}
 
 fn from_user(frame: &InterruptStackFrame) -> bool {
     frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3
@@ -129,6 +349,7 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: P
             }
         }
     }
+    serial_println!("EXCEPTION: PAGE FAULT at {:#x} accessing {:#x} ({:?})", frame.instruction_pointer.as_u64(), Cr2::read_raw(), code);
     println!("EXCEPTION: PAGE FAULT");
     println!("Accessed address: {:?}", Cr2::read());
     println!("Error code: {:?}", code);
@@ -136,28 +357,29 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: P
     hlt_loop();
 }
 
-pub static TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
-extern "x86-interrupt" fn timer_handler(frame: InterruptStackFrame) {
-    let now = TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+/// The 100 Hz tick (PIT IRQ0 during early boot, the LAPIC timer afterwards).
+fn timer_tick() -> u8 {
+    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     crate::signal::tick_alarms(now);
     process::account_tick();
     crate::task::timer::on_tick();
-    unsafe { PICS.lock().notify_end_of_interrupt(InterruptIndex::Timer.as_u8()) };
     // Preemption: only user code is preempted, so kernel code never loses the CPU while
     // holding a lock.
-    if from_user(&frame) {
-        process::schedule();
-        process::check_signals();
-    }
+    IRQ_RESCHEDULE | IRQ_SIGNALS
 }
 
-extern "x86-interrupt" fn keyboard_handler(frame: InterruptStackFrame) {
+fn keyboard_irq() -> u8 {
     let scancode: u8 = unsafe { Port::new(0x60).read() };
     let delivered = crate::task::keyboard::ctrl_signal_byte(scancode).is_some_and(tty::interrupt);
     if !delivered { crate::task::keyboard::add_scancode(scancode); }
-    unsafe { PICS.lock().notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8()) };
-    if delivered && from_user(&frame) { process::check_signals(); }
+    if delivered { IRQ_SIGNALS } else { IRQ_NONE }
+}
+
+fn lapic_error() -> u8 {
+    serial_println!("[apic] LAPIC error, ESR {:#x}", lapic::error_status());
+    IRQ_NONE
 }
 
 #[test_case]

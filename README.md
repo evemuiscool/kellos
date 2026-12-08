@@ -15,7 +15,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Preemptive multitasking (100 Hz) ✅
 - Ring 3 user mode ✅
 - Multi-core (SMP) ❌
-- APIC / IO-APIC (uses the legacy 8259 PIC) ❌
+- Local APIC (timer = 100 Hz tick) + I/O APIC routing with MADT overrides; 8259 masked ✅
+- MSI / MSI-X with an IDT vector allocator ✅
+- SMP (other CPUs not started yet) ❌
 - Threads (`clone(CLONE_VM)`, futex) ❌
 - ELF static executables ✅
 - Dynamic linking / shared libraries ❌
@@ -55,7 +57,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - ATA/IDE disk (PIO) ✅
 - AHCI / NVMe / virtio-blk ❌
 - PCI bus scan ✅
-- PCIe / ACPI ❌
+- ACPI tables (RSDP/RSDT/XSDT, MADT, MCFG, HPET; no AML) ✅
+- PCIe ECAM config access from MCFG, extended capabilities, 64-bit BARs + sizing ✅ (port I/O fallback on i440fx)
 - e1000 network card ✅
 - virtio-net ❌
 - CMOS real-time clock ✅

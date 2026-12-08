@@ -71,6 +71,8 @@ pub fn realtime_ns() -> u64 {
 
 pub fn unix_seconds() -> u64 { realtime_ns() / 1_000_000_000 }
 
+pub fn tsc_hz() -> u64 { TSC_HZ.load(Ordering::Relaxed) }
+
 pub fn tsc_mhz() -> u64 { TSC_HZ.load(Ordering::Relaxed) / 1_000_000 }
 
 /// Unix time at boot (seconds).

@@ -8,8 +8,10 @@ use alloc::vec::Vec;
 use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
 use spin::Mutex;
 use x86_64::registers::control::Cr3;
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{
-    FrameAllocator, FrameDeallocator, OffsetPageTable, PageTable, PhysFrame, Size4KiB,
+    mapper::{MappedFrame, TranslateResult}, FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page,
+    PageTable, PageTableFlags, PhysFrame, Size2MiB, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -100,6 +102,9 @@ pub struct Memory {
     /// Reference counts of user frames shared between address spaces (copy-on-write
     /// after fork). A frame that isn't in the map has exactly one owner.
     shared: BTreeMap<u64, u32>,
+    /// Device MMIO mapped so far: physical start -> (virtual start, size).
+    mmio: BTreeMap<u64, (u64, u64)>,
+    mmio_next: u64,
 }
 
 impl Memory {
@@ -137,10 +142,105 @@ impl Memory {
 }
 
 pub static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Hand the frame allocator over to the global memory manager.
 pub fn install(phys_offset: VirtAddr, frames: BootInfoFrameAllocator) {
-    *MEMORY.lock() = Some(Memory { phys_offset, frames, kernel_l4: Cr3::read().0, shared: BTreeMap::new() });
+    PHYS_OFFSET.store(phys_offset.as_u64(), Ordering::Relaxed);
+    *MEMORY.lock() = Some(Memory {
+        phys_offset, frames, kernel_l4: Cr3::read().0, shared: BTreeMap::new(),
+        mmio: BTreeMap::new(), mmio_next: MMIO_BASE,
+    });
+}
+
+/// Where the bootloader mapped physical memory (valid once `install` ran).
+pub fn phys_offset() -> u64 { PHYS_OFFSET.load(Ordering::Relaxed) }
+
+/// Is every byte of `[addr, addr+len)` reachable through the physical-memory map?
+/// (The bootloader only maps up to the highest address in its E820 map.)
+pub fn phys_range_mapped(addr: u64, len: u64) -> bool {
+    with(|m| {
+        let mapper = unsafe { mapper_for(m.kernel_l4, m.phys_offset) };
+        let first = addr & !0xFFF;
+        let last = (addr + len.max(1) - 1) & !0xFFF;
+        (first..=last).step_by(4096).all(|p| mapper.translate_addr(m.phys_offset + p).is_some())
+    })
+}
+
+/// Device MMIO window. It sits in the heap's PML4 slot, whose PML4 entry every process
+/// address space copies at creation, so mappings added later are visible everywhere
+/// (interrupt handlers run on whatever CR3 is current).
+const MMIO_BASE: u64 = 0x4445_0000_0000;
+const MMIO_END: u64 = 0x4480_0000_0000;
+const MMIO_FLAGS: PageTableFlags = PageTableFlags::PRESENT.union(PageTableFlags::WRITABLE)
+    .union(PageTableFlags::NO_CACHE).union(PageTableFlags::WRITE_THROUGH).union(PageTableFlags::NO_EXECUTE);
+
+/// Map `size` bytes of device registers at physical `phys` uncacheable (PCD|PWT) and
+/// return the virtual address of `phys`. A range already mapped is reused.
+///
+/// The bootloader's physical-memory map may also cover the range (it maps 0..highest
+/// E820 address, write-back). Two mappings of one frame with different memory types is
+/// undefined per the SDM, so that alias is switched to uncacheable too.
+pub fn map_mmio(phys: u64, size: u64) -> Result<u64, &'static str> {
+    with(|m| m.map_mmio(phys, size))
+}
+
+impl Memory {
+    pub fn map_mmio(&mut self, phys: u64, size: u64) -> Result<u64, &'static str> {
+        let start = phys & !0xFFF;
+        let end = (phys + size.max(1) + 0xFFF) & !0xFFF;
+        if let Some((&p, &(v, s))) = self.mmio.range(..=start).next_back() {
+            if end <= p + s { return Ok(v + (phys - p)); }
+        }
+        let mut mapper = unsafe { mapper_for(self.kernel_l4, self.phys_offset) };
+        const HUGE: u64 = 2 << 20;
+        let huge = start % HUGE == 0 && (end - start) % HUGE == 0;
+        let virt = if huge { self.mmio_next.next_multiple_of(HUGE) } else { self.mmio_next };
+        if virt + (end - start) > MMIO_END { return Err("MMIO window exhausted"); }
+        let step = if huge { HUGE } else { 4096 };
+        for off in (0..end - start).step_by(step as usize) {
+            let (va, pa) = (VirtAddr::new(virt + off), PhysAddr::new(start + off));
+            let ok = unsafe {
+                if huge {
+                    mapper.map_to(Page::<Size2MiB>::containing_address(va), PhysFrame::containing_address(pa),
+                        MMIO_FLAGS | PageTableFlags::HUGE_PAGE, &mut self.frames).map(|f| f.flush()).is_ok()
+                } else {
+                    mapper.map_to(Page::<Size4KiB>::containing_address(va), PhysFrame::containing_address(pa),
+                        MMIO_FLAGS, &mut self.frames).map(|f| f.flush()).is_ok()
+                }
+            };
+            if !ok { return Err("map MMIO"); }
+        }
+        // Uncache the physical-memory-map alias, page by page (it uses 2 MiB pages).
+        let mut p = start;
+        while p < end {
+            let va = self.phys_offset + p;
+            match mapper.translate(va) {
+                TranslateResult::Mapped { frame: MappedFrame::Size2MiB(_), flags, .. } => {
+                    let page = Page::<Size2MiB>::containing_address(va);
+                    if !flags.contains(PageTableFlags::NO_CACHE) {
+                        if let Ok(f) = unsafe { mapper.update_flags(page, flags | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH) } {
+                            f.flush();
+                        }
+                    }
+                    p = (p & !(HUGE - 1)) + HUGE;
+                }
+                TranslateResult::Mapped { frame: MappedFrame::Size4KiB(_), flags, .. } => {
+                    let page = Page::<Size4KiB>::containing_address(va);
+                    if !flags.contains(PageTableFlags::NO_CACHE) {
+                        if let Ok(f) = unsafe { mapper.update_flags(page, flags | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH) } {
+                            f.flush();
+                        }
+                    }
+                    p += 4096;
+                }
+                _ => p += 4096,
+            }
+        }
+        self.mmio.insert(start, (virt, end - start));
+        self.mmio_next = virt + (end - start);
+        Ok(virt + (phys - start))
+    }
 }
 
 /// Run `f` with the global memory manager locked (interrupts off, so no deadlock).

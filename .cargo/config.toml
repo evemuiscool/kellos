@@ -7,4 +7,4 @@ build-std-features = ["compiler-builtins-mem"]
 json-target-spec = true
 
 [target.'cfg(target_os = "none")']
-runner = "bootimage runner"
+runner = "tools/runner.sh" # bootimage runner + per-test QEMU machine (see script)

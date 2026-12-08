@@ -14,15 +14,12 @@ use core::panic::PanicInfo;
 use rust_os::task::executor::{spawn, Executor};
 use rust_os::task::timer::{sleep_ms, ticks};
 use rust_os::task::{yield_now, Task};
-use x86_64::VirtAddr;
 
 entry_point!(main);
 
 fn main(boot_info: &'static BootInfo) -> ! {
     rust_os::init();
-    let mut mapper = unsafe { rust_os::memory::init(VirtAddr::new(boot_info.physical_memory_offset)) };
-    let mut frames = unsafe { rust_os::memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
-    rust_os::allocator::init_heap(&mut mapper, &mut frames).expect("heap init failed");
+    rust_os::init_memory(boot_info); // timer is the LAPIC's from here on
     test_main();
     rust_os::hlt_loop();
 }

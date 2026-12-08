@@ -15,17 +15,12 @@ use core::panic::PanicInfo;
 use rust_os::process::{self, signaled, exited};
 use rust_os::task::timer::uptime_ms;
 use rust_os::{fs, programs, tty};
-use x86_64::VirtAddr;
 
 entry_point!(main);
 
 fn main(boot_info: &'static BootInfo) -> ! {
     rust_os::init();
-    let phys = VirtAddr::new(boot_info.physical_memory_offset);
-    let mut mapper = unsafe { rust_os::memory::init(phys) };
-    let mut frames = unsafe { rust_os::memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
-    rust_os::allocator::init_heap(&mut mapper, &mut frames).expect("heap init failed");
-    rust_os::memory::install(phys, frames);
+    rust_os::init_memory(boot_info);
     fs::init(programs::PROGRAMS);
     process::init();
     rust_os::task::keyboard::init();

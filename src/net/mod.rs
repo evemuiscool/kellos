@@ -382,6 +382,11 @@ impl Net {
 
 // ---------------- public interface (used by the socket system calls) ----------------
 
+static NIC_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The NIC's PCI interrupt line (its Interrupt Line register), 0 if none.
+pub fn nic_irq_line() -> u8 { NIC_LINE.load(core::sync::atomic::Ordering::Relaxed) }
+
 pub fn init() -> Result<String, &'static str> {
     let nic = e1000::E1000::init()?;
     let mac = nic.mac;
@@ -395,9 +400,15 @@ pub fn init() -> Result<String, &'static str> {
     };
     net.arp_request(GATEWAY); // learn the gateway's address right away
     *NET.lock() = Some(net);
-    if irq < 16 {
-        crate::interrupts::enable_irq(irq);
+    use crate::interrupts::{request_irq, IrqSource, IRQ_RESCHEDULE};
+    // Reading ICR acknowledges the card (deasserting its level-triggered line). Packets
+    // are processed by `poll`; the interrupt's job is to wake the CPU from `hlt` so a
+    // process blocked on a socket gets scheduled promptly.
+    fn nic_irq() -> u8 { e1000::ack_irq(); IRQ_RESCHEDULE }
+    if irq != 0 && irq != 0xFF {
+        if let Err(e) = request_irq(IrqSource::PciIntx(irq), nic_irq) { crate::serial_println!("[net] irq {}: {}", irq, e); }
     }
+    NIC_LINE.store(irq, core::sync::atomic::Ordering::Relaxed);
     Ok(format!("e1000 {} irq {}, {}/24 gw {}, link {}", fmt_mac(mac), irq, fmt_ip(OUR_IP), fmt_ip(GATEWAY),
         if link { "up" } else { "down" }))
 }

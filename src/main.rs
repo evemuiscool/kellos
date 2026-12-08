@@ -13,8 +13,7 @@ use rust_os::task::executor::Executor;
 use rust_os::task::timer::sleep_ms;
 use rust_os::task::{keyboard, Task};
 use rust_os::vga::{Color, WRITER};
-use rust_os::{allocator, fs, memory, println, process, programs, serial_println, statusbar, tty};
-use x86_64::VirtAddr;
+use rust_os::{allocator, fs, println, process, programs, serial_println, statusbar, tty};
 
 entry_point!(kernel_main);
 
@@ -27,12 +26,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     rust_os::init(); // GDT/TSS, IDT, SSE, syscalls, 100 Hz timer, PIC, interrupts on
 
-    let phys_offset = VirtAddr::new(boot_info.physical_memory_offset);
-    let mut mapper = unsafe { memory::init(phys_offset) };
-    let mut frames = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
-    let ram = frames.usable_bytes();
-    allocator::init_heap(&mut mapper, &mut frames).expect("heap initialization failed");
-    memory::install(phys_offset, frames);
+    let ram = rust_os::init_memory(boot_info); // heap, then ACPI + APIC + PCIe
 
     fs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     match rust_os::ext2::init() {
