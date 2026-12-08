@@ -1,0 +1,390 @@
+//! POSIX signals, Linux x86_64 ABI: `rt_sigaction` handlers run in user mode on a
+//! Linux-layout `rt_sigframe`, and `rt_sigreturn` restores the interrupted state.
+//!
+//! Signals are acted on (a) when a system call returns, where we have the complete user
+//! register state, and (b) from interrupts that arrive in user mode, but only for
+//! default "terminate" actions. So a handler for a signal sent to a process that is
+//! spinning without making system calls runs at its next system call: blocking
+//! calls (read, wait4, nanosleep, ...) are interrupted with EINTR.
+use crate::process::{self, Process, Wait};
+use crate::syscall::errno::*;
+use crate::syscall::{self, SyscallFrame};
+
+pub const SIGHUP: u8 = 1;
+pub const SIGINT: u8 = 2;
+pub const SIGQUIT: u8 = 3;
+pub const SIGKILL: u8 = 9;
+pub const SIGSEGV: u8 = 11;
+pub const SIGPIPE: u8 = 13;
+pub const SIGALRM: u8 = 14;
+pub const SIGCHLD: u8 = 17;
+pub const SIGCONT: u8 = 18;
+pub const SIGSTOP: u8 = 19;
+pub const SIGTSTP: u8 = 20;
+pub const SIGTTIN: u8 = 21;
+pub const SIGTTOU: u8 = 22;
+pub const SIGURG: u8 = 23;
+pub const SIGWINCH: u8 = 28;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+const SA_RESTORER: u64 = 0x0400_0000;
+
+pub fn bit(sig: u8) -> u64 { 1u64 << (sig - 1) }
+/// SIGKILL and SIGSTOP can't be caught, blocked or ignored.
+pub const UNBLOCKABLE: u64 = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1));
+
+/// Signals whose default action is to do nothing (SIGCONT's "continue" happens when
+/// it is sent, see `post`).
+pub fn default_ignores(sig: u8) -> bool {
+    matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH)
+}
+
+/// Signals whose default action is to stop the process (job control).
+pub fn is_stop(sig: u8) -> bool { matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) }
+const STOP_MASK: u64 = (1 << (SIGSTOP - 1)) | (1 << (SIGTSTP - 1)) | (1 << (SIGTTIN - 1)) | (1 << (SIGTTOU - 1));
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SigAction { pub handler: u64, pub flags: u64, pub restorer: u64, pub mask: u64 }
+
+#[derive(Clone)]
+pub struct SigState {
+    pub pending: u64,
+    pub blocked: u64,
+    pub actions: [SigAction; 64],
+    /// The mask to restore after a handler interrupts `rt_sigsuspend`.
+    pub saved_mask: Option<u64>,
+    /// ITIMER_REAL: (expiry tick, reload interval in ticks or 0).
+    pub alarm: Option<(u64, u64)>,
+    /// Job control: stopped by a stop signal (not scheduled until SIGCONT / SIGKILL).
+    pub stopped: bool,
+    /// For the parent's wait4: stopped by this signal (WUNTRACED) / continued (WCONTINUED),
+    /// not yet reported.
+    pub stop_report: Option<u8>,
+    pub cont_report: bool,
+}
+
+impl SigState {
+    pub fn new() -> SigState {
+        SigState { pending: 0, blocked: 0, actions: [SigAction::default(); 64], saved_mask: None, alarm: None,
+                   stopped: false, stop_report: None, cont_report: false }
+    }
+    pub fn ignore_all() -> SigState {
+        let mut s = SigState::new();
+        for a in s.actions.iter_mut() { a.handler = SIG_IGN; }
+        s
+    }
+    pub fn deliverable(&self) -> u64 { self.pending & !(self.blocked & !UNBLOCKABLE) }
+
+    /// What execve keeps: ignored signals stay ignored, handlers go back to default.
+    pub fn exec_reset(&mut self) {
+        for a in self.actions.iter_mut() {
+            if a.handler != SIG_IGN { *a = SigAction::default(); }
+        }
+        self.saved_mask = None;
+    }
+}
+
+/// Make `sig` pending for `p` (unless it would be ignored). Returns whether it was queued.
+pub fn post(p: &mut Process, sig: u8) -> bool {
+    if sig == 0 || sig > 64 { return false; }
+    // Job control side effects happen at send time, whatever the disposition.
+    if sig == SIGCONT {
+        p.sig.pending &= !STOP_MASK;
+        if p.sig.stopped {
+            p.sig.stopped = false;
+            p.sig.stop_report = None;
+            p.sig.cont_report = true;
+        }
+    } else if is_stop(sig) {
+        p.sig.pending &= !bit(SIGCONT);
+    }
+    let a = p.sig.actions[sig as usize - 1];
+    if sig != SIGKILL && (a.handler == SIG_IGN || (a.handler == SIG_DFL && default_ignores(sig))) { return false; }
+    p.sig.pending |= bit(sig);
+    true
+}
+
+enum Next { Nothing, Kill(u8), Stop(u8), Handler(u8, SigAction) }
+
+/// Take the next deliverable signal: default actions are resolved here (ignored ones
+/// are dropped), a handled one is returned (and removed from pending only if `take`).
+fn next_signal(take: bool) -> Next {
+    process::with_sched(|s| {
+        let cur = s.current;
+        if cur == 0 { return Next::Nothing; }
+        let p = s.procs.get_mut(&cur).unwrap();
+        loop {
+            let d = p.sig.deliverable();
+            if d == 0 { return Next::Nothing; }
+            let sig = d.trailing_zeros() as u8 + 1;
+            let a = p.sig.actions[sig as usize - 1];
+            let handled = sig != SIGKILL && a.handler != SIG_DFL && a.handler != SIG_IGN;
+            if handled && !take { return Next::Handler(sig, a); }
+            p.sig.pending &= !bit(sig);
+            if handled { return Next::Handler(sig, a); }
+            if is_stop(sig) && a.handler == SIG_DFL { return Next::Stop(sig); }
+            if sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig)) { return Next::Kill(sig); }
+        }
+    })
+}
+
+/// Act on pending signals with default actions (terminating the process if needed).
+/// Returns true if a signal with a handler is waiting: blocking system calls then give
+/// up with EINTR so the handler can run on the way out.
+pub fn check() -> bool {
+    loop {
+        match next_signal(false) {
+            Next::Nothing => return false,
+            Next::Kill(sig) => {
+                crate::serial_println!("[proc] pid {} killed by signal {}", process::current_pid(), sig);
+                process::exit_current(process::signaled(sig))
+            }
+            Next::Stop(sig) => stop_current(sig), // returns once continued; look again
+            Next::Handler(..) => return true,
+        }
+    }
+}
+
+/// Stop the current process (job control) until SIGCONT or SIGKILL: tell the parent
+/// (SIGCHLD + a WUNTRACED report) and sleep.
+fn stop_current(sig: u8) {
+    process::with_sched(|s| {
+        let cur = s.current;
+        let p = s.procs.get_mut(&cur).unwrap();
+        p.sig.stopped = true;
+        p.sig.stop_report = Some(sig);
+        p.sig.cont_report = false;
+        let parent = p.ppid;
+        if let Some(pp) = s.procs.get_mut(&parent) { post(pp, SIGCHLD); }
+    });
+    crate::serial_println!("[proc] pid {} stopped by signal {}", process::current_pid(), sig);
+    while process::with_current(|p| p.sig.stopped && p.sig.pending & bit(SIGKILL) == 0) {
+        process::block(Wait::Stopped);
+    }
+}
+
+/// Block until a signal arrives; returns Err(EINTR) for a handled one.
+pub fn interrupted() -> Result<(), i64> { if check() { Err(EINTR) } else { Ok(()) } }
+
+/// Kernel layout of `struct rt_sigframe` (minus the FPU area, stored separately).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigFrame {
+    pretcode: u64,
+    // struct ucontext
+    uc_flags: u64,
+    uc_link: u64,
+    ss_sp: u64,
+    ss_flags: u64,
+    ss_size: u64,
+    // struct sigcontext: r8..r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags,
+    // cs/gs/fs/ss, err, trapno, oldmask, cr2, fpstate, reserved[8]
+    gregs: [u64; 23],
+    fpstate: u64,
+    reserved: [u64; 8],
+    sigmask: u64,
+    // siginfo_t
+    info: [u64; 16],
+}
+
+const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
+
+/// Called on the way out of every system call: run the handler for one pending signal
+/// by rewriting the return frame. `ret` is the syscall's result; returns the value to
+/// put in rax.
+pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
+    let next = loop {
+        match next_signal(true) {
+            Next::Kill(sig) => {
+                crate::serial_println!("[proc] pid {} killed by signal {}", process::current_pid(), sig);
+                process::exit_current(process::signaled(sig))
+            }
+            Next::Stop(sig) => stop_current(sig),
+            n => break n,
+        }
+    };
+    let Next::Handler(sig, a) = next else {
+        // Nothing to run: rt_sigsuspend's temporary mask ends here.
+        process::with_current(|p| if let Some(m) = p.sig.saved_mask.take() { p.sig.blocked = m });
+        return ret;
+    };
+    if a.flags & SA_RESTORER == 0 || a.restorer == 0 {
+        crate::serial_println!("[proc] pid {}: handler for signal {} has no restorer", process::current_pid(), sig);
+        process::exit_current(process::signaled(SIGSEGV));
+    }
+
+    // Lay out the frame below the red zone: FPU state, then the sigframe, aligned so
+    // the handler starts as if called (rsp + 8 is 16-byte aligned).
+    let fx_addr = (f.user_rsp - 128 - 512) & !63;
+    let size = core::mem::size_of::<SigFrame>() as u64;
+    let frame_addr = ((fx_addr - size) & !15) - 8;
+    if syscall::check_user(frame_addr, fx_addr + 512 - frame_addr, true).is_err() {
+        crate::serial_println!("[proc] pid {}: no stack room for signal {}", process::current_pid(), sig);
+        process::exit_current(process::signaled(SIGSEGV));
+    }
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx_addr, options(nostack)) };
+
+    let old_mask = process::with_current(|p| {
+        let old = p.sig.saved_mask.take().unwrap_or(p.sig.blocked);
+        p.sig.blocked |= a.mask & !UNBLOCKABLE;
+        if a.flags & SA_NODEFER == 0 { p.sig.blocked |= bit(sig); }
+        if a.flags & SA_RESETHAND != 0 { p.sig.actions[sig as usize - 1] = SigAction::default(); }
+        old
+    });
+    let mut info = [0u64; 16];
+    info[0] = sig as u64; // si_signo (si_errno, si_code = 0: SI_USER)
+    let fr = SigFrame {
+        pretcode: a.restorer,
+        uc_flags: 0, uc_link: 0, ss_sp: 0, ss_flags: 2 /* SS_DISABLE */, ss_size: 0,
+        gregs: [f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
+                f.rdx, ret, f.rcx, f.user_rsp, f.rcx, f.r11, 0x2b_0000_0000_0033, 0, 0, old_mask, 0],
+        fpstate: fx_addr,
+        reserved: [0; 8],
+        sigmask: old_mask,
+        info,
+    };
+    unsafe { (frame_addr as *mut SigFrame).write_unaligned(fr) };
+
+    let uc = frame_addr + 8;
+    let info_addr = frame_addr + core::mem::offset_of!(SigFrame, info) as u64;
+    f.rdi = sig as u64;
+    f.rsi = info_addr;
+    f.rdx = uc;
+    f.user_rsp = frame_addr;
+    f.rcx = a.handler;
+    f.r11 = (f.r11 & !0x100) | 0x202; // no single-step, interrupts on
+    0
+}
+
+/// rt_sigreturn: the handler returned into the restorer, which made this call with rsp
+/// pointing just past `pretcode`.
+pub fn sigreturn(f: &mut SyscallFrame) -> Result<u64, i64> {
+    let addr = f.user_rsp - 8;
+    let kill = || -> ! { process::exit_current(process::signaled(SIGSEGV)) };
+    if syscall::check_user(addr, core::mem::size_of::<SigFrame>() as u64, false).is_err() { kill(); }
+    let fr = unsafe { (addr as *const SigFrame).read_unaligned() };
+    let g = fr.gregs;
+    let rip = g[16];
+    if !(process::USER_START..process::USER_END).contains(&rip) { kill(); } // sysret needs a sane rip
+    // FPU state: copy into a kernel buffer, sanitize MXCSR (reserved bits would #GP), restore.
+    if syscall::check_user(fr.fpstate, 512, false).is_err() || fr.fpstate % 16 != 0 { kill(); }
+    #[repr(C, align(16))]
+    struct Fx([u8; 512]);
+    let mut fx = Fx([0; 512]);
+    unsafe { core::ptr::copy_nonoverlapping(fr.fpstate as *const u8, fx.0.as_mut_ptr(), 512) };
+    let mxcsr = u32::from_le_bytes(fx.0[24..28].try_into().unwrap()) & 0xFFFF;
+    fx.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    fx.0[28..32].copy_from_slice(&0u32.to_le_bytes());
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fx.0.as_ptr(), options(nostack)) };
+
+    f.r8 = g[0]; f.r9 = g[1]; f.r10 = g[2];
+    f.r12 = g[4]; f.r13 = g[5]; f.r14 = g[6]; f.r15 = g[7];
+    f.rdi = g[8]; f.rsi = g[9]; f.rbp = g[10]; f.rbx = g[11]; f.rdx = g[12];
+    f.user_rsp = g[15];
+    f.rcx = rip;
+    f.r11 = (g[17] & USER_RFLAGS) | 0x202;
+    process::with_current(|p| p.sig.blocked = fr.sigmask & !UNBLOCKABLE);
+    Ok(g[13]) // the interrupted syscall's result goes back in rax
+}
+
+// ---------------- system calls ----------------
+
+pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, size: u64) -> Result<u64, i64> {
+    if sig == 0 || sig > 64 || size != 8 { return Err(EINVAL); }
+    let sig = sig as u8;
+    if act != 0 && (sig == SIGKILL || sig == SIGSTOP) { return Err(EINVAL); }
+    let new: Option<SigAction> = if act != 0 { Some(syscall::read_user(act)?) } else { None };
+    let old = process::with_current(|p| {
+        let slot = &mut p.sig.actions[sig as usize - 1];
+        let old = *slot;
+        if let Some(n) = new {
+            *slot = n;
+            // Setting a signal to be ignored discards it if pending (POSIX).
+            if n.handler == SIG_IGN || (n.handler == SIG_DFL && default_ignores(sig)) { p.sig.pending &= !bit(sig); }
+        }
+        old
+    });
+    if oldact != 0 { syscall::write_user(oldact, old)?; }
+    Ok(0)
+}
+
+pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, size: u64) -> Result<u64, i64> {
+    if size != 8 { return Err(EINVAL); }
+    let new: Option<u64> = if set != 0 { Some(syscall::read_user(set)?) } else { None };
+    let old = process::with_current(|p| p.sig.blocked);
+    if let Some(n) = new {
+        let n = n & !UNBLOCKABLE;
+        let m = match how { 0 => old | n, 1 => old & !n, 2 => n, _ => return Err(EINVAL) };
+        process::with_current(|p| p.sig.blocked = m);
+    }
+    if oldset != 0 { syscall::write_user(oldset, old)?; }
+    Ok(0)
+}
+
+pub fn sys_rt_sigpending(set: u64, size: u64) -> Result<u64, i64> {
+    if size != 8 { return Err(EINVAL); }
+    let p = process::with_current(|p| p.sig.pending & p.sig.blocked);
+    syscall::write_user(set, p)?;
+    Ok(0)
+}
+
+/// rt_sigsuspend / pause: wait for a signal (with `mask` temporarily blocked).
+pub fn sys_sigsuspend(mask: Option<u64>) -> Result<u64, i64> {
+    if let Some(m) = mask {
+        process::with_current(|p| { p.sig.saved_mask = Some(p.sig.blocked); p.sig.blocked = m & !UNBLOCKABLE; });
+    }
+    loop {
+        if check() { return Err(EINTR); }
+        process::block(Wait::Signal);
+    }
+}
+
+/// setitimer(ITIMER_REAL) / alarm(): SIGALRM after a delay.
+pub fn set_alarm(value_us: u64, interval_us: u64) -> (u64, u64) {
+    let ticks = |us: u64| if us == 0 { 0 } else { crate::task::timer::ms_to_ticks(us.div_ceil(1000)).max(1) };
+    let now = crate::task::timer::ticks();
+    let old = process::with_current(|p| {
+        let old = p.sig.alarm;
+        p.sig.alarm = if value_us == 0 { None } else { Some((now + ticks(value_us), ticks(interval_us))) };
+        old
+    });
+    if value_us != 0 { ALARMS.store(true, core::sync::atomic::Ordering::Relaxed); }
+    let to_us = |t: u64| t * 10_000_000_000 / crate::interrupts::TICKS_PER_SEC_X10000;
+    match old {
+        Some((at, iv)) => (to_us(at.saturating_sub(now)), to_us(iv)),
+        None => (0, 0),
+    }
+}
+
+pub fn get_alarm() -> (u64, u64) {
+    let now = crate::task::timer::ticks();
+    let to_us = |t: u64| t * 10_000_000_000 / crate::interrupts::TICKS_PER_SEC_X10000;
+    match process::with_current(|p| p.sig.alarm) {
+        Some((at, iv)) => (to_us(at.saturating_sub(now)), to_us(iv)),
+        None => (0, 0),
+    }
+}
+
+static ALARMS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// From the timer interrupt: fire expired alarms.
+pub fn tick_alarms(now: u64) {
+    if !ALARMS.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    let mut any = false;
+    process::with_sched(|s| {
+        for p in s.procs.values_mut() {
+            if let Some((at, iv)) = p.sig.alarm {
+                any = true;
+                if now >= at {
+                    p.sig.alarm = if iv > 0 { Some((now + iv, iv)) } else { None };
+                    post(p, SIGALRM);
+                }
+            }
+        }
+    });
+    if !any { ALARMS.store(false, core::sync::atomic::Ordering::Relaxed); }
+}

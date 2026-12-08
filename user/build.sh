@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Build all user programs into user/bin/ as static x86_64 ELF executables
+# linked at 0x4040_0000 inside the user region.
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p bin
+rm -f bin/*
+BASE=0x40400000
+
+CFLAGS=(-static -nostdlib -fno-pie -no-pie -ffreestanding -fno-builtin
+        -fno-tree-loop-distribute-patterns -fno-stack-protector -fcf-protection=none
+        -fno-asynchronous-unwind-tables -O2 -Wall -Wextra -Wno-unused-parameter
+        -Wl,-Ttext-segment=$BASE -Wl,--build-id=none -Wl,-z,noexecstack)
+for src in c/*.c; do
+    name=$(basename "$src" .c)
+    [ "$name" = crt ] && continue
+    gcc "${CFLAGS[@]}" c/crt.c "$src" -o "bin/$name"
+done
+
+# Rust program: built for the bare-metal target, linked non-PIE at the user base.
+( cd rust-hello &&
+  RUSTFLAGS="-C relocation-model=static -C link-arg=--image-base=$BASE" \
+  cargo build --release --offline --target x86_64-unknown-none -q &&
+  cp target/x86_64-unknown-none/release/rust-hello ../bin/rust-hello )

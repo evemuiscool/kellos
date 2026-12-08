@@ -1,0 +1,154 @@
+# System calls
+
+rust-os implements a subset of the **Linux x86_64 syscall ABI**: same numbers, same
+registers, same struct layouts (`stat`, `linux_dirent64`, `utsname`, `timespec`,
+`winsize`), same `-errno` returns and wait-status encoding. The programs in `user/` are
+ordinary static Linux executables and also run on real Linux.
+
+ABI: `syscall` instruction, number in `rax`, args in `rdi rsi rdx r10 r8 r9`,
+result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
+
+## Processes
+| # | Name | Notes |
+|---|------|-------|
+| 57, 58 | fork, vfork | copy-on-write: writable pages are shared read-only until either side writes (`Shared:` in /proc/meminfo) |
+| 56 | clone | fork-style only (`flags` = exit signal); threads → `-ENOSYS` |
+| 59 | execve | static ELF from the filesystem; closes `O_CLOEXEC` fds |
+| 60, 231 | exit, exit_group | |
+| 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`; Linux wait-status encoding; `rusage` gets the child's CPU time |
+| 62 | kill | pid >0, 0, -1, -pgid. No handlers: default action (terminate) or ignored |
+| 13 | rt_sigaction | `SIG_DFL` / `SIG_IGN` only; custom handlers are treated as default |
+| 14 | rt_sigprocmask | stub → 0 |
+| 39, 186, 218 | getpid, gettid, set_tid_address | |
+| 110 | getppid | |
+| 109, 111, 121 | setpgid, getpgrp, getpgid | process groups (used for Ctrl+C job control) |
+| 24 | sched_yield | |
+| 102/104/107/108 | getuid/getgid/geteuid/getegid | always 0 (everyone is root) |
+
+## Files
+| # | Name | Notes |
+|---|------|-------|
+| 0, 1, 20 | read, write, writev | files, directories (EISDIR), the tty |
+| 2, 257 | open, openat | `O_CREAT O_EXCL O_TRUNC O_APPEND O_DIRECTORY O_CLOEXEC`; `*at` needs `AT_FDCWD` or an absolute path |
+| 3 | close | |
+| 4, 5, 6, 262 | stat, fstat, lstat, newfstatat | `AT_EMPTY_PATH` supported |
+| 8 | lseek | |
+| 217 | getdents64 | |
+| 21 | access | existence check only |
+| 32, 33, 292 | dup, dup2, dup3 | |
+| 72 | fcntl | `F_DUPFD(_CLOEXEC) F_GETFD F_SETFD F_GETFL F_SETFL`; record locks (`F_GETLK/F_SETLK(W)`, OFD variants) succeed but aren't enforced |
+| 79, 80 | getcwd, chdir | |
+| 83, 258 | mkdir, mkdirat | |
+| 84, 87, 263 | rmdir, unlink, unlinkat | |
+| 16 | ioctl | tty: `TCGETS TCSETS TIOCGWINSZ TIOCGPGRP TIOCSPGRP` |
+
+## Memory
+| # | Name | Notes |
+|---|------|-------|
+| 9 | mmap | `MAP_PRIVATE\|MAP_ANONYMOUS` only (no file mappings), `MAP_FIXED` |
+| 10 | mprotect | accepted, not enforced |
+| 11 | munmap | |
+| 12 | brk | |
+
+## Misc
+| # | Name | Notes |
+|---|------|-------|
+| 35 | nanosleep | 10 ms resolution (100 Hz PIT) |
+| 228 | clock_gettime | every clock = time since boot (no RTC driver) |
+| 63 | uname | sysname `rust-os` |
+| 158 | arch_prctl | `ARCH_SET_FS` / `ARCH_GET_FS` (TLS) |
+| 318 | getrandom | xorshift seeded from TSC: *not* cryptographic |
+
+Anything else returns `-ENOSYS` and logs `[syscall] unimplemented syscall N` on serial —
+that's the to-do list when porting a new program.
+
+## Adding a syscall
+1. Add the number to `mod nr` in `src/syscall.rs` (from Linux's `syscall_64.tbl`).
+2. Add a `nr::FOO => sys_foo(a0, a1, ...)` arm in `dispatch`.
+3. Write `fn sys_foo(...) -> SysResult`. Validate every user pointer with
+   `user_slice` / `user_slice_mut` / `read_user` / `write_user` / `read_cstr`;
+   never dereference a raw user address directly.
+4. To block, loop on `process::block(Wait::...)` + `process::check_signals()`, and teach
+   `Scheduler::can_run` when that wait is over.
+5. Add a program in `user/c/` and a test in `tests/userspace.rs`.
+
+## Filesystem
+In-memory (lost on reboot): `/bin` (embedded programs), `/etc/motd`, `/tmp`, `/home`,
+and `/proc/{ps,uptime,meminfo}` generated on open.
+
+## Sockets (AF_INET only)
+
+| nr | name | notes |
+|----|------|-------|
+| 41 | socket | `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_DGRAM`+`IPPROTO_ICMP` (Linux "ping socket": kernel sets the echo identifier) |
+| 42 | connect | TCP blocks until the handshake finishes (`ECONNREFUSED`, `ETIMEDOUT`); UDP just records the peer |
+| 44 | sendto | dest address optional once connected |
+| 45 | recvfrom | honours `SO_RCVTIMEO` (`EAGAIN` on timeout) and `MSG_DONTWAIT` |
+| 48 | shutdown | accepted, no-op (close sends the FIN) |
+| 50 | listen | TCP; backlog clamped to 1..128, SYNs beyond it are dropped (client retries) |
+| 43, 288 | accept, accept4 | blocks (honours `SO_RCVTIMEO`); `SOCK_CLOEXEC` |
+| 49 | bind | sets the local port |
+| 51/52 | getsockname / getpeername | |
+| 54 | setsockopt | `SO_RCVTIMEO` implemented; everything else accepted and ignored |
+
+`read`/`write` work on sockets too. `poll`/`select` report a listening socket readable when a connection is waiting.
+Loopback: 127.0.0.0/8 and 10.0.2.15 are delivered locally (127.x is shown as 10.0.2.15 in peer addresses).
+Binding a port only conflicts with another unconnected/listening socket, so servers can restart
+immediately (Linux needs `SO_REUSEADDR` for that).
+
+`cargo run` forwards host `127.0.0.1:8080` → guest port 80 and `127.0.0.1:2323` → guest port 23:
+run `httpd -f -p 80 -h /etc &` in rust-os, then `curl localhost:8080/motd` on the host.
+Network config is static, matching QEMU slirp: 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3.
+
+## Disk
+
+`/disk` is an ext2 filesystem on the second IDE disk (`disk.img`, created by `tools/mkdisk.sh`
+on first build and never overwritten). Check it from the host with `e2fsck -fn disk.img`,
+browse with `debugfs -R 'ls -l /' disk.img`.
+
+## Pipes, signals, terminal (added with the BusyBox port)
+
+- **Pipes**: `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`). 64 KiB buffer, writes up to 4096
+  bytes are atomic, EOF when the last writer closes, `SIGPIPE` + `EPIPE` when no readers.
+- **Signals**: `rt_sigaction` with real user handlers (Linux `rt_sigframe` layout, FPU state
+  saved, `SA_RESTORER` required as on Linux), `rt_sigreturn`, `rt_sigprocmask`,
+  `rt_sigpending`, `rt_sigsuspend`, `pause`, `alarm`, `setitimer`/`getitimer` (ITIMER_REAL),
+  `kill`, `tkill`, `tgkill`, `sigaltstack` (reports "disabled"). `SIGCHLD` is sent on child
+  exit. Handlers run when a system call returns; blocking calls return `EINTR`. A process
+  spinning in user mode without syscalls gets *default* actions (termination) immediately,
+  but runs a *handler* only at its next system call. Stop signals are ignored (no job stop).
+- **Terminal**: termios via `TCGETS`/`TCSETS[WF]` (canonical/raw, `ECHO`, `ISIG`, `ICRNL`,
+  `VMIN`/`VTIME`, erase/kill/word-erase), `FIONREAD`, `TCFLSH`, `TIOCGWINSZ` (80x24). The VGA
+  console is a VT100/ANSI terminal (cursor addressing, erase, insert/delete, scroll regions,
+  16 colors, alternate screen, cursor reports). Keys send Linux console sequences.
+- **I/O multiplexing**: `poll`, `ppoll`, `select`, `pselect6` over ttys, pipes, sockets, files.
+- **Also**: `readv`, `pread64`, `pwrite64`, `sendfile`, `sendmsg`, `recvmsg`, `ftruncate`,
+  `truncate`, `rename`/`renameat`/`renameat2`, `readlink(at)` (only `/proc/<pid>/exe`),
+  `fchdir`, real `dirfd` support in the `*at` calls, `faccessat`, `statfs`/`fstatfs`,
+  `sysinfo`, `umask`, `getrlimit`/`prlimit64`, `getrusage`, `times`, `gettimeofday`, `time`,
+  `clock_nanosleep`, `clock_getres`, `sched_getaffinity`, `setsid`/`getsid`, `getgroups`,
+  `getresuid`/`getresgid`. Permission and ownership calls (`chmod`, `chown`, `utimensat`,
+  `setuid`, ...) succeed without effect: everything runs as root. `execve` runs `#!` scripts.
+
+## BusyBox
+
+`tools/build-busybox.sh` downloads musl 1.2.5 and BusyBox 1.37.0 into `third_party/`
+(gitignored), builds musl, then a static BusyBox linked at 0x40400000 (see
+`tools/busybox.config` for the overrides). The binary lands in `user/prebuilt/` and the
+kernel embeds it: `/bin/<applet>` for all ~400 applets, `/bin/sh` is ash (the init shell).
+rust-os's own C/Rust programs are in `/usr/bin` (and in `/bin` where BusyBox has no
+equivalent). Without a BusyBox build everything still works with rust-os's own shell.
+
+Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console}`,
+`/proc/<pid>/{stat,status,cmdline,comm,exe}`, `/proc/self`, `/proc/{stat,loadavg,mounts}`,
+`/etc/{passwd,group,hostname,shells,profile}`.
+
+## Python
+
+CPython 3.13 (static musl, `sqlite3`, `curses`, `zlib`, no `ctypes`/`ssl`/threads) lives on the
+disk: `/disk/bin/python3` (on `PATH`), stdlib in `/disk/lib/python313.zip`, your own packages in
+`/disk/lib/python3.13/site-packages`. Build with `tools/build-python.sh` (downloads CPython,
+zlib, ncurses, SQLite; needs host python3.13), install with `tools/install-python.sh [image]`
+(default `disk.img`; safe to re-run). Executables run from the disk are cached in memory
+(`fs::EXEC_CACHE`), so only the first start pays for reading the 9 MB binary.
+`threading.Thread.start()` fails until `clone(CLONE_VM)`/futex exist.

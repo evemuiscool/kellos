@@ -1,0 +1,216 @@
+//! Integration tests: real user programs under the preemptive scheduler.
+//! The test harness itself runs as pid 0 and spawns/waits like a tiny init.
+#![no_std]
+#![no_main]
+#![feature(custom_test_frameworks)]
+#![test_runner(rust_os::test_runner)]
+#![reexport_test_harness_main = "test_main"]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use bootloader::{entry_point, BootInfo};
+use core::panic::PanicInfo;
+use rust_os::process::{self, signaled, exited};
+use rust_os::task::timer::uptime_ms;
+use rust_os::{fs, programs, tty};
+use x86_64::VirtAddr;
+
+entry_point!(main);
+
+fn main(boot_info: &'static BootInfo) -> ! {
+    rust_os::init();
+    let phys = VirtAddr::new(boot_info.physical_memory_offset);
+    let mut mapper = unsafe { rust_os::memory::init(phys) };
+    let mut frames = unsafe { rust_os::memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    rust_os::allocator::init_heap(&mut mapper, &mut frames).expect("heap init failed");
+    rust_os::memory::install(phys, frames);
+    fs::init(programs::PROGRAMS);
+    process::init();
+    rust_os::task::keyboard::init();
+    test_main();
+    rust_os::hlt_loop();
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+
+fn start_capture(stdin: &str) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        *tty::CAPTURE.lock() = Some(Vec::new());
+        tty::SCRIPT.lock().extend(stdin.bytes());
+    });
+}
+
+fn take_capture() -> String {
+    let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+    String::from_utf8(out).unwrap()
+}
+
+/// Run a program in the foreground; returns (wait status, output).
+fn run(path: &str, argv: &[&str], stdin: &str) -> (i32, String) {
+    start_capture(stdin);
+    let pid = process::spawn(path, argv).expect("spawn failed");
+    tty::set_foreground(pid);
+    let st = process::wait_blocking(pid);
+    (st, take_capture())
+}
+
+#[test_case]
+fn hello_runs_in_ring3_with_args() {
+    let (st, out) = run("/usr/bin/hello", &["hello", "foo", "bar"], "");
+    assert_eq!(st, exited(0));
+    assert!(out.contains("running in ring 3"), "{}", out);
+    assert!(out.contains("argc = 3: [hello] [foo] [bar]"), "{}", out);
+}
+
+#[test_case]
+fn rust_program_exit_status() {
+    let (st, out) = run("/usr/bin/rust-hello", &["rust-hello"], "");
+    assert_eq!(st, exited(42), "{}", out);
+}
+
+#[test_case]
+fn brk_and_mmap_work() {
+    let (st, out) = run("/usr/bin/memtest", &["memtest"], "");
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(out.contains("munmap ok"), "{}", out);
+}
+
+#[test_case]
+fn kernel_memory_access_is_sigsegv() {
+    let (st, out) = run("/usr/bin/segv", &["segv"], "");
+    assert_eq!(st, signaled(process::SIGSEGV), "{}", out);
+}
+
+#[test_case]
+fn read_from_stdin() {
+    let (st, out) = run("/usr/bin/rev", &["rev"], "hello\nrust-os\nquit\n");
+    assert_eq!(st, exited(0));
+    assert!(out.contains("olleh") && out.contains("so-tsur"), "{}", out);
+}
+
+#[test_case]
+fn fork_and_wait() {
+    let (st, out) = run("/usr/bin/forktest", &["forktest"], "");
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(out.contains("exit codes sum to 15"), "{}", out);
+}
+
+#[test_case]
+fn fork_is_copy_on_write() {
+    let (st, out) = run("/usr/bin/cowtest", &["cowtest"], "");
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(out.contains("cow ok"), "{}", out);
+}
+
+#[test_case]
+fn preemption_lets_other_processes_run() {
+    // `spin` never yields; without preemption nothing else would ever run again.
+    let spinner = process::spawn("/usr/bin/spin", &["spin"]).unwrap();
+    let (st, out) = run("/usr/bin/hello", &["hello"], "");
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(process::kill(spinner, process::SIGKILL));
+    assert_eq!(process::wait_blocking(spinner), signaled(process::SIGKILL));
+}
+
+#[test_case]
+fn sleeping_processes_overlap() {
+    let t0 = uptime_ms();
+    let a = process::spawn("/usr/bin/sleep", &["sleep", "1"]).unwrap();
+    let b = process::spawn("/usr/bin/sleep", &["sleep", "1"]).unwrap();
+    assert_eq!(process::wait_blocking(a), exited(0));
+    assert_eq!(process::wait_blocking(b), exited(0));
+    let dt = uptime_ms() - t0;
+    assert!(dt >= 950 && dt < 1800, "two 1s sleeps in parallel took {} ms", dt);
+}
+
+#[test_case]
+fn shell_session() {
+    let script = "\
+echo hello world > /tmp/f
+echo second line >> /tmp/f
+cat /tmp/f
+mkdir /tmp/d
+cd /tmp/d
+pwd
+ls /bin
+nosuchcmd
+segv
+forktest > /tmp/ft
+cat < /tmp/ft
+cat /proc/ps
+exit 3
+";
+    let (st, out) = run("/usr/bin/sh", &["sh"], script);
+    assert_eq!(st, exited(3), "{}", out);
+    for want in ["hello world\nsecond line", "/tmp/d $", "forktest", "rust-hello",
+                 "nosuchcmd: command not found", "Segmentation fault", "sum to 15", "PID  PPID"] {
+        assert!(out.contains(want), "missing {:?} in:\n{}", want, out);
+    }
+}
+
+#[test_case]
+fn pipelines() {
+    let script = "\
+echo hello pipes | rev
+cat /etc/hostname /etc/hostname | wc -l
+echo one two three | rev | rev | wc
+yes | head -n 2
+cat /etc/motd | head -n 1 | rev > /tmp/r
+cat /tmp/r
+exit
+";
+    let (st, out) = run("/usr/bin/sh", &["sh"], script);
+    assert_eq!(st, exited(0), "{}", out);
+    let nprogs = 2; // two files listed
+    for want in [String::from("sepip olleh\n"), alloc::format!("{}\n", nprogs),
+                 String::from("      1       3      14\n"), String::from("y\ny\n/ $"),
+                 String::from("!so-tsur ot emocleW")] {
+        assert!(out.contains(want.as_str()), "missing {:?} in:\n{}", want, out);
+    }
+    // `yes` was killed by SIGPIPE when `head` exited: nothing left running.
+    assert_eq!(process::process_count(), 0, "{:?}", process::ps());
+}
+
+#[test_case]
+fn signal_handlers() {
+    let (st, out) = run("/usr/bin/sigtest", &["sigtest"], "");
+    assert!(out.contains("all signal tests passed"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
+#[test_case]
+fn pipe_eof_and_epipe() {
+    // Directly through the syscall layer's building blocks.
+    use rust_os::pipe;
+    let p = pipe::new();
+    assert_eq!(pipe::write(&p, b"abc", false), Ok(3));
+    let mut b = [0u8; 8];
+    assert_eq!(pipe::read(&p, &mut b, false), Ok(3));
+    assert_eq!(pipe::read(&p, &mut b, true), Err(rust_os::syscall::errno::EAGAIN));
+    pipe::close_end(&p, true);
+    assert_eq!(pipe::read(&p, &mut b, false), Ok(0), "no writers: EOF");
+}
+
+#[test_case]
+fn exec_rejects_non_elf() {
+    assert!(process::spawn("/etc/motd", &["motd"]).is_err());
+    assert!(process::spawn("/usr/bin/nope", &["nope"]).is_err());
+}
+
+#[test_case]
+fn no_memory_leaks() {
+    run("/usr/bin/memtest", &["memtest"], "");
+    let frames = process::frames_in_use();
+    let heap = rust_os::allocator::heap_free_bytes();
+    for _ in 0..10 {
+        assert_eq!(run("/usr/bin/memtest", &["memtest"], "").0, exited(0));
+        assert_eq!(run("/usr/bin/segv", &["segv"], "").0, signaled(process::SIGSEGV));
+        assert_eq!(run("/usr/bin/forktest", &["forktest"], "").0, exited(0));
+        assert_eq!(run("/usr/bin/cowtest", &["cowtest"], "").0, exited(0));
+    }
+    assert_eq!(process::frames_in_use(), frames, "physical frames leaked");
+    assert!(rust_os::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
+}

@@ -1,0 +1,48 @@
+[package]
+name = "rust-os"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bootloader = { version = "0.9", features = ["map_physical_memory"] }
+x86_64 = "0.15"
+spin = "0.9"
+pic8259 = "0.11"
+pc-keyboard = "0.8"
+lazy_static = { version = "1.5", features = ["spin_no_std"] }
+linked_list_allocator = "0.10"
+crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
+conquer-once = { version = "0.4", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+
+# panic=abort comes from the target JSON (setting it here breaks `cargo test` with build-std)
+
+# Fixed layout so user space (PML4 slot 32, 0x1000_0000_0000..) never collides with the kernel.
+[package.metadata.bootloader]
+physical-memory-offset = "0xFFFF800000000000"
+kernel-stack-address = "0xFFFFFF8000000000"
+kernel-stack-size = 128
+
+[package.metadata.bootimage]
+run-args = ["-m", "1G", "-serial", "stdio",
+    "-drive", "file=disk.img,format=raw,if=ide,index=1",
+    "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23",
+    "-device", "e1000,netdev=net0"]
+# Host localhost:8080 -> guest :80 (try `httpd -f -p 80 -h /etc &`, then curl localhost:8080/motd),
+# localhost:2323 -> guest :23 (telnetd / nc -l -p 23).
+# isa-debug-exit lets a test kernel shut QEMU down with an exit code
+# Tests get a pristine copy of a separate test disk every boot (snapshot=on discards writes).
+test-args = ["-m", "1G", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio", "-display", "none",
+    "-drive", "file=target/test-disk.img,format=raw,if=ide,index=1,snapshot=on",
+    "-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
+test-success-exit-code = 33 # (0x10 << 1) | 1
+test-timeout = 300
+
+[[test]]
+name = "stack_overflow"
+harness = false
+
+# The kernel is unusably slow unoptimised (disk copies, page-table walks, Python startup).
+# Debug info stays on, so addr2line still works.
+[profile.dev]
+opt-level = 2

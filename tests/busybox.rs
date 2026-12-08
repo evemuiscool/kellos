@@ -1,0 +1,144 @@
+//! BusyBox (static musl build) running on rust-os: the ash shell and a cross-section of
+//! applets. Skipped when BusyBox hasn't been built (tools/build-busybox.sh).
+#![no_std]
+#![no_main]
+#![feature(custom_test_frameworks)]
+#![test_runner(rust_os::test_runner)]
+#![reexport_test_harness_main = "test_main"]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use bootloader::{entry_point, BootInfo};
+use core::panic::PanicInfo;
+use rust_os::process::{self, exited};
+use rust_os::{ext2, fs, net, programs, serial_println, tty};
+use x86_64::VirtAddr;
+
+entry_point!(main);
+
+fn main(boot_info: &'static BootInfo) -> ! {
+    rust_os::init();
+    let phys = VirtAddr::new(boot_info.physical_memory_offset);
+    let mut mapper = unsafe { rust_os::memory::init(phys) };
+    let mut frames = unsafe { rust_os::memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    rust_os::allocator::init_heap(&mut mapper, &mut frames).expect("heap init failed");
+    rust_os::memory::install(phys, frames);
+    fs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    ext2::init().expect("test disk did not mount");
+    net::init().expect("no network");
+    process::init();
+    rust_os::task::keyboard::init();
+    test_main();
+    rust_os::hlt_loop();
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+
+fn have_busybox() -> bool {
+    let ok = programs::find("busybox").is_some();
+    if !ok { serial_println!("(skipped: BusyBox not built; run tools/build-busybox.sh)"); }
+    ok
+}
+
+/// Run a script with BusyBox ash, stdin from the test script queue.
+fn ash(script: &str) -> (i32, String) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        *tty::CAPTURE.lock() = Some(Vec::new());
+        tty::SCRIPT.lock().extend(script.bytes());
+    });
+    let pid = process::spawn("/bin/sh", &["sh"]).unwrap();
+    tty::set_foreground(pid);
+    let st = process::wait_blocking(pid);
+    let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+    (st, String::from_utf8_lossy(&out).into())
+}
+
+fn expect(out: &str, wants: &[&str]) {
+    for w in wants { assert!(out.contains(w), "missing {:?} in:\n{}", w, out); }
+}
+
+#[test_case]
+fn ash_language() {
+    if !have_busybox() { return; }
+    let (st, out) = ash(r#"
+echo $((6 * 7))
+for i in 1 2 3; do printf "n%s " $i; done; echo
+f() { echo "func got $1"; return 3; }; f arg; echo "ret $?"
+x=hello; echo "${x}-world ${#x}"
+case foo in f*) echo matched;; esac
+if [ -d /disk ]; then echo isdir; fi
+echo $(echo command substitution) "$(uname -s)"
+trap 'echo trapped USR1' USR1; kill -USR1 $$; echo after-trap
+sleep 1 & wait $!; echo "bg exit $?"
+exit 7
+"#);
+    assert_eq!(st, exited(7), "{}", out);
+    expect(&out, &["42\n", "n1 n2 n3", "func got arg\nret 3", "hello-world 5", "matched", "isdir",
+                   "command substitution rust-os", "trapped USR1\nafter-trap", "bg exit 0"]);
+}
+
+#[test_case]
+fn text_tools_and_pipes() {
+    if !have_busybox() { return; }
+    let (_, out) = ash(r#"
+seq 10 | awk '{s+=$1} END {print "sum", s}'
+printf 'b\na\nc\na\n' | sort | uniq -c | sed 's/^ *//'
+echo hello world | tr a-z A-Z | rev
+echo one two three | wc -w
+yes | head -n 3 | tr -d '\n'; echo
+echo abc | md5sum
+grep -c root /etc/passwd
+exit
+"#);
+    expect(&out, &["sum 55", "2 a\n1 b\n1 c", "DLROW OLLEH", "3\n", "yyy\n",
+                   "0bee89b07a248e27c83fc3d5951213c1", "1\n"]);
+}
+
+#[test_case]
+fn files_on_ext2() {
+    if !have_busybox() { return; }
+    let (_, out) = ash(r#"
+mkdir -p /disk/bb/sub && echo data > /disk/bb/sub/f
+cp /disk/bb/sub/f /disk/bb/g && mv /disk/bb/sub /disk/bb/moved
+find /disk/bb | sort
+cat /disk/bb/moved/f /disk/bb/g
+tar cf /tmp/t.tar -C /disk bb && tar tf /tmp/t.tar | sort | head -n 2
+cat /etc/motd | gzip | gunzip | head -n 1
+rm -r /disk/bb && ls /disk/bb
+df /disk | tail -n 1 | awk '{print $1, $6}'
+exit
+"#);
+    expect(&out, &["/disk/bb\n/disk/bb/g\n/disk/bb/moved\n/disk/bb/moved/f", "data\ndata",
+                   "bb/\nbb/g", "Welcome to rust-os!", "No such file or directory", "/dev/hdb /disk"]);
+}
+
+#[test_case]
+fn processes_via_proc() {
+    if !have_busybox() { return; }
+    let (_, out) = ash("sleep 5 &\nps\ncat /proc/$!/cmdline | tr '\\0' ' '; echo\nkill $!\nwait\nfree | head -n 2 | tail -n 1 | awk '{print $1}'\nexit\n");
+    expect(&out, &["PID   USER     TIME  COMMAND", "sleep 5", "Mem:"]);
+}
+
+#[test_case]
+fn wget_through_our_tcp() {
+    if !have_busybox() { return; }
+    // The host side of QEMU's network: a connection refused by 10.0.2.2:1 proves the
+    // whole socket path without needing the internet.
+    let (_, out) = ash("wget -q -O - http://10.0.2.2:1/ ; echo rc=$?\nexit\n");
+    expect(&out, &["Connection refused", "rc=1"]);
+}
+
+#[test_case]
+fn terminal_answers_cursor_position_report() {
+    // Raw mode, then ask the terminal where the cursor is: the reply arrives as input.
+    let mut t = tty::termios();
+    let saved = t;
+    t.lflag &= !(tty::ICANON | tty::ECHO);
+    tty::set_termios(t, true);
+    tty::write(b"\x1b[5;10H\x1b[6n");
+    assert_eq!(tty::available(), b"\x1b[5;10R".len());
+    tty::set_termios(saved, true);
+}
