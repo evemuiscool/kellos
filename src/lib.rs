@@ -38,6 +38,7 @@ pub mod memory;
 pub mod msi;
 pub mod net;
 pub mod nvme;
+pub mod page;
 pub mod pat;
 pub mod pci;
 pub mod pipe;

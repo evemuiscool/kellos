@@ -929,7 +929,7 @@ pub fn map_user_range(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, flags
                 unsafe { mapper.update_flags(page, merged).map_err(|_| "update_flags failed")?.flush() };
             }
             _ => {
-                let frame = m.alloc_zeroed_frame().ok_or("out of physical memory")?;
+                let frame = m.alloc_anon_frame().ok_or("out of physical memory")?;
                 unsafe {
                     mapper.map_to_with_table_flags(page, frame, flags, USER_TABLE_FLAGS, &mut m.frames)
                         .map_err(|_| "map_to failed")?.flush()
@@ -1083,6 +1083,9 @@ pub fn resolve_cow(m: &mut Memory, l4: PhysFrame, addr: u64) -> bool {
     let new_flags = (flags - COW) | F::WRITABLE;
     if m.is_shared(old) {
         let Some(new) = m.frames.allocate_frame() else { return false };
+        let np = crate::page::page(new.start_address());
+        np.set(crate::page::PG_ANON);
+        np.mapcount.store(1, core::sync::atomic::Ordering::Relaxed);
         unsafe {
             core::ptr::copy_nonoverlapping(
                 m.phys_to_virt(old.start_address()).as_ptr::<u8>(),
@@ -1095,6 +1098,7 @@ pub fn resolve_cow(m: &mut Memory, l4: PhysFrame, addr: u64) -> bool {
         m.release_frame(old);
     } else {
         // Every other sharer already copied or exited: the frame is ours alone.
+        crate::page::page(old.start_address()).clear(crate::page::PG_COW);
         unsafe { mapper.update_flags(page, new_flags).expect("update_flags").ignore() };
     }
     if Cr3::read().0 == l4 { x86_64::instructions::tlb::flush(page.start_address()); }

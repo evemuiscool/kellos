@@ -18,6 +18,10 @@
 //! which makes it the only source of frames: there is no earlier bump allocator whose
 //! hand-outs would need to be subtracted.
 //!
+//! Each frame also has a `page::Page` (refcount, flags, page-cache owner) in a second
+//! array carved out right after the state bytes; the allocator resets it on every
+//! allocation (refcount 1) and free (refcount 0).
+//!
 //! Locking: one spin lock, taken with interrupts disabled. It is the innermost lock of
 //! the memory subsystem (see the order in memory.rs): code holding it calls nothing that
 //! takes another lock.
@@ -106,6 +110,7 @@ impl Buddy {
         let pfn = addr / PAGE;
         assert!(pfn != 0 && pfn <= self.max_pfn && addr % (PAGE << order) == 0, "free of bad frame {:#x} order {}", addr, order);
         assert!(self.st(pfn) & FREE == 0, "double free of frame {:#x}", addr);
+        for p in pfn..pfn + (1 << order) { crate::page::on_free(p); }
         while order < MAX_ORDER {
             let buddy = addr ^ (PAGE << order);
             let bpfn = buddy / PAGE;
@@ -126,6 +131,7 @@ impl Buddy {
             o -= 1;
             self.push(addr + (PAGE << o), o); // upper half goes back
         }
+        for p in addr / PAGE..addr / PAGE + (1 << order) { crate::page::on_alloc(p); }
         Some(addr)
     }
 
@@ -201,7 +207,9 @@ pub unsafe fn init(map: &'static [MemoryRegion], phys_offset: u64) {
     MAP.call_once(|| map);
     let max_addr = usable(map).map(|(_, e)| e).max().expect("no usable memory");
     let max_pfn = max_addr / PAGE;
-    let meta_bytes = (max_pfn + 1 + PAGE - 1) & !(PAGE - 1);
+    // The state bytes, then (8-byte aligned) the per-frame `Page` array (page.rs).
+    let state_bytes = (max_pfn + 1 + 7) & !7;
+    let meta_bytes = (state_bytes + crate::page::array_bytes(max_pfn) + PAGE - 1) & !(PAGE - 1);
     // Steal the state array from the end of the first usable region big enough.
     let (meta_region, _) = usable(map).enumerate().find(|(_, (s, e))| e - s >= meta_bytes)
         .expect("no usable region can hold the frame allocator's metadata");
@@ -209,6 +217,7 @@ pub unsafe fn init(map: &'static [MemoryRegion], phys_offset: u64) {
     let meta = me - meta_bytes;
     let state = (phys_offset + meta) as *mut u8;
     unsafe { core::ptr::write_bytes(state, 0, meta_bytes as usize) };
+    unsafe { crate::page::init((phys_offset + meta + state_bytes) as usize, max_pfn) };
     let mut b = Buddy { phys_offset, state, max_pfn, zones: [FreeArea::new(), FreeArea::new()] };
     for (i, (s, e)) in usable(map).enumerate() {
         let e = if i == meta_region { meta } else { e };
@@ -227,7 +236,18 @@ pub fn alloc_pages(order: usize, zone: Zone) -> Option<PhysAddr> {
 pub fn free_pages(addr: PhysAddr, order: usize) { with(|b| b.free_block(addr.as_u64(), order)) }
 
 pub fn alloc_frame() -> Option<PhysAddr> { alloc_pages(0, Zone::Any) }
-pub fn free_frame(addr: PhysAddr) { free_pages(addr, 0) }
+
+/// Free a frame held by one owner (refcount 1; see page.rs). Frames shared through the
+/// per-frame refcount must be released with `page::put_page` instead.
+pub fn free_frame(addr: PhysAddr) {
+    if let Some(p) = crate::page::page_of(addr) {
+        assert!(p.count() <= 1, "free_frame of frame {:#x} with {} references", addr.as_u64(), p.count());
+    }
+    free_pages(addr, 0)
+}
+
+/// `free_frame` without the single-owner check (`page::put_page` dropping the last one).
+pub(crate) fn free_frame_unchecked(addr: PhysAddr) { free_pages(addr, 0) }
 
 /// Smallest order holding `pages` frames.
 pub fn order_for(pages: u64) -> usize { pages.max(1).next_power_of_two().trailing_zeros() as usize }

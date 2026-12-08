@@ -109,6 +109,41 @@ fn exact_contiguous_allocations() {
 }
 
 #[test_case]
+fn per_frame_metadata_tracks_references() {
+    use rust_os::page::{self, PG_ANON, PG_COW};
+    use x86_64::structures::paging::PhysFrame;
+    let before = frame::free_frames();
+    // The buddy allocator hands frames out with one reference and resets the metadata.
+    let a = frame::alloc_frame().unwrap();
+    let p = page::page(a);
+    assert_eq!(p.count(), 1);
+    assert_eq!(p.flags(), 0);
+    assert_eq!(p.phys(), a);
+    // Copy-on-write sharing (what fork does) goes through the same refcount.
+    let f = PhysFrame::containing_address(a);
+    p.set(PG_ANON);
+    memory::with(|m| m.share_frame(f));
+    assert_eq!(p.count(), 2);
+    assert!(p.test(PG_COW) && memory::with(|m| m.is_shared(f)));
+    memory::with(|m| m.release_frame(f));
+    assert_eq!(p.count(), 1);
+    assert!(!p.test(PG_COW), "the last user is no longer copy-on-write");
+    // Pins hold a reference.
+    page::pin_page(a);
+    assert_eq!((p.count(), p.pincount.load(core::sync::atomic::Ordering::Relaxed)), (2, 1));
+    page::unpin_page(a);
+    // Dirty sectors.
+    p.mark_dirty_sectors(page::sectors_for(1000, 1600));
+    assert_eq!(p.dirty_sectors(), 0b1110); // sectors 1, 2 and 3
+    assert_eq!(p.take_dirty(), 0b1110);
+    assert_eq!(p.dirty_sectors(), 0);
+    // The last reference frees the frame and clears the metadata.
+    memory::with(|m| m.release_frame(f));
+    assert_eq!(p.count(), 0);
+    assert_eq!(frame::free_frames(), before);
+}
+
+#[test_case]
 fn meminfo_reports_the_allocator() {
     let text = alloc::string::String::from_utf8(rust_os::fs::proc_meminfo()).unwrap();
     let field = |name: &str| -> u64 {

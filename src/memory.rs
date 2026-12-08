@@ -44,7 +44,8 @@
 //! above it). All are spin locks taken with interrupts disabled.
 //!
 //! 1. `process::SCHED` (not memory, but `brk`/`mmap` hold it while calling into 2)
-//! 2. `MEMORY`: user page tables (slot 0 PML3s), COW refcounts (`Memory`)
+//! 2. `MEMORY`: user page tables (slot 0 PML3s); the per-frame refcounts it changes
+//!    are atomics in `page::Page` (see page.rs)
 //! 3. `vmm::IOREMAP`, then `vmm::VMALLOC`: their VA allocators and their regions'
 //!    page tables; IOREMAP also owns the attribute bits of the physical-map alias
 //! 4. the kernel heap lock (`allocator::ALLOCATOR`), which also owns the heap region's
@@ -56,7 +57,6 @@
 //! allocator's metadata lives outside the heap. Driver and DMA code (`dma.rs`,
 //! `ata.rs`, `net/`) sits above all of these: `dma_map_user_sg` takes `MEMORY` (to break
 //! COW), `dma_alloc_coherent` only the frame allocator.
-use alloc::collections::BTreeMap;
 use crate::sync::SpinLock;
 use x86_64::registers::control::Cr3;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -272,9 +272,6 @@ pub struct Memory {
     pub frames: GlobalFrames,
     /// The kernel's own level-4 table (the one the bootloader set up).
     pub kernel_l4: PhysFrame,
-    /// Reference counts of user frames shared between address spaces (copy-on-write
-    /// after fork). A frame that isn't in the map has exactly one owner.
-    shared: BTreeMap<u64, u32>,
 }
 
 impl Memory {
@@ -287,27 +284,36 @@ impl Memory {
         Some(f)
     }
 
-    /// Record one more address space mapping `f`.
-    pub fn share_frame(&mut self, f: PhysFrame) {
-        *self.shared.entry(f.start_address().as_u64()).or_insert(1) += 1;
+    /// A zeroed frame for anonymous user memory: one reference, one mapping (the PTE the
+    /// caller is about to write).
+    pub fn alloc_anon_frame(&mut self) -> Option<PhysFrame> {
+        let f = self.alloc_zeroed_frame()?;
+        let p = crate::page::page(f.start_address());
+        p.set(crate::page::PG_ANON);
+        p.mapcount.store(1, Ordering::Relaxed);
+        Some(f)
     }
 
-    /// Is `f` mapped by more than one address space?
-    pub fn is_shared(&self, f: PhysFrame) -> bool { self.shared.contains_key(&f.start_address().as_u64()) }
+    /// Record one more address space mapping `f` (fork's copy-on-write sharing). The
+    /// reference lives in the frame's `page::Page` refcount.
+    pub fn share_frame(&mut self, f: PhysFrame) {
+        let p = crate::page::page(f.start_address());
+        crate::page::get_page(f.start_address());
+        p.mapcount.fetch_add(1, Ordering::Relaxed);
+        if p.test(crate::page::PG_ANON) { p.set(crate::page::PG_COW); }
+    }
 
-    /// Number of frames currently shared copy-on-write.
-    pub fn shared_frames(&self) -> usize { self.shared.len() }
+    /// Is `f` mapped by more than one address space (or otherwise referenced)?
+    pub fn is_shared(&self, f: PhysFrame) -> bool { crate::page::page(f.start_address()).count() > 1 }
 
-    /// Drop one reference to a user frame; the frame is freed when the last one goes.
+    /// Number of frames currently shared copy-on-write (walks the frame array).
+    pub fn shared_frames(&self) -> usize { crate::page::count_flagged(crate::page::PG_COW) as usize }
+
+    /// Drop one mapping's reference to a user frame; it is freed when the last one goes.
     pub fn release_frame(&mut self, f: PhysFrame) {
-        let key = f.start_address().as_u64();
-        match self.shared.get_mut(&key) {
-            Some(n) => {
-                *n -= 1;
-                if *n <= 1 { self.shared.remove(&key); }
-            }
-            None => unsafe { self.frames.deallocate_frame(f) },
-        }
+        let p = crate::page::page(f.start_address());
+        let _ = p.mapcount.try_update(Ordering::Relaxed, Ordering::Relaxed, |m| m.checked_sub(1));
+        if crate::page::put_page(f.start_address()) == 1 { p.clear(crate::page::PG_COW); }
     }
 }
 
@@ -327,7 +333,7 @@ pub fn init(boot_info: &'static bootloader_api::BootInfo) {
     reserve_kernel_slots();
     crate::allocator::init_heap().expect("heap initialization failed");
     *MEMORY.lock() = Some(Memory {
-        phys_offset, frames: GlobalFrames, kernel_l4: Cr3::read().0, shared: BTreeMap::new(),
+        phys_offset, frames: GlobalFrames, kernel_l4: Cr3::read().0,
     });
     log_pml4();
 }
