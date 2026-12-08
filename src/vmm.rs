@@ -19,7 +19,7 @@ use crate::memory::{self, pte, RegionTables, SLOT_SIZE};
 use crate::pat::CacheType;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::PhysAddr;
 
 const PAGE: u64 = 4096;
@@ -86,10 +86,10 @@ impl Region {
     }
 }
 
-static VMALLOC: Mutex<Option<Region>> = Mutex::new(None);
-static IOREMAP: Mutex<Option<Region>> = Mutex::new(None);
+static VMALLOC: SpinLock<Option<Region>> = SpinLock::new(None);
+static IOREMAP: SpinLock<Option<Region>> = SpinLock::new(None);
 
-fn with_region<R>(m: &Mutex<Option<Region>>, slot: usize, f: impl FnOnce(&mut Region) -> R) -> R {
+fn with_region<R>(m: &SpinLock<Option<Region>>, slot: usize, f: impl FnOnce(&mut Region) -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut g = m.lock();
         f(g.get_or_insert_with(|| Region::new(slot)))

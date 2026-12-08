@@ -3,9 +3,9 @@
 //! the boot log and in /proc/hardware.
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::sync::SpinLock;
 
-static SKIPPED: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+static SKIPPED: SpinLock<Vec<(&'static str, String)>> = SpinLock::new(Vec::new());
 
 /// Record (and log) that `what` was skipped.
 pub fn skipped(what: &'static str, why: &str) {

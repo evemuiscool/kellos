@@ -20,7 +20,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::instructions::port::Port;
 
 #[allow(dead_code)]
@@ -462,7 +462,7 @@ impl fmt::Write for Writer {
     fn write_str(&mut self, s: &str) -> fmt::Result { self.write_string(s); Ok(()) }
 }
 
-pub static WRITER: Mutex<Writer> = Mutex::new(Writer::new());
+pub static WRITER: SpinLock<Writer> = SpinLock::new(Writer::new());
 
 /// Screen size in cells (columns, rows including the status bar).
 pub fn size() -> (usize, usize) { x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().size()) }

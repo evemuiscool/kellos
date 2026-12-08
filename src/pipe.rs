@@ -8,14 +8,14 @@ use crate::syscall::errno::*;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLockNoIrq;
 
 pub const CAPACITY: usize = 64 * 1024;
 /// Writes up to this size are atomic (never interleaved with other writers), like Linux.
 pub const PIPE_BUF: usize = 4096;
 
 pub struct Pipe { buf: VecDeque<u8>, readers: usize, writers: usize }
-pub type PipeRef = Arc<Mutex<Pipe>>;
+pub type PipeRef = Arc<SpinLockNoIrq<Pipe>>;
 
 static GEN: AtomicU64 = AtomicU64::new(0);
 fn bump() { GEN.fetch_add(1, Ordering::Relaxed); }
@@ -29,7 +29,7 @@ pub fn poll_state(p: &PipeRef, writer: bool) -> (bool, bool, bool) {
 }
 
 pub fn new() -> PipeRef {
-    Arc::new(Mutex::new(Pipe { buf: VecDeque::new(), readers: 1, writers: 1 }))
+    Arc::new(SpinLockNoIrq::new(Pipe { buf: VecDeque::new(), readers: 1, writers: 1 }))
 }
 
 /// One end's open-file object went away (last close of that end).

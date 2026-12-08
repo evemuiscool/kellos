@@ -42,6 +42,7 @@ pub mod programs;
 pub mod serial;
 pub mod signal;
 pub mod statusbar;
+pub mod sync;
 pub mod syscall;
 pub mod task;
 pub mod time;
@@ -223,7 +224,19 @@ pub fn test_runner(tests: &[&dyn Testable]) {
     exit_qemu(QemuExitCode::Success);
 }
 
+/// Make the console usable from a panic: interrupts off, the per-CPU atomic counts
+/// cleared (so might_sleep checks don't fire again) and the serial lock broken.
+pub fn panic_prepare() {
+    x86_64::instructions::interrupts::disable();
+    unsafe {
+        sync::percpu::reset_for_panic();
+        if serial::SERIAL1.is_locked() { serial::SERIAL1.force_unlock(); }
+        klog::force_unlock();
+    }
+}
+
 pub fn test_panic_handler(info: &PanicInfo) -> ! {
+    panic_prepare();
     serial_println!("[failed]\n\nError: {}\n", info);
     panic_to_screen(info);
     exit_qemu(QemuExitCode::Failed);

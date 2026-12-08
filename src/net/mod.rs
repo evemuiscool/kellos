@@ -25,7 +25,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLockNoIrq;
 pub use tcp::Tcb;
 
 pub type Ip = [u8; 4];
@@ -139,7 +139,7 @@ pub struct Net {
     pub stats: Stats,
 }
 
-static NET: Mutex<Option<Net>> = Mutex::new(None);
+static NET: SpinLockNoIrq<Option<Net>> = SpinLockNoIrq::new(None);
 
 pub fn with<R>(f: impl FnOnce(&mut Net) -> Result<R, i64>) -> Result<R, i64> {
     let mut g = NET.lock();

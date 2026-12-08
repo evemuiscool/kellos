@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static PIT_OK: AtomicBool = AtomicBool::new(false);
 static RTC_OK: AtomicBool = AtomicBool::new(false);
 /// How the TSC was calibrated (for the log).
-static TSC_SOURCE: spin::Mutex<&'static str> = spin::Mutex::new("none");
+static TSC_SOURCE: crate::sync::SpinLock<&'static str> = crate::sync::SpinLock::new("none");
 
 /// Did the PIT tick during boot?
 pub fn pit_present() -> bool { PIT_OK.load(Ordering::Relaxed) }

@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::{Mutex, SpinLock};
 
 // Controller registers
 const CAP: u64 = 0x00;
@@ -215,7 +215,7 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
 fn ascii(b: &[u8]) -> String { String::from_utf8_lossy(b).trim().into() }
 
 /// Every controller found (also ones without namespaces).
-static CONTROLLERS: Mutex<Vec<Arc<Controller>>> = Mutex::new(Vec::new());
+static CONTROLLERS: SpinLock<Vec<Arc<Controller>>> = SpinLock::new(Vec::new());
 
 pub fn controllers() -> Vec<Arc<Controller>> {
     x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone())

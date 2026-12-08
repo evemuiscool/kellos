@@ -75,12 +75,12 @@ fn map_more(va: usize, len: usize) -> usize {
     done
 }
 
-/// spin::Mutex wrapper so we can implement the foreign GlobalAlloc trait on it.
-pub struct Locked<A> { inner: spin::Mutex<A> }
+/// SpinLock wrapper so we can implement the foreign GlobalAlloc trait on it.
+pub struct Locked<A> { inner: crate::sync::SpinLock<A> }
 
 impl<A> Locked<A> {
-    pub const fn new(inner: A) -> Self { Locked { inner: spin::Mutex::new(inner) } }
-    pub fn lock(&self) -> spin::MutexGuard<'_, A> { self.inner.lock() }
+    pub const fn new(inner: A) -> Self { Locked { inner: crate::sync::SpinLock::new(inner) } }
+    pub fn lock(&self) -> crate::sync::SpinLockGuard<'_, A> { self.inner.lock() }
 }
 
 /// Sizes must be powers of two: each block is also aligned to its own size.

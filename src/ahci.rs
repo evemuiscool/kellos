@@ -28,7 +28,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::{Mutex, SpinLock};
 
 // HBA registers
 const CAP: u64 = 0x00;
@@ -90,7 +90,7 @@ pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
 pub static BOUNCED: AtomicU64 = AtomicU64::new(0);
 
 /// MMIO bases of controllers whose MSI is live (for the interrupt handler).
-static IRQ_HBAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static IRQ_HBAS: SpinLock<Vec<u64>> = SpinLock::new(Vec::new());
 
 pub struct Controller {
     pub pci: Device,

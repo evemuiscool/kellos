@@ -23,7 +23,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLock;
 
 pub const SECTOR: usize = 512;
 
@@ -127,7 +127,7 @@ pub static SIMULATE_BARE_METAL: AtomicBool = AtomicBool::new(false);
 /// May drivers of real disks (ATA, AHCI, NVMe) write? See the module docs.
 pub fn real_disk_writes_allowed() -> bool { cfg!(feature = "real-disk-writes") || under_hypervisor() }
 
-static DEVICES: Mutex<Vec<Arc<BlockDevice>>> = Mutex::new(Vec::new());
+static DEVICES: SpinLock<Vec<Arc<BlockDevice>>> = SpinLock::new(Vec::new());
 
 /// Register a disk (and, if it has a partition table, its partitions).
 pub fn register(drv: Arc<dyn BlockDriver>) -> Arc<BlockDevice> {

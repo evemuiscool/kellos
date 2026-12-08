@@ -10,7 +10,7 @@
 //!   `remap_wc` ran) is never read back. Scrolling is a redraw from the grid.
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use crate::vga::{MAX_COLS, MAX_ROWS};
-use spin::Mutex;
+use crate::sync::SpinLock;
 
 static FONT_DATA: &[u8] = include_bytes!("font/ter-u16.psf");
 
@@ -118,7 +118,7 @@ const CURSOR: u32 = 1 << 17;
 
 /// Statically allocated (the `shown` array is 128 KiB): no heap needed, so the console
 /// works from the first instruction of the kernel.
-static FB: Mutex<State> = Mutex::new(State { fb: None, shown: [0; MAX_COLS * MAX_ROWS], shown_cursor: None });
+static FB: SpinLock<State> = SpinLock::new(State { fb: None, shown: [0; MAX_COLS * MAX_ROWS], shown_cursor: None });
 
 fn pixel_value(info: &FrameBufferInfo, (r, g, b): (u8, u8, u8)) -> u32 {
     let (r, g, b) = (r as u32, g as u32, b as u32);

@@ -23,7 +23,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU8, Ordering};
-use spin::{Mutex, Once};
+use crate::sync::SpinLock;
+use spin::Once;
 
 const REG_ID: u32 = 0;
 const REG_VER: u32 = 1;
@@ -38,7 +39,7 @@ struct IoApic { virt: u64, id: u8, gsi_base: u32, count: u32 }
 
 static IOAPICS: Once<Vec<IoApic>> = Once::new();
 /// IOREGSEL/IOWIN is a two-step access; serialise it.
-static LOCK: Mutex<()> = Mutex::new(());
+static LOCK: SpinLock<()> = SpinLock::new(());
 /// Vector given to each GSI (0 = not routed), so lines shared by several devices
 /// get one vector.
 static GSI_VECTOR: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];

@@ -7,19 +7,19 @@ use crate::task::{keyboard, timer};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::instructions::interrupts::without_interrupts;
 
 /// Output from user processes is also appended here when capture is on (for tests).
-pub static CAPTURE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+pub static CAPTURE: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
 /// Keystrokes injected by tests instead of the keyboard.
-pub static SCRIPT: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
+pub static SCRIPT: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
 /// Raw input bytes not yet run through the line discipline (decoded keys, terminal replies).
-static INPUT: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
+static INPUT: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
 /// Input ready for read(): completed lines (canonical mode) or raw bytes.
-static READY: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
+static READY: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
 /// The line being edited (canonical mode).
-static LINE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static LINE: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 /// Process group that receives Ctrl+C (set with ioctl TIOCSPGRP).
 static FOREGROUND: AtomicU64 = AtomicU64::new(0);
 
@@ -66,7 +66,7 @@ impl Termios {
     }
 }
 
-static TERMIOS: Mutex<Termios> = Mutex::new(Termios::default());
+static TERMIOS: SpinLock<Termios> = SpinLock::new(Termios::default());
 /// Copy of lflag readable from the keyboard IRQ without locking.
 static LFLAG: AtomicU32 = AtomicU32::new(Termios::default().lflag);
 

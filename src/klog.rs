@@ -13,7 +13,7 @@
 //! the start of what `dmesg` shows.
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLock;
 
 const SIZE: usize = 128 * 1024;
 
@@ -27,7 +27,7 @@ struct Ring {
     lines: u64,
 }
 
-static RING: Mutex<Ring> = Mutex::new(Ring { buf: [0; SIZE], head: 0, mid_line: false, lines: 0 });
+static RING: SpinLock<Ring> = SpinLock::new(Ring { buf: [0; SIZE], head: 0, mid_line: false, lines: 0 });
 /// Position `syslog(CLEAR)` moved the start of `dmesg` output to.
 static CLEARED: AtomicU64 = AtomicU64::new(0);
 /// Position up to which `syslog(READ)` (destructive read) has consumed.
@@ -45,6 +45,9 @@ impl Ring {
 }
 
 /// Append text printed by the kernel. Called from `serial::_print` (interrupts off).
+/// Break the ring's lock (panic paths only).
+pub unsafe fn force_unlock() { if RING.is_locked() { unsafe { RING.force_unlock() } } }
+
 pub fn write(s: &str) {
     let mut r = RING.lock();
     for &b in s.as_bytes() {

@@ -23,7 +23,7 @@
 //! takes another lock.
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::PhysAddr;
 
 pub const PAGE: u64 = 4096;
@@ -149,7 +149,7 @@ impl Buddy {
     }
 }
 
-static BUDDY: Mutex<Option<Buddy>> = Mutex::new(None);
+static BUDDY: SpinLock<Option<Buddy>> = SpinLock::new(None);
 /// The boot memory map, kept for "is this RAM?" questions (ioremap).
 static MAP: spin::Once<&'static [MemoryRegion]> = spin::Once::new();
 

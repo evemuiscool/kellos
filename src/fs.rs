@@ -12,7 +12,8 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::{Mutex, Once};
+use crate::sync::{Mutex, SpinLock, SpinLockNoIrq};
+use spin::Once;
 
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
@@ -64,7 +65,7 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
-pub type Inode = Arc<Mutex<Node>>;
+pub type Inode = Arc<SpinLockNoIrq<Node>>;
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(1);
 static ROOT: Once<Inode> = Once::new();
@@ -72,7 +73,7 @@ static ROOT: Once<Inode> = Once::new();
 static PROC_INO: AtomicU64 = AtomicU64::new(0);
 
 fn new_node(mode: u32, kind: NodeKind) -> Inode {
-    Arc::new(Mutex::new(Node { ino: NEXT_INO.fetch_add(1, Ordering::Relaxed), mode, kind }))
+    Arc::new(SpinLockNoIrq::new(Node { ino: NEXT_INO.fetch_add(1, Ordering::Relaxed), mode, kind }))
 }
 
 fn root() -> Inode { ROOT.get().expect("fs::init not called").clone() }
@@ -436,7 +437,7 @@ impl Exec {
 /// Programs recently executed from the disk, by inode, most recent last. Loading an
 /// 8 MB interpreter over PIO takes most of a second; this makes the second run instant.
 /// Any change to the inode (ext2 write_inode) drops its entry.
-static EXEC_CACHE: Mutex<Vec<(u32, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+static EXEC_CACHE: SpinLock<Vec<(u32, Arc<Vec<u8>>)>> = SpinLock::new(Vec::new());
 const EXEC_CACHE_BYTES: usize = 24 << 20;
 
 pub fn exec_cache_forget(ino: u32) {

@@ -16,14 +16,14 @@ use crate::{acpi, gdt, hlt_loop, ioapic, lapic, println, process, serial_println
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::instructions::port::Port;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
 
-pub static PICS: Mutex<ChainedPics> = Mutex::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
+pub static PICS: SpinLock<ChainedPics> = SpinLock::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
 
 /// PIT input clock is 1.193182 MHz; divisor 11932 gives ~100 Hz (10 ms ticks, 10 ms time slices).
 /// The LAPIC timer, once it takes over, is programmed to this same rate so every
@@ -88,7 +88,7 @@ pub fn clear_handler(vector: u8, h: IrqHandler) {
 
 pub const ALLOC_FIRST: u8 = 0x30;
 pub const ALLOC_LAST: u8 = 0xEF;
-static USED: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+static USED: SpinLock<[u64; 4]> = SpinLock::new([0; 4]);
 
 /// Allocate `n` consecutive free vectors (n a power of two), aligned to `n` as
 /// multi-message MSI requires. Returns the first.
@@ -128,7 +128,7 @@ pub enum IrqSource {
 
 const MAX_LINES: usize = 16;
 /// Every line requested, so the switch from PIC to I/O APIC can re-route them.
-static LINES: Mutex<[Option<(IrqSource, IrqHandler)>; MAX_LINES]> = Mutex::new([None; MAX_LINES]);
+static LINES: SpinLock<[Option<(IrqSource, IrqHandler)>; MAX_LINES]> = SpinLock::new([None; MAX_LINES]);
 
 /// Route an interrupt line to `h`. Works the same before and after the APIC switch;
 /// returns the vector it was given.

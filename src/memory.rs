@@ -57,7 +57,7 @@
 //! `ata.rs`, `net/`) sits above all of these: `dma_map_user_sg` takes `MEMORY` (to break
 //! COW), `dma_alloc_coherent` only the frame allocator.
 use alloc::collections::BTreeMap;
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::registers::control::Cr3;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{
@@ -311,7 +311,7 @@ impl Memory {
     }
 }
 
-pub static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+pub static MEMORY: SpinLock<Option<Memory>> = SpinLock::new(None);
 static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Bring up physical memory management and the kernel heap: the buddy frame allocator

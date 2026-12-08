@@ -15,7 +15,7 @@ static WAKER: AtomicWaker = AtomicWaker::new();
 
 /// One decoder shared by the async shell and the blocking tty read() syscall,
 /// so modifier state (shift, ctrl) stays consistent between them.
-static DECODER: spin::Mutex<Option<Keyboard<layouts::Us104Key, ScancodeSet1>>> = spin::Mutex::new(None);
+static DECODER: crate::sync::SpinLock<Option<Keyboard<layouts::Us104Key, ScancodeSet1>>> = crate::sync::SpinLock::new(None);
 
 fn decode(sc: u8) -> Option<char> {
     x86_64::instructions::interrupts::without_interrupts(|| {

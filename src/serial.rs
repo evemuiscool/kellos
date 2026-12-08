@@ -1,7 +1,7 @@
 //! Minimal 16550 UART driver on COM1 (0x3F8). QEMU forwards it to your terminal.
 use core::fmt;
 use lazy_static::lazy_static;
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::instructions::port::Port;
 
 pub struct Serial { base: u16 }
@@ -37,10 +37,10 @@ impl fmt::Write for Serial {
 }
 
 lazy_static! {
-    pub static ref SERIAL1: Mutex<Serial> = {
+    pub static ref SERIAL1: SpinLock<Serial> = {
         let mut s = Serial { base: 0x3F8 };
         s.init();
-        Mutex::new(s)
+        SpinLock::new(s)
     };
 }
 

@@ -14,11 +14,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use spin::Mutex;
+use crate::sync::{SpinLock, SpinLockNoIrq};
 
 /// xHCI controllers found by `handoff_all`: (PCI function, mapped MMIO base).
-static FOUND: Mutex<Vec<(Device, u64)>> = Mutex::new(Vec::new());
-static CONTROLLERS: Mutex<Vec<Arc<Mutex<xhci::Xhci>>>> = Mutex::new(Vec::new());
+static FOUND: SpinLock<Vec<(Device, u64)>> = SpinLock::new(Vec::new());
+static CONTROLLERS: SpinLock<Vec<Arc<SpinLockNoIrq<xhci::Xhci>>>> = SpinLock::new(Vec::new());
 
 fn is_xhci(d: &Device) -> bool { d.read(0x08) >> 8 == 0x0C_03_30 }
 
@@ -87,7 +87,7 @@ pub fn init() -> String {
         for (i, (d, base)) in found.into_iter().enumerate() {
             match xhci::Xhci::init(d, i, base) {
                 Ok(x) => {
-                    let c = Arc::new(Mutex::new(x));
+                    let c = Arc::new(SpinLockNoIrq::new(x));
                     x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().push(c.clone()));
                     c.lock().scan_ports();
                 }

@@ -31,7 +31,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::sync::SpinLock;
 use x86_64::instructions::interrupts;
 use x86_64::registers::control::Cr3;
 use x86_64::registers::model_specific::FsBase;
@@ -80,6 +80,9 @@ pub enum Wait {
     Signal,
     /// Stopped by job control: only SIGCONT or SIGKILL wakes us.
     Stopped,
+    /// A wait queue (sync::waitqueue): woken explicitly, by a signal if interruptible,
+    /// or at the deadline (ns).
+    Event { interruptible: bool, deadline: u64 },
     /// poll/select: terminal input, pipe or network activity, or the deadline.
     /// `net` says whether any polled fd is a socket.
     Poll { pipe_gen: u64, net_gen: Option<u64>, deadline: u64 },
@@ -149,6 +152,8 @@ pub struct Process {
     pub cpu_ticks: u64,
     pub start_tick: u64,
     pub umask: u32,
+    /// wake_up_process() was called since the last prepare_sleep.
+    woken: bool,
 }
 
 fn cmdline_of(argv: &[String]) -> Vec<u8> {
@@ -197,14 +202,14 @@ pub struct Scheduler {
     fx_init: Box<FxArea>,
 }
 
-static SCHED: Mutex<Option<Scheduler>> = Mutex::new(None);
+static SCHED: SpinLock<Option<Scheduler>> = SpinLock::new(None);
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 /// The pid of /bin/sh started at boot; orphans are re-parented to it.
 pub static INIT_PID: AtomicU64 = AtomicU64::new(0);
 
-/// Lock the scheduler (interrupts off: the timer/keyboard handlers use it too).
+/// Lock the scheduler (an IRQ-saving spinlock: the timer/keyboard handlers use it too).
 pub fn with_sched<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
-    interrupts::without_interrupts(|| f(SCHED.lock().as_mut().expect("process::init not called")))
+    f(SCHED.lock().as_mut().expect("process::init not called"))
 }
 
 pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
@@ -212,7 +217,46 @@ pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
 }
 
 pub fn current_pid() -> Pid {
-    interrupts::without_interrupts(|| SCHED.lock().as_ref().map(|s| s.current).unwrap_or(0))
+    SCHED.lock().as_ref().map(|s| s.current).unwrap_or(0)
+}
+
+// ---------------- sleeping (the interface sync::waitqueue uses) ----------------
+
+/// Can the current context sleep through the scheduler? (Not before `init`.)
+pub fn sched_running() -> bool {
+    // Pid 0 runs the executor and idles by polling; it never sleeps on a queue.
+    SCHED.lock().as_ref().is_some_and(|s| s.current != 0)
+}
+
+/// Mark the current task sleeping (on a wait queue it has just joined).
+pub fn prepare_sleep(interruptible: bool, deadline_ns: Option<u64>) {
+    with_current(|p| {
+        p.woken = false;
+        p.state = State::Blocked(Wait::Event { interruptible, deadline: deadline_ns.unwrap_or(u64::MAX) });
+    });
+}
+
+/// Give up the CPU unless we were woken since `prepare_sleep`.
+pub fn sleep() {
+    if with_current(|p| !p.woken) { block_current(); }
+}
+
+/// Back to running (after a wait).
+pub fn finish_sleep() {
+    with_current(|p| { p.state = State::Runnable; p.woken = false; });
+}
+
+/// Make a sleeping task runnable. Any context.
+pub fn wake_up_process(pid: Pid) -> bool {
+    match SCHED.lock().as_mut().and_then(|s| s.procs.get_mut(&pid)) {
+        Some(p) if !matches!(p.state, State::Zombie(_)) => { p.woken = true; true }
+        _ => false,
+    }
+}
+
+/// Does the current task have a signal to act on?
+pub fn signal_pending() -> bool {
+    with_current(|p| p.sig.deliverable() != 0)
 }
 
 pub fn init() {
@@ -224,7 +268,7 @@ pub fn init() {
         pid: 0, ppid: 0, pgid: 0, name: "kernel".to_string(), state: State::Runnable,
         kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx: fx.clone(),
         fds: Vec::new(), cwd: "/".to_string(), sig: crate::signal::SigState::ignore_all(),
-        cmdline: b"kernel".to_vec(), exe: String::new(), cpu_ticks: 0, start_tick: 0, umask: 0o022,
+        cmdline: b"kernel".to_vec(), exe: String::new(), cpu_ticks: 0, start_tick: 0, umask: 0o022, woken: false,
     };
     let kernel_l4 = memory::with(|m| m.kernel_l4);
     let mut procs = BTreeMap::new();
@@ -240,6 +284,9 @@ impl Scheduler {
             State::Runnable => true,
             State::Zombie(_) => false,
             State::Blocked(Wait::Stopped) => !p.sig.stopped || p.sig.pending & crate::signal::bit(SIGKILL) != 0,
+            State::Blocked(Wait::Event { interruptible, deadline }) => {
+                p.woken || (interruptible && p.sig.deliverable() != 0) || crate::time::monotonic_ns() >= deadline
+            }
             State::Blocked(_) if p.sig.deliverable() != 0 => true,
             State::Blocked(Wait::Signal) => false,
             State::Blocked(Wait::Tty) => crate::tty::has_input(),
@@ -338,6 +385,16 @@ pub fn block(w: Wait) {
     interrupts::enable();
     x86_64::instructions::nop();
     interrupts::disable();
+}
+
+/// Run something else; the current task's state was set by `prepare_sleep`.
+fn block_current() {
+    let enabled = interrupts::are_enabled();
+    interrupts::disable();
+    schedule();
+    interrupts::enable();
+    x86_64::instructions::nop();
+    if !enabled { interrupts::disable(); }
 }
 
 /// Save callee-saved registers on the current stack, store rsp in `*save`, load `load`,
@@ -529,7 +586,7 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
             fds: vec![stdio.clone(), stdio.clone(), stdio],
             cwd: "/".to_string(), sig: crate::signal::SigState::new(),
             cmdline: cmdline_of(&argv), exe: path.to_string(), cpu_ticks: 0,
-            start_tick: crate::task::timer::ticks(), umask: 0o022,
+            start_tick: crate::task::timer::ticks(), umask: 0o022, woken: false,
         };
         s.procs.insert(pid, Box::new(p));
     });
@@ -561,7 +618,7 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
         pid, ppid, pgid, name, state: State::Runnable, kernel_rsp, kstack: Some(kstack),
         space: Some(AddressSpace { l4: child_l4, brk_start, brk, mmap_next }),
         fs_base: FsBase::read().as_u64(), fx, fds, cwd, sig, cmdline, exe, umask,
-        cpu_ticks: 0, start_tick: crate::task::timer::ticks(),
+        cpu_ticks: 0, start_tick: crate::task::timer::ticks(), woken: false,
     };
     with_sched(|s| s.procs.insert(pid, Box::new(p)));
     Ok(pid)

@@ -13,7 +13,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use spin::{Mutex, Once};
+use crate::sync::Mutex;
+use spin::Once;
 
 pub const ROOT_INO: u32 = 2;
 pub const S_IFMT: u16 = 0xF000;

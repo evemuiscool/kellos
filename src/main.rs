@@ -86,7 +86,7 @@ async fn init_supervisor() {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    x86_64::instructions::interrupts::disable();
+    rust_os::panic_prepare();
     serial_println!("KERNEL PANIC: {}", info);
     rust_os::panic_to_screen(info);
     rust_os::hlt_loop();

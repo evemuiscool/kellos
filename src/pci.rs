@@ -5,7 +5,8 @@
 //! port mechanism (first 256 bytes only) otherwise, e.g. on QEMU's default i440fx.
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use spin::{Mutex, Once};
+use crate::sync::SpinLock;
+use spin::Once;
 use x86_64::instructions::port::Port;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub struct Device {
 // ---------- config access backends ----------
 
 /// Serialises the two-step 0xCF8/0xCFC access.
-static PORT_LOCK: Mutex<()> = Mutex::new(());
+static PORT_LOCK: SpinLock<()> = SpinLock::new(());
 
 fn port_addr(bus: u8, dev: u8, func: u8, off: u16) -> u32 {
     0x8000_0000 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC)

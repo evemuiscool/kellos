@@ -6,7 +6,7 @@ use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};
 use crossbeam_queue::ArrayQueue;
-use spin::Mutex;
+use crate::sync::SpinLock;
 
 const MAX_TASKS: usize = 128;
 
@@ -14,7 +14,7 @@ const MAX_TASKS: usize = 128;
 pub static EXECUTOR_HAS_WORK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Tasks spawned from *inside* running tasks land here, then get picked up by the executor.
-static SPAWN_QUEUE: Mutex<SpawnQueue> = Mutex::new(SpawnQueue(Vec::new()));
+static SPAWN_QUEUE: SpinLock<SpawnQueue> = SpinLock::new(SpawnQueue(Vec::new()));
 
 /// Tasks aren't `Send` (they may hold `Rc`), so a `Vec<Task>` can't live in a static.
 /// That's sound here: the kernel is single-core, and this queue is only touched from
@@ -29,7 +29,7 @@ pub fn spawn(task: Task) {
 }
 
 /// Snapshot of (id, name) for every live task, for the `ps` shell command.
-pub static TASK_LIST: Mutex<Vec<(u64, &'static str)>> = Mutex::new(Vec::new());
+pub static TASK_LIST: SpinLock<Vec<(u64, &'static str)>> = SpinLock::new(Vec::new());
 
 pub struct Executor {
     tasks: BTreeMap<TaskId, Task>,
