@@ -86,7 +86,15 @@ pub const PROTO_UDP: u8 = 17;
 pub static GEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
-fn bump() { GEN.fetch_add(1, Ordering::Relaxed); crate::process::LEGACY_WQ.wake_all(); }
+fn bump() { GEN.fetch_add(1, Ordering::Relaxed); NET_WQ.wake_all(); }
+
+/// Tasks blocked in socket calls (and poll/select on sockets) sleep here. Woken whenever
+/// the stack changes state (`bump`) and when the NIC interrupts with frames to process;
+/// sleepers re-check their own socket, running the stack themselves (`poll`).
+pub static NET_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
+
+/// From NIC interrupt handlers: received frames are waiting.
+pub fn irq_wake() { NET_WQ.wake_all(); }
 
 /// Something a blocked process is waiting for might have happened.
 pub fn maybe_ready(gen: u64) -> bool { generation() != gen || rx_pending() }

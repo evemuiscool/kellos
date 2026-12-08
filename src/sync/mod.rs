@@ -38,7 +38,9 @@
 //! 5. `usb` per-controller `Xhci`; `pipe` buffers; `fs` RAM inodes (`Node`)
 //!
 //! IRQ-saving spinlocks (`SpinLock`), in order:
-//! 6. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one)
+//! 6. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one):
+//!    `net::NET_WQ`, `tty::TTY_WQ`, pipe `readq`/`writeq`, process `child_wq`, futex waiters, ...
+//!    Wait conditions run with no queue lock held, so they may take any lock.
 //! 7. `process::SCHED` (process table, run state). Never wake a `WaitQueue` under it.
 //! 8. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
 //!    except `TERMIOS` -> others in `set_termios`), `keyboard::DECODER`
@@ -49,7 +51,8 @@
 //! 12. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
 //!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `nvme::CONTROLLERS`,
 //!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS}`, `fs::EXEC_CACHE`, `hw::SKIPPED`,
-//!     `time::TSC_SOURCE`, the internal state locks of `Semaphore`/`RwLock`/`Completion`
+//!     `time::TSC_SOURCE`, `futex::TABLE` (reads the user word while held, which
+//!     never faults: the page was checked just before), the internal state locks of `Semaphore`/`RwLock`/`Completion`
 //!
 //! Any lock may be held while calling the heap allocator (`ALLOCATOR` and below are leaves
 //! with respect to everything above them), and `serial_println!` may be used under any

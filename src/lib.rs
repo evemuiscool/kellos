@@ -26,6 +26,7 @@ pub mod gdt;
 pub mod hw;
 pub mod interrupts;
 pub mod klog;
+pub mod futex;
 pub mod kthread;
 pub mod ioapic;
 pub mod lapic;

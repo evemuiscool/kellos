@@ -209,3 +209,22 @@ fn no_memory_leaks() {
     assert_eq!(process::frames_in_use(), frames, "physical frames leaked");
     assert!(rust_os::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
 }
+
+#[test_case]
+fn signals_restart_blocking_calls() {
+    // EINTR vs SA_RESTART on a pipe read and wait4, stop/continue, and 20000 pipe
+    // ping-pong round trips plus a 700 KB producer/consumer stream (lost wakeups hang).
+    let t0 = rust_os::time::monotonic_ns();
+    let (st, out) = run("/usr/bin/restarttest", &["restarttest", "20000"], "");
+    rust_os::serial_println!("[perf] restarttest (20000 round trips + 700 KB stream): {} ms", (rust_os::time::monotonic_ns() - t0) / 1_000_000);
+    assert!(out.contains("all restart tests passed"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
+#[test_case]
+fn futex_wait_wake_timeout() {
+    let (st, out) = run("/usr/bin/futextest", &["futextest"], "");
+    assert!(out.contains("all futex tests passed"), "{}", out);
+    assert_eq!(st, exited(0));
+    assert_eq!(rust_os::futex::waiters(), 0, "futex waiters left behind");
+}

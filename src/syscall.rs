@@ -334,7 +334,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::SYNCFS | nr::FLOCK | nr::MADVISE | nr::MLOCK => Ok(0), // ext2 writes through
         nr::SETUID | nr::SETGID | nr::SETREUID | nr::SETREGID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS => Ok(0),
         nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER | nr::SET_ROBUST_LIST => Ok(0),
-        nr::RSEQ | nr::FUTEX | nr::MREMAP | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
+        nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
+        nr::RSEQ | nr::MREMAP | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
         nr::GETPRIORITY => Ok(20), // nice 0
         nr::GETRESUID | nr::GETRESGID => { write_user(a0, 0u32)?; write_user(a1, 0u32)?; write_user(a2, 0u32)?; Ok(0) }
         nr::GETGROUPS => Ok(0),
@@ -481,6 +482,18 @@ pub fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
             page += 4096;
         }
         Ok(())
+    })
+}
+
+/// Physical address behind a mapped user address of the current process.
+pub fn user_phys(ptr: u64) -> Result<u64, i64> {
+    check_user(ptr, 1, false)?;
+    memory::with(|m| {
+        let mapper = unsafe { memory::mapper_for(Cr3::read().0, m.phys_offset) };
+        match mapper.translate(VirtAddr::new(ptr)) {
+            TranslateResult::Mapped { frame, offset, .. } => Ok(frame.start_address().as_u64() + offset),
+            _ => Err(EFAULT),
+        }
     })
 }
 
@@ -950,12 +963,8 @@ fn sys_clock_gettime(clock: u64, ts: u64) -> SysResult {
 fn sys_nanosleep(req: u64) -> SysResult {
     let [sec, nsec]: [u64; 2] = read_user(req)?;
     if nsec >= 1_000_000_000 { return Err(EINVAL); }
-    let deadline = timer::ticks() + timer::ms_to_ticks(sec.saturating_mul(1000) + nsec / 1_000_000);
-    while timer::ticks() < deadline {
-        process::block_legacy(None);
-        if process::check_signals() { return Err(EINTR); }
-    }
-    Ok(0)
+    let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
+    process::sleep_until_ns(crate::time::monotonic_ns().saturating_add(ns)).map(|_| 0)
 }
 
 static RNG_STATE: AtomicU64 = AtomicU64::new(0);
@@ -989,17 +998,23 @@ fn socket_of(fd: u64) -> Result<u32, i64> {
 }
 
 /// Block until `f` produces a value, the socket's receive timeout passes (EAGAIN), or a
-/// signal arrives (EINTR).
+/// signal with a handler arrives (restarted under SA_RESTART unless there is a timeout,
+/// like Linux). Sleeps on the network wait queue, running the stack before each check.
 fn net_wait<T>(id: u32, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
     let ms = crate::net::rcvtimeo(id);
-    let deadline = if ms == 0 { u64::MAX } else { timer::ticks() + timer::ms_to_ticks(ms).max(1) };
-    loop {
+    let deadline = (ms != 0).then(|| crate::time::monotonic_ns() + ms * 1_000_000);
+    let intr = if ms == 0 { ERESTARTSYS } else { EINTR };
+    let mut out = None;
+    let done = process::wait_interruptible(&[&crate::net::NET_WQ], deadline, intr, || {
         crate::net::poll();
-        let gen = crate::net::generation();
-        if let Some(v) = f()? { return Ok(v); }
-        if timer::ticks() >= deadline { return Err(EAGAIN); }
-        let _ = gen; process::block_legacy(None);
-        crate::signal::interrupted()?; // default actions (SIGINT, SIGKILL) end the process here
+        match f() {
+            Ok(None) => false,
+            r => { out = Some(r); true }
+        }
+    })?;
+    match out {
+        Some(r) if done => r.map(|v| v.unwrap()),
+        _ => Err(EAGAIN),
     }
 }
 
@@ -1041,13 +1056,17 @@ fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     crate::net::set_rcvtimeo(id, 0)?;
     let r = net_wait(id, &mut f);
     crate::net::set_rcvtimeo(id, ms)?;
-    r.map(|_| 0)
+    r.map(|_| 0).map_err(|e| if e == ERESTARTSYS { EINTR } else { e })
 }
 
 fn sock_send(id: u32, data: &[u8], to: Option<(crate::net::Ip, u16)>) -> SysResult {
     let mut sent = 0;
     while sent < data.len() || data.is_empty() {
-        let n = net_wait(id, || crate::net::send(id, &data[sent..], to))?;
+        let n = match net_wait(id, || crate::net::send(id, &data[sent..], to)) {
+            Ok(n) => n,
+            Err(_) if sent > 0 => break, // interrupted after a partial send: report it
+            Err(e) => return Err(e),
+        };
         sent += n;
         if data.is_empty() { break; }
     }
@@ -1180,31 +1199,47 @@ fn fd_ready(fd: i32, events: u16) -> u16 {
     rev
 }
 
-/// Wait until `ready()` reports something, the timeout (ms) passes, or a signal arrives.
-fn poll_wait(timeout_ms: Option<u64>, sockets: bool, mut ready: impl FnMut() -> Result<u64, i64>) -> SysResult {
-    let deadline = match timeout_ms {
-        None => u64::MAX,
-        Some(ms) => timer::ticks() + if ms == 0 { 0 } else { timer::ms_to_ticks(ms).max(1) },
-    };
-    loop {
-        if sockets { crate::net::poll(); }
-        let (pipe_gen, net_gen) = (crate::pipe::generation(), sockets.then(crate::net::generation));
-        let n = ready()?;
-        if n > 0 || timer::ticks() >= deadline { return Ok(n); }
-        if process::check_signals() { return Err(EINTR); }
-        let _ = (pipe_gen, net_gen); process::block_legacy(None);
+/// The wait queues that announce readiness changes of a set of fds.
+#[derive(Default)]
+struct PollQueues { pipes: Vec<alloc::sync::Arc<crate::sync::WaitQueue>>, net: bool, tty: bool }
+
+impl PollQueues {
+    fn add(&mut self, fd: i32) {
+        if fd < 0 { return; }
+        let Ok(file) = get_file(fd as u64) else { return };
+        let f = file.lock();
+        if f.socket_id().is_some() { self.net = true; }
+        else if let Some((p, _)) = f.pipe_end() { self.pipes.push(p.readq.clone()); self.pipes.push(p.writeq.clone()); }
+        else if f.is_tty() { self.tty = true; }
     }
+}
+
+/// Wait until `ready()` reports something, the timeout (ms) passes, or a signal with a
+/// handler arrives (EINTR; restarted only if no handler runs and there is no timeout).
+fn poll_wait(timeout_ms: Option<u64>, qs: PollQueues, mut ready: impl FnMut() -> Result<u64, i64>) -> SysResult {
+    let deadline = timeout_ms.map(|ms| crate::time::monotonic_ns() + ms * 1_000_000);
+    let mut queues: Vec<&crate::sync::WaitQueue> = qs.pipes.iter().map(|q| &**q).collect();
+    if qs.net { queues.push(&crate::net::NET_WQ); }
+    if qs.tty { queues.push(&tty::TTY_WQ); }
+    let intr = if timeout_ms.is_none() { ERESTARTNOHAND } else { EINTR };
+    let mut result = Ok(0);
+    process::wait_interruptible(&queues, deadline, intr, || {
+        if qs.net { crate::net::poll(); }
+        result = ready();
+        !matches!(result, Ok(0))
+    })?;
+    result
 }
 
 fn sys_poll(fds: u64, nfds: u64, timeout_ms: Option<u64>) -> SysResult {
     if nfds > 1024 { return Err(EINVAL); }
     check_user(fds, nfds * 8, true)?;
-    let mut sockets = false;
+    let mut qs = PollQueues::default();
     for i in 0..nfds {
         let fd: i32 = read_user(fds + i * 8)?;
-        if fd >= 0 && get_file(fd as u64).is_ok_and(|f| f.lock().socket_id().is_some()) { sockets = true; }
+        qs.add(fd);
     }
-    poll_wait(timeout_ms, sockets, || {
+    poll_wait(timeout_ms, qs, || {
         let mut n = 0;
         for i in 0..nfds {
             let [fd, ev]: [u32; 2] = read_user(fds + i * 8)?;
@@ -1225,11 +1260,12 @@ fn sys_select(nfds: u64, rset: u64, wset: u64, eset: u64, timeout_ms: Option<u64
     };
     let (want_r, want_w) = (read_set(rset)?, read_set(wset)?);
     let (mut out_r, mut out_w) = (alloc::vec![0u64; words as usize], alloc::vec![0u64; words as usize]);
-    let sockets = (0..nfds).any(|fd| {
+    let mut qs = PollQueues::default();
+    for fd in 0..nfds {
         let (w, b) = ((fd / 64) as usize, 1u64 << (fd % 64));
-        (want_r[w] | want_w[w]) & b != 0 && get_file(fd).is_ok_and(|f| f.lock().socket_id().is_some())
-    });
-    let n = poll_wait(timeout_ms, sockets, || {
+        if (want_r[w] | want_w[w]) & b != 0 { qs.add(fd as i32); }
+    }
+    let n = poll_wait(timeout_ms, qs, || {
         let mut n = 0;
         for fd in 0..nfds {
             let (w, b) = ((fd / 64) as usize, 1u64 << (fd % 64));
@@ -1379,12 +1415,7 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: u64) -> SysResult {
         let now = if clock == 0 { crate::time::realtime_ns() } else { crate::time::monotonic_ns() };
         want.saturating_sub(now)
     } else { want };
-    let deadline = timer::ticks() + timer::ms_to_ticks(rel_ns / 1_000_000);
-    while timer::ticks() < deadline {
-        process::block_legacy(None);
-        if process::check_signals() { return Err(EINTR); }
-    }
-    Ok(0)
+    process::sleep_until_ns(crate::time::monotonic_ns().saturating_add(rel_ns)).map(|_| 0)
 }
 
 // ---------------- sendmsg / recvmsg / sendfile ----------------

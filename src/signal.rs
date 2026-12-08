@@ -28,6 +28,7 @@ pub const SIGWINCH: u8 = 28;
 
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
+const SA_RESTART: u64 = 0x1000_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
 const SA_RESTORER: u64 = 0x0400_0000;
@@ -205,9 +206,15 @@ const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
 /// Called on the way out of every system call: run the handler for one pending signal
 /// by rewriting the return frame. `ret` is the syscall's result; returns the value to
 /// put in rax.
+///
+/// Restarting: a sleep interrupted by a signal returns ERESTARTSYS (restart if the
+/// handler has SA_RESTART) or ERESTARTNOHAND (restart only if no handler runs). Restart
+/// means re-executing the `syscall` instruction (2 bytes before the return address) with
+/// rax = the original syscall number; every other register is still as user space left
+/// it. Without a handler (e.g. a stop and continue) the restart is transparent.
 pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
-    // Interim: restart semantics come with the syscall conversion.
-    let ret = if ret == (-ERESTARTSYS) as u64 || ret == (-ERESTARTNOHAND) as u64 { (-EINTR) as u64 } else { ret };
+    let restart_sys = ret == (-ERESTARTSYS) as u64;
+    let restart = restart_sys || ret == (-ERESTARTNOHAND) as u64;
     let next = loop {
         match next_signal(true) {
             Next::Kill(sig) => {
@@ -221,7 +228,14 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
     let Next::Handler(sig, a) = next else {
         // Nothing to run: rt_sigsuspend's temporary mask ends here.
         process::with_current(|p| if let Some(m) = p.sig.saved_mask.take() { p.sig.blocked = m });
+        if restart { f.rcx -= 2; return f.rax; }
         return ret;
+    };
+    // What the handler returns to: the restarted call, or the call returning EINTR.
+    let (ret, rip) = match restart {
+        true if restart_sys && a.flags & SA_RESTART != 0 => (f.rax, f.rcx - 2),
+        true => ((-EINTR) as u64, f.rcx),
+        false => (ret, f.rcx),
     };
     if a.flags & SA_RESTORER == 0 || a.restorer == 0 {
         crate::serial_println!("[proc] pid {}: handler for signal {} has no restorer", process::current_pid(), sig);
@@ -252,7 +266,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         pretcode: a.restorer,
         uc_flags: 0, uc_link: 0, ss_sp: 0, ss_flags: 2 /* SS_DISABLE */, ss_size: 0,
         gregs: [f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
-                f.rdx, ret, f.rcx, f.user_rsp, f.rcx, f.r11, 0x2b_0000_0000_0033, 0, 0, old_mask, 0],
+                f.rdx, ret, f.rcx, f.user_rsp, rip, f.r11, 0x2b_0000_0000_0033, 0, 0, old_mask, 0],
         fpstate: fx_addr,
         reserved: [0; 8],
         sigmask: old_mask,

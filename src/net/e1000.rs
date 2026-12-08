@@ -154,7 +154,7 @@ impl E1000 {
         // Reading ICR acknowledges the card (deasserting its level-triggered line).
         // Packets are processed by the stack's `poll`; the interrupt's job is to wake
         // the CPU from `hlt` so a process blocked on a socket gets scheduled promptly.
-        fn nic_irq() -> u8 { ack_irq(); crate::interrupts::IRQ_RESCHEDULE }
+        fn nic_irq() -> u8 { ack_irq(); super::irq_wake(); crate::interrupts::IRQ_NONE }
         if nic.irq != 0 && nic.irq != 0xFF {
             use crate::interrupts::{request_irq, IrqSource};
             if let Err(e) = request_irq(IrqSource::PciIntx(nic.irq), nic_irq) { crate::serial_println!("[e1000] irq {}: {}", nic.irq, e); }

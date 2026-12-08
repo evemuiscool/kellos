@@ -3,7 +3,7 @@
 //! and the foreground process group that gets Ctrl+C.
 use crate::process;
 use crate::syscall::errno::*;
-use crate::task::{keyboard, timer};
+use crate::task::keyboard;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -20,6 +20,15 @@ static INPUT: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
 static READY: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
 /// The line being edited (canonical mode).
 static LINE: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
+/// Readers (and pollers) of the terminal sleep here; woken by any new input.
+pub static TTY_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
+
+/// Queue scripted keystrokes (tests) and wake readers.
+pub fn inject(bytes: &[u8]) {
+    SCRIPT.lock().extend(bytes.iter().copied());
+    TTY_WQ.wake_all();
+}
+
 /// Process group that receives Ctrl+C (set with ioctl TIOCSPGRP).
 static FOREGROUND: AtomicU64 = AtomicU64::new(0);
 
@@ -88,6 +97,7 @@ pub fn set_termios(t: Termios, flush: bool) {
             READY.lock().extend(line.drain(..));
         }
     });
+    TTY_WQ.wake_all();
 }
 
 pub fn set_foreground(pgid: u64) { FOREGROUND.store(pgid, Ordering::SeqCst); }
@@ -96,7 +106,10 @@ pub fn foreground() -> u64 { FOREGROUND.load(Ordering::SeqCst) }
 fn output(bytes: &[u8]) {
     let replies = crate::vga::print_bytes(bytes);
     crate::serial::print_bytes(bytes);
-    if !replies.is_empty() { without_interrupts(|| INPUT.lock().extend(replies)); }
+    if !replies.is_empty() {
+        INPUT.lock().extend(replies);
+        TTY_WQ.wake_all();
+    }
 }
 
 pub fn write(bytes: &[u8]) {
@@ -108,7 +121,7 @@ pub fn write(bytes: &[u8]) {
 
 fn echo(b: &[u8]) { output(b) }
 
-/// Called with interrupts off (from the scheduler): could a blocked reader make progress?
+/// Could a blocked reader make progress?
 pub fn has_input() -> bool {
     !SCRIPT.lock().is_empty() || !INPUT.lock().is_empty() || !READY.lock().is_empty()
         || keyboard::has_scancodes()
@@ -268,9 +281,12 @@ pub fn read(out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
     let t = termios();
     let canon = t.lflag & ICANON != 0;
     let (vmin, vtime) = (t.cc[VMIN] as usize, t.cc[VTIME] as u64);
-    let deadline = if !canon && vtime > 0 { timer::ticks() + timer::ms_to_ticks(vtime * 100) } else { u64::MAX };
+    // VTIME: tenths of a second.
+    let deadline = if !canon && vtime > 0 { Some(crate::time::monotonic_ns() + vtime * 100_000_000) } else { None };
     let mut got = 0;
     loop {
+        // A signal (say ^Z for this very reader) is acted on before taking more input.
+        if got == 0 && process::signal_pending() { return Err(ERESTARTSYS); }
         pump();
         if canon {
             let n = take_ready(out, true);
@@ -281,10 +297,13 @@ pub fn read(out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
             if got >= vmin.max(1) || got == out.len() { return Ok(got); }
             if vmin == 0 && (vtime == 0 || got > 0) { return Ok(got); }
             if got > 0 && vtime > 0 { return Ok(got); } // inter-byte timer, approximately
-            if timer::ticks() >= deadline { return Ok(got); }
+            if deadline.is_some_and(|d| crate::time::monotonic_ns() >= d) { return Ok(got); }
         }
         if nonblock { return if got > 0 { Ok(got) } else { Err(EAGAIN) }; }
-        if got == 0 && process::check_signals() { return Err(EINTR); }
-        process::block_legacy(None);
+        let opts = crate::sync::WaitOpts::INTERRUPTIBLE.deadline(deadline);
+        match crate::sync::wait_on(&[&TTY_WQ], opts, has_input) {
+            Err(crate::sync::WaitError::Interrupted) => return if got > 0 { Ok(got) } else { Err(ERESTARTSYS) },
+            _ => {} // input, or VTIME expired: the loop sorts it out
+        }
     }
 }

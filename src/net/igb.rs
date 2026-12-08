@@ -122,7 +122,7 @@ fn reg(r: u64) -> *mut u32 { (MMIO.load(Ordering::Relaxed) + r) as *mut u32 }
 
 /// MSI-X vector 0: queue 0 received or sent something. EICR auto-clears (EIAC); the
 /// stack polls the rings, the interrupt only wakes the CPU.
-fn queue_irq() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); crate::interrupts::IRQ_RESCHEDULE }
+fn queue_irq() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); super::irq_wake(); crate::interrupts::IRQ_NONE }
 
 /// MSI-X vector 1 (other causes) or the INTx line: reading ICR acknowledges it.
 fn other_irq() -> u8 {
@@ -130,7 +130,8 @@ fn other_irq() -> u8 {
     if MMIO.load(Ordering::Relaxed) == 0 { return 0; }
     let icr = unsafe { read_volatile(reg(ICR)) };
     if icr & ICR_LSC != 0 { LINK_CHANGED.store(true, Ordering::Relaxed); }
-    crate::interrupts::IRQ_RESCHEDULE
+    super::irq_wake();
+    crate::interrupts::IRQ_NONE
 }
 
 pub struct Igb {

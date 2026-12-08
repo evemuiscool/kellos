@@ -1,98 +1,108 @@
 //! Anonymous pipes: a 64 KiB byte queue with reader/writer reference counts.
 //!
-//! Blocking happens in the system call layer, never while holding a lock that
-//! another process could need: readers and writers that can't make progress block
-//! on `Wait::Pipe(gen)` and are woken by any pipe activity (`GEN` changing).
+//! Readers sleep on `readq` (woken by writes and by the last writer closing), writers on
+//! `writeq` (woken by reads and by the last reader closing). Sleeps are interruptible:
+//! a signal with a handler ends them with ERESTARTSYS (restarted under SA_RESTART).
 use crate::process;
+use crate::sync::{SpinLockNoIrq, WaitQueue};
 use crate::syscall::errno::*;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::SpinLockNoIrq;
 
 pub const CAPACITY: usize = 64 * 1024;
 /// Writes up to this size are atomic (never interleaved with other writers), like Linux.
 pub const PIPE_BUF: usize = 4096;
 
-pub struct Pipe { buf: VecDeque<u8>, readers: usize, writers: usize }
-pub type PipeRef = Arc<SpinLockNoIrq<Pipe>>;
+pub struct PipeBuf { buf: VecDeque<u8>, readers: usize, writers: usize }
 
-static GEN: AtomicU64 = AtomicU64::new(0);
-fn bump() { GEN.fetch_add(1, Ordering::Relaxed); process::LEGACY_WQ.wake_all(); }
-pub fn changed_since(gen: u64) -> bool { GEN.load(Ordering::Relaxed) != gen }
-pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
+pub struct Pipe {
+    inner: SpinLockNoIrq<PipeBuf>,
+    pub readq: Arc<WaitQueue>,
+    pub writeq: Arc<WaitQueue>,
+}
+pub type PipeRef = Arc<Pipe>;
+
 /// For poll(): (readable, writable, hung up) for one end.
 pub fn poll_state(p: &PipeRef, writer: bool) -> (bool, bool, bool) {
-    let p = p.lock();
+    let p = p.inner.lock();
     if writer { (false, p.buf.len() < CAPACITY || p.readers == 0, p.readers == 0) }
     else { (!p.buf.is_empty() || p.writers == 0, false, p.writers == 0) }
 }
 
 pub fn new() -> PipeRef {
-    Arc::new(SpinLockNoIrq::new(Pipe { buf: VecDeque::new(), readers: 1, writers: 1 }))
+    Arc::new(Pipe {
+        inner: SpinLockNoIrq::new(PipeBuf { buf: VecDeque::new(), readers: 1, writers: 1 }),
+        readq: WaitQueue::new_arc(),
+        writeq: WaitQueue::new_arc(),
+    })
 }
 
 /// One end's open-file object went away (last close of that end).
 pub fn close_end(p: &PipeRef, writer: bool) {
-    let mut p = p.lock();
-    if writer { p.writers -= 1 } else { p.readers -= 1 }
-    bump();
-}
-
-fn wait(gen: u64) -> Result<(), i64> {
-    let _ = gen;
-    process::block_legacy(None);
-    crate::signal::interrupted()
+    {
+        let mut b = p.inner.lock();
+        if writer { b.writers -= 1 } else { b.readers -= 1 }
+    }
+    // EOF for readers / EPIPE for writers.
+    p.readq.wake_all();
+    p.writeq.wake_all();
 }
 
 /// Read what's available (at least one byte), 0 at end of file (no writers left).
 pub fn read(p: &PipeRef, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
     if out.is_empty() { return Ok(0); }
     loop {
-        let gen = GEN.load(Ordering::Relaxed);
         {
-            let mut pipe = p.lock();
-            if !pipe.buf.is_empty() {
-                let n = out.len().min(pipe.buf.len());
-                for (o, b) in out.iter_mut().zip(pipe.buf.drain(..n)) { *o = b; }
-                bump();
+            let mut b = p.inner.lock();
+            if !b.buf.is_empty() {
+                let n = out.len().min(b.buf.len());
+                for (o, x) in out.iter_mut().zip(b.buf.drain(..n)) { *o = x; }
+                drop(b);
+                p.writeq.wake_all();
                 return Ok(n);
             }
-            if pipe.writers == 0 { return Ok(0); }
+            if b.writers == 0 { return Ok(0); }
         }
         if nonblock { return Err(EAGAIN); }
-        wait(gen)?;
+        p.readq.wait_event_interruptible(|| readable(p)).map_err(|_| ERESTARTSYS)?;
     }
 }
 
 /// Write everything (blocking while the pipe is full). Writing with no readers left
-/// raises SIGPIPE and fails with EPIPE.
+/// raises SIGPIPE and fails with EPIPE. A signal after some bytes went in returns the
+/// count written so far.
 pub fn write(p: &PipeRef, data: &[u8], nonblock: bool) -> Result<usize, i64> {
     let mut done = 0;
     loop {
-        let gen = GEN.load(Ordering::Relaxed);
         {
-            let mut pipe = p.lock();
-            if pipe.readers == 0 {
-                drop(pipe);
+            let mut b = p.inner.lock();
+            if b.readers == 0 {
+                drop(b);
                 process::kill(process::current_pid(), process::SIGPIPE);
                 return if done > 0 { Ok(done) } else { Err(EPIPE) };
             }
-            let room = CAPACITY - pipe.buf.len();
+            let room = CAPACITY - b.buf.len();
             let left = data.len() - done;
             // Small writes go in whole or not at all.
             if room > 0 && (left > PIPE_BUF || room >= left) {
                 let n = room.min(left);
-                pipe.buf.extend(&data[done..done + n]);
+                b.buf.extend(&data[done..done + n]);
                 done += n;
-                bump();
+                drop(b);
+                p.readq.wake_all();
                 if done == data.len() { return Ok(done); }
+                continue;
             }
         }
         if nonblock { return if done > 0 { Ok(done) } else { Err(EAGAIN) }; }
-        wait(gen)?;
+        let need = (data.len() - done).min(PIPE_BUF);
+        let r = p.writeq.wait_event_interruptible(|| {
+            let b = p.inner.lock();
+            b.readers == 0 || CAPACITY - b.buf.len() >= need
+        });
+        if r.is_err() { return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) }; }
     }
 }
 
-pub fn readable(p: &PipeRef) -> bool { let p = p.lock(); !p.buf.is_empty() || p.writers == 0 }
-pub fn writable(p: &PipeRef) -> bool { let p = p.lock(); p.buf.len() < CAPACITY || p.readers == 0 }
+pub fn readable(p: &PipeRef) -> bool { let b = p.inner.lock(); !b.buf.is_empty() || b.writers == 0 }
+pub fn writable(p: &PipeRef) -> bool { let b = p.inner.lock(); b.buf.len() < CAPACITY || b.readers == 0 }

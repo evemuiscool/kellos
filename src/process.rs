@@ -521,13 +521,25 @@ pub fn signal_pending() -> bool {
 /// Is anything waiting to run? (The idle loop.)
 pub fn has_runnable() -> bool { SCHED.lock().as_ref().is_some_and(|s| s.has_runnable()) }
 
-/// Interim: sleep until some activity wakes `LEGACY_WQ` or the next tick, interruptibly.
-/// Callers loop and re-check their condition. (Replaced by real wait queues.)
-pub static LEGACY_WQ: WaitQueue = WaitQueue::new();
-pub fn block_legacy(deadline_ns: Option<u64>) {
-    let tick = crate::time::monotonic_ns() + 10_000_000;
-    let d = deadline_ns.map_or(tick, |d| d.min(tick));
-    let _ = crate::sync::wait_on(&[&LEGACY_WQ], crate::sync::WaitOpts { interruptible: true, deadline_ns: Some(d) }, || false);
+/// An interruptible wait for a system call. Signals with default actions (stop and
+/// continue, ignored ones; fatal ones don't return) are dealt with here and the wait
+/// goes on, deadline unchanged. A signal with a handler ends the wait with `Err(intr)`.
+/// Returns Ok(true) once `cond` holds, Ok(false) at the deadline.
+pub fn wait_interruptible(queues: &[&WaitQueue], deadline_ns: Option<u64>, intr: i64, mut cond: impl FnMut() -> bool) -> Result<bool, i64> {
+    use crate::sync::{wait_on, WaitError, WaitOpts};
+    loop {
+        match wait_on(queues, WaitOpts { interruptible: true, deadline_ns }, &mut cond) {
+            Ok(()) => return Ok(true),
+            Err(WaitError::TimedOut) => return Ok(false),
+            Err(WaitError::Interrupted) => if check_signals() { return Err(intr) },
+        }
+    }
+}
+
+/// Sleep until `deadline_ns` (monotonic). A signal with a handler ends it early: Err(EINTR).
+pub fn sleep_until_ns(deadline_ns: u64) -> Result<(), i64> {
+    let q = WaitQueue::new(); // nothing wakes it: only the deadline or a signal
+    wait_interruptible(&[&q], Some(deadline_ns), EINTR, || crate::time::monotonic_ns() >= deadline_ns).map(|_| ())
 }
 
 /// Save callee-saved registers on the current stack, store rsp in `*save`, load `load`,
