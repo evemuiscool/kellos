@@ -24,8 +24,9 @@ unsafe impl Send for SpawnQueue {}
 
 /// Spawn a task from inside another task. Don't call it from an interrupt handler.
 pub fn spawn(task: Task) {
-    x86_64::instructions::interrupts::without_interrupts(|| SPAWN_QUEUE.lock().0.push(task));
+    SPAWN_QUEUE.lock().0.push(task);
     EXECUTOR_HAS_WORK.store(true, core::sync::atomic::Ordering::Relaxed);
+    EXECUTOR_WQ.wake_all();
 }
 
 /// Snapshot of (id, name) for every live task, for the `ps` shell command.
@@ -104,24 +105,16 @@ impl Executor {
         }
     }
 
+    /// Sleep until a task is woken (wakers may fire from interrupts).
     fn sleep_if_idle(&self) {
-        use x86_64::instructions::interrupts;
-        // Disable interrupts before checking, so a wake-up can't slip in between the
-        // check and the `hlt` (which would leave us asleep with work queued).
-        interrupts::disable();
-        if self.ready.is_empty() && SPAWN_QUEUE.lock().0.is_empty() {
-            EXECUTOR_HAS_WORK.store(false, core::sync::atomic::Ordering::Relaxed);
-            if crate::process::others_runnable() {
-                crate::process::schedule(); // let user processes run; we're back when a task wakes
-                interrupts::enable();
-            } else {
-                interrupts::enable_and_hlt(); // atomic: `sti; hlt`
-            }
-        } else {
-            interrupts::enable();
-        }
+        EXECUTOR_HAS_WORK.store(false, core::sync::atomic::Ordering::Relaxed);
+        let has_work = || !self.ready.is_empty() || !SPAWN_QUEUE.lock().0.is_empty();
+        EXECUTOR_WQ.wait_event(has_work);
     }
 }
+
+/// The executor sleeps here while no task is ready.
+static EXECUTOR_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
 
 struct TaskWaker { id: TaskId, ready: Arc<ArrayQueue<TaskId>> }
 
@@ -137,5 +130,6 @@ impl Wake for TaskWaker {
         // A task woken twice before it runs is queued twice; the second poll is harmless.
         let _ = self.ready.push(self.id);
         EXECUTOR_HAS_WORK.store(true, core::sync::atomic::Ordering::Relaxed);
+        EXECUTOR_WQ.wake_all();
     }
 }

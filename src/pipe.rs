@@ -3,7 +3,7 @@
 //! Blocking happens in the system call layer, never while holding a lock that
 //! another process could need: readers and writers that can't make progress block
 //! on `Wait::Pipe(gen)` and are woken by any pipe activity (`GEN` changing).
-use crate::process::{self, Wait};
+use crate::process;
 use crate::syscall::errno::*;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -18,7 +18,7 @@ pub struct Pipe { buf: VecDeque<u8>, readers: usize, writers: usize }
 pub type PipeRef = Arc<SpinLockNoIrq<Pipe>>;
 
 static GEN: AtomicU64 = AtomicU64::new(0);
-fn bump() { GEN.fetch_add(1, Ordering::Relaxed); }
+fn bump() { GEN.fetch_add(1, Ordering::Relaxed); process::LEGACY_WQ.wake_all(); }
 pub fn changed_since(gen: u64) -> bool { GEN.load(Ordering::Relaxed) != gen }
 pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
 /// For poll(): (readable, writable, hung up) for one end.
@@ -40,7 +40,8 @@ pub fn close_end(p: &PipeRef, writer: bool) {
 }
 
 fn wait(gen: u64) -> Result<(), i64> {
-    process::block(Wait::Pipe(gen));
+    let _ = gen;
+    process::block_legacy(None);
     crate::signal::interrupted()
 }
 

@@ -86,7 +86,7 @@ pub const PROTO_UDP: u8 = 17;
 pub static GEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
-fn bump() { GEN.fetch_add(1, Ordering::Relaxed); }
+fn bump() { GEN.fetch_add(1, Ordering::Relaxed); crate::process::LEGACY_WQ.wake_all(); }
 
 /// Something a blocked process is waiting for might have happened.
 pub fn maybe_ready(gen: u64) -> bool { generation() != gen || rx_pending() }

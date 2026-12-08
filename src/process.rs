@@ -1,12 +1,20 @@
-//! Processes and the preemptive round-robin scheduler.
+//! Tasks (user processes and kernel threads) and the scheduler.
 //!
-//! Every user process has its own kernel stack. A process enters the kernel through a
-//! syscall or an interrupt, and the kernel switches between processes by switching
-//! kernel stacks (`switch`). The timer interrupt preempts processes running in ring 3;
-//! kernel code is never preempted, only blocks voluntarily (`block`).
+//! Every task has its own kernel stack; the kernel switches between tasks by switching
+//! kernel stacks (`switch`). The kernel is not preemptible: kernel code only gives up the
+//! CPU by sleeping (`schedule` after marking itself not running). User code is preempted
+//! on the way back to user mode: the timer tick (timeslice) and wakeups set the per-CPU
+//! `need_resched` flag, acted on when an interrupt returns to ring 3.
 //!
-//! Pid 0 is the boot thread: it runs the async executor (status bar, init supervisor)
-//! and is the idle thread, halting the CPU when nothing else can run.
+//! Scheduling: a FIFO run queue of runnable tasks (round robin). The task on a CPU is not
+//! on the run queue. A task that sleeps sets its state (`Interruptible`,
+//! `Uninterruptible`, `Stopped`) and calls `schedule`; waking (`wake_up_process`, signal
+//! delivery) sets it back to `Running` and queues it. When nothing is runnable the CPU's
+//! idle task runs `sti; hlt`. Sleeping always goes through `sync::WaitQueue`, which
+//! registers before checking the condition, so wakeups can't be lost.
+//!
+//! Pid 0 is the boot thread, an ordinary kernel task: it parents the first shell and
+//! reaps orphans. The idle task of each CPU is a hidden task (`Kind::Idle`).
 //!
 //! Address space layout (per process):
 //!   0x0000_0000..0x4000_0000      first GiB: unmapped (null-pointer guard)
@@ -14,24 +22,25 @@
 //!     0x4040_0000                 programs are linked here (< 2 GiB for the small code model)
 //!     0x10_0000_0000              mmap() region
 //!     0x7F_FFFF_F000              top of the user stack (guard page above)
-//!   higher half                   physical memory map, heap, kernel stack (shared)
+//!   higher half                   physical memory map, heap, kernel stacks (shared)
 //!
 //! Each process has its own PML4 and its own PML3 for slot 0 (entries 1..512 belong to the
 //! process; entry 0 stays empty). The kernel lives entirely in the higher half.
 use crate::elf::{self, PF_W, PF_X};
 use crate::fs::{self, FileRef};
 use crate::memory::{self, Memory};
+use crate::sync::percpu::{self, this_cpu};
+use crate::sync::{SpinLock, WaitQueue};
 use crate::syscall::errno::*;
 use crate::syscall::{self, SyscallFrame};
-use crate::task::executor::EXECUTOR_HAS_WORK;
 use crate::{gdt, serial_println};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::SpinLock;
 use x86_64::instructions::interrupts;
 use x86_64::registers::control::Cr3;
 use x86_64::registers::model_specific::FsBase;
@@ -46,7 +55,7 @@ pub const USER_END: u64 = 1 << 39;
 pub const STACK_TOP: u64 = USER_END - 0x1000;
 pub const STACK_SIZE: u64 = 256 * 1024;
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
-const KSTACK_SIZE: usize = 64 * 1024;
+pub const KSTACK_SIZE: usize = 64 * 1024;
 
 pub const SIGINT: u8 = 2;
 pub const SIGILL: u8 = 4;
@@ -65,31 +74,27 @@ pub const DEFAULT_ENV: &[&str] = &["HOME=/root", "PATH=/bin:/usr/bin:/disk/bin",
 
 pub type Pid = u64;
 
+/// Idle task pids: hidden from ps, never on the run queue.
+pub const IDLE_PID_BASE: Pid = u64::MAX - percpu::MAX_CPUS as u64;
+pub fn idle_pid(cpu: usize) -> Pid { IDLE_PID_BASE + cpu as u64 }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Wait {
-    Tty,
-    /// Terminal input or this tick, whichever comes first (VTIME).
-    TtyUntil(u64),
-    Sleep(u64),
-    Child,
-    /// Socket activity: (network generation seen, deadline tick).
-    Net(u64, u64),
-    /// Any pipe activity since this generation.
-    Pipe(u64),
-    /// pause / sigsuspend: only a signal wakes us.
-    Signal,
-    /// Stopped by job control: only SIGCONT or SIGKILL wakes us.
+pub enum State {
+    /// On a CPU or on the run queue.
+    Running,
+    /// Sleeping; signals wake it.
+    Interruptible,
+    /// Sleeping; only an explicit wakeup ends it.
+    Uninterruptible,
+    /// Stopped by job control: only SIGCONT or SIGKILL wakes it.
     Stopped,
-    /// A wait queue (sync::waitqueue): woken explicitly, by a signal if interruptible,
-    /// or at the deadline (ns).
-    Event { interruptible: bool, deadline: u64 },
-    /// poll/select: terminal input, pipe or network activity, or the deadline.
-    /// `net` says whether any polled fd is a socket.
-    Poll { pipe_gen: u64, net_gen: Option<u64>, deadline: u64 },
+    Zombie(i32),
+    /// A kernel thread that finished: freed once it has switched away.
+    Dead,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State { Runnable, Blocked(Wait), Zombie(i32) }
+pub enum Kind { User, Kernel, Idle }
 
 /// x87/SSE register state (FXSAVE format).
 #[repr(C, align(16))]
@@ -104,10 +109,16 @@ fn fxrstor(a: &FxArea) {
 }
 
 /// A kernel stack. `u128` elements make it 16-byte aligned.
-struct KStack(Box<[u128]>);
+pub(crate) struct KStack(Box<[u128]>);
+
+/// Kernel stack bytes currently allocated (leak checks).
+pub static KSTACK_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl KStack {
-    fn new() -> Self { KStack(vec![0u128; KSTACK_SIZE / 16].into_boxed_slice()) }
+    pub(crate) fn new() -> Self {
+        KSTACK_BYTES.fetch_add(KSTACK_SIZE as u64, Ordering::Relaxed);
+        KStack(vec![0u128; KSTACK_SIZE / 16].into_boxed_slice())
+    }
     fn top(&self) -> u64 { self.0.as_ptr() as u64 + KSTACK_SIZE as u64 }
 
     /// Lay out the stack so that the first `switch` to it "returns" into
@@ -123,6 +134,23 @@ impl KStack {
         }
         sp
     }
+
+    /// Lay out the stack so that the first `switch` to it "returns" into `entry` with
+    /// `arg` in r12 (and the stack 16-byte aligned, as at a call site).
+    pub(crate) fn prepare_kernel(&mut self, entry: u64, arg: u64) -> u64 {
+        let ret = self.top() - 24; // after `ret`, rsp = top - 16
+        unsafe {
+            (ret as *mut u64).write(entry);
+            // switch pops r15, r14, r13, r12, rbx, rbp (lowest address first)
+            let regs = [0u64, 0, 0, arg, 0, 0];
+            for (i, v) in regs.iter().enumerate() { ((ret - 48 + 8 * i as u64) as *mut u64).write(*v); }
+        }
+        ret - 48
+    }
+}
+
+impl Drop for KStack {
+    fn drop(&mut self) { KSTACK_BYTES.fetch_sub(KSTACK_SIZE as u64, Ordering::Relaxed); }
 }
 
 pub struct AddressSpace { pub l4: PhysFrame, pub brk_start: u64, pub brk: u64, pub mmap_next: u64 }
@@ -136,6 +164,13 @@ pub struct Process {
     pub pgid: Pid,
     pub name: String,
     pub state: State,
+    pub kind: Kind,
+    /// Queued on the run queue.
+    on_rq: bool,
+    /// Running on a CPU (or still switching away from it).
+    on_cpu: bool,
+    /// A timed sleep ends at this `monotonic_ns` (u64::MAX: none).
+    wake_deadline: u64,
     kernel_rsp: u64,
     kstack: Option<KStack>,
     pub space: Option<AddressSpace>,
@@ -152,8 +187,25 @@ pub struct Process {
     pub cpu_ticks: u64,
     pub start_tick: u64,
     pub umask: u32,
-    /// wake_up_process() was called since the last prepare_sleep.
-    woken: bool,
+    /// Woken when a child exits, stops or continues (wait4).
+    pub child_wq: Arc<WaitQueue>,
+    /// Kernel threads: stop flag and exit notification.
+    pub kthread: Option<Arc<crate::kthread::KthreadInfo>>,
+}
+
+impl Process {
+    /// A task with nothing in it yet.
+    fn new(pid: Pid, ppid: Pid, name: String, kind: Kind, fx: Box<FxArea>) -> Process {
+        Process {
+            pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false,
+            wake_deadline: u64::MAX, kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
+            fds: Vec::new(), cwd: "/".to_string(),
+            sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
+            cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
+            start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), kthread: None,
+        }
+    }
+    pub fn is_user(&self) -> bool { self.kind == Kind::User }
 }
 
 fn cmdline_of(argv: &[String]) -> Vec<u8> {
@@ -162,42 +214,66 @@ fn cmdline_of(argv: &[String]) -> Vec<u8> {
     v
 }
 
+fn state_char(p: &Process) -> char {
+    match p.state {
+        State::Running => 'R',
+        State::Interruptible => 'S',
+        State::Uninterruptible => 'D',
+        State::Stopped => 'T',
+        State::Zombie(_) | State::Dead => 'Z',
+    }
+}
+
 /// What /proc shows about a process.
 pub struct ProcInfo {
     pub pid: Pid, pub ppid: Pid, pub pgid: Pid, pub state: char, pub name: String,
     pub cmdline: Vec<u8>, pub exe: String, pub cpu_ticks: u64, pub start_tick: u64, pub mem_kb: u64,
+    pub kernel_thread: bool,
 }
 
 pub fn proc_info(pid: Pid) -> Option<ProcInfo> { procs_info().into_iter().find(|p| p.pid == pid) }
 
+/// Every task but the idle tasks (kernel threads included, like Linux's ps shows them).
 pub fn procs_info() -> Vec<ProcInfo> {
     with_sched(|s| {
-        s.procs.values().map(|p| ProcInfo {
-            pid: p.pid, ppid: p.ppid, pgid: p.pgid,
-            state: match p.state {
-                _ if p.pid == s.current => 'R',
-                State::Runnable => 'R',
-                State::Blocked(_) => 'S',
-                State::Zombie(_) => 'Z',
-            },
+        s.procs.values().filter(|p| p.kind != Kind::Idle).map(|p| ProcInfo {
+            pid: p.pid, ppid: p.ppid, pgid: p.pgid, state: state_char(p),
             name: p.name.clone(), cmdline: p.cmdline.clone(), exe: p.exe.clone(),
             cpu_ticks: p.cpu_ticks, start_tick: p.start_tick,
             mem_kb: p.space.as_ref().map(|sp| (sp.brk - sp.brk_start + (sp.mmap_next - MMAP_BASE)) / 1024).unwrap_or(0),
+            kernel_thread: p.kind != Kind::User,
         }).collect()
     })
 }
 
-/// From the timer interrupt: charge this tick to whoever is running.
-pub fn account_tick() {
-    if let Some(s) = SCHED.try_lock().as_mut().and_then(|g| g.as_mut()) {
-        let c = s.current;
-        if let Some(p) = s.procs.get_mut(&c) { p.cpu_ticks += 1; }
+/// From the timer interrupt: charge this tick to whoever is running, and end timed
+/// sleeps whose deadline has passed.
+pub fn tick(now_ns: u64) {
+    let Some(mut g) = SCHED.try_lock() else { return };
+    let Some(s) = g.as_mut() else { return };
+    let c = this_cpu().current.load(Ordering::Relaxed);
+    if let Some(p) = s.procs.get_mut(&c) { p.cpu_ticks += 1; }
+    if now_ns >= s.next_deadline {
+        let mut next = u64::MAX;
+        let due: Vec<Pid> = s.procs.values().filter_map(|p| {
+            if p.wake_deadline <= now_ns { Some(p.pid) } else { next = next.min(p.wake_deadline); None }
+        }).collect();
+        s.next_deadline = next;
+        for pid in due {
+            if let Some(p) = s.procs.get_mut(&pid) { p.wake_deadline = u64::MAX; }
+            s.wake(pid);
+        }
     }
 }
 
 pub struct Scheduler {
     pub procs: BTreeMap<Pid, Box<Process>>,
-    pub current: Pid,
+    rq: VecDeque<Pid>,
+    /// Earliest `wake_deadline` of any task (a hint: may be early, never late).
+    next_deadline: u64,
+    /// Wait queues to wake once the scheduler lock is dropped (waking a queue takes the
+    /// queue's lock, which comes before this one: see sync/mod.rs).
+    deferred_wakes: Vec<Arc<WaitQueue>>,
     kernel_l4: PhysFrame,
     fx_init: Box<FxArea>,
 }
@@ -207,56 +283,98 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 /// The pid of /bin/sh started at boot; orphans are re-parented to it.
 pub static INIT_PID: AtomicU64 = AtomicU64::new(0);
 
-/// Lock the scheduler (an IRQ-saving spinlock: the timer/keyboard handlers use it too).
+/// Lock the scheduler (an IRQ-saving spinlock: interrupt handlers wake tasks too).
+/// Wait queues queued with `Scheduler::defer_wake` are woken after it is released.
 pub fn with_sched<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
-    f(SCHED.lock().as_mut().expect("process::init not called"))
+    let (r, wakes) = {
+        let mut g = SCHED.lock();
+        let s = g.as_mut().expect("process::init not called");
+        let r = f(s);
+        (r, core::mem::take(&mut s.deferred_wakes))
+    };
+    for q in wakes { q.wake_all(); }
+    r
 }
 
 pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
-    with_sched(|s| { let c = s.current; f(s.procs.get_mut(&c).unwrap()) })
+    let c = current_pid();
+    with_sched(|s| f(s.procs.get_mut(&c).expect("current task missing")))
 }
 
-pub fn current_pid() -> Pid {
-    SCHED.lock().as_ref().map(|s| s.current).unwrap_or(0)
-}
+pub fn current_pid() -> Pid { this_cpu().current.load(Ordering::Relaxed) }
 
-// ---------------- sleeping (the interface sync::waitqueue uses) ----------------
+/// Is the scheduler up (so the current context is a task that can sleep)?
+pub fn sched_running() -> bool { SCHED.lock().is_some() }
 
-/// Can the current context sleep through the scheduler? (Not before `init`.)
-pub fn sched_running() -> bool {
-    // Pid 0 runs the executor and idles by polling; it never sleeps on a queue.
-    SCHED.lock().as_ref().is_some_and(|s| s.current != 0)
-}
-
-/// Mark the current task sleeping (on a wait queue it has just joined).
-pub fn prepare_sleep(interruptible: bool, deadline_ns: Option<u64>) {
-    with_current(|p| {
-        p.woken = false;
-        p.state = State::Blocked(Wait::Event { interruptible, deadline: deadline_ns.unwrap_or(u64::MAX) });
-    });
-}
-
-/// Give up the CPU unless we were woken since `prepare_sleep`.
-pub fn sleep() {
-    if with_current(|p| !p.woken) { block_current(); }
-}
-
-/// Back to running (after a wait).
-pub fn finish_sleep() {
-    with_current(|p| { p.state = State::Runnable; p.woken = false; });
-}
-
-/// Make a sleeping task runnable. Any context.
-pub fn wake_up_process(pid: Pid) -> bool {
-    match SCHED.lock().as_mut().and_then(|s| s.procs.get_mut(&pid)) {
-        Some(p) if !matches!(p.state, State::Zombie(_)) => { p.woken = true; true }
-        _ => false,
+impl Scheduler {
+    /// Make a sleeping task runnable. Returns whether it was sleeping.
+    pub fn wake(&mut self, pid: Pid) -> bool {
+        let Some(p) = self.procs.get_mut(&pid) else { return false };
+        match p.state {
+            State::Interruptible | State::Uninterruptible => {
+                p.state = State::Running;
+                self.enqueue(pid);
+                true
+            }
+            _ => false,
+        }
     }
-}
 
-/// Does the current task have a signal to act on?
-pub fn signal_pending() -> bool {
-    with_current(|p| p.sig.deliverable() != 0)
+    /// Put a Running task on the run queue unless it is on a CPU or already queued.
+    fn enqueue(&mut self, pid: Pid) {
+        let p = self.procs.get_mut(&pid).unwrap();
+        if p.on_rq || p.on_cpu || p.kind == Kind::Idle { return; }
+        p.on_rq = true;
+        self.rq.push_back(pid);
+        // UP-only: the woken task can only run on this CPU, so this CPU reschedules. With
+        // several CPUs the flag (or an IPI) must go to the CPU that should run it.
+        percpu::set_need_resched();
+    }
+
+    /// Wake `queue` once the scheduler lock is released.
+    pub fn defer_wake(&mut self, queue: &Arc<WaitQueue>) { self.deferred_wakes.push(queue.clone()); }
+
+    /// Post `sig` to `pid` (unless it would be ignored) and wake it if the signal should.
+    /// Kernel threads never receive signals. Returns whether the signal was queued.
+    pub fn send_signal(&mut self, pid: Pid, sig: u8) -> bool {
+        let Some(p) = self.procs.get_mut(&pid) else { return false };
+        if p.kind != Kind::User || matches!(p.state, State::Zombie(_) | State::Dead) { return false; }
+        let was_stopped = p.sig.stopped;
+        let queued = crate::signal::post(p, sig);
+        let continued = was_stopped && !p.sig.stopped;
+        let wake = match p.state {
+            State::Interruptible => p.sig.deliverable() != 0,
+            State::Stopped => continued || sig == SIGKILL,
+            _ => false,
+        };
+        let parent = p.ppid;
+        if wake { p.state = State::Running; self.enqueue(pid); }
+        if continued {
+            // WCONTINUED report for the parent.
+            if let Some(pp) = self.procs.get(&parent) { let q = pp.child_wq.clone(); self.defer_wake(&q); }
+        }
+        queued
+    }
+
+    /// The next task to run on this CPU: the head of the run queue, else idle.
+    fn pick_next(&mut self, prev: Pid) -> Pid {
+        for _ in 0..self.rq.len() {
+            let Some(pid) = self.rq.pop_front() else { break };
+            let Some(p) = self.procs.get_mut(&pid) else { continue };
+            p.on_rq = false;
+            if p.state != State::Running { continue; }
+            if p.on_cpu && pid != prev {
+                // Still switching away on another CPU: try it again later.
+                p.on_rq = true;
+                self.rq.push_back(pid);
+                continue;
+            }
+            return pid;
+        }
+        idle_pid(percpu::cpu_id())
+    }
+
+    pub fn has_runnable(&self) -> bool { !self.rq.is_empty() }
 }
 
 pub fn init() {
@@ -264,68 +382,28 @@ pub fn init() {
     let mxcsr: u32 = 0x1F80; // Linux default: all FP exceptions masked
     unsafe { core::arch::asm!("fninit", "ldmxcsr [{}]", in(reg) &mxcsr, options(nostack)) };
     fxsave(&mut fx);
-    let idle = Process {
-        pid: 0, ppid: 0, pgid: 0, name: "kernel".to_string(), state: State::Runnable,
-        kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx: fx.clone(),
-        fds: Vec::new(), cwd: "/".to_string(), sig: crate::signal::SigState::ignore_all(),
-        cmdline: b"kernel".to_vec(), exe: String::new(), cpu_ticks: 0, start_tick: 0, umask: 0o022, woken: false,
-    };
+    // Pid 0: the boot thread, which is running this.
+    let mut boot = Process::new(0, 0, "kernel".to_string(), Kind::Kernel, fx.clone());
+    boot.pgid = 0;
+    boot.cmdline = b"kernel".to_vec();
+    boot.on_cpu = true;
+    boot.start_tick = 0;
+    // This CPU's idle task.
+    let cpu = percpu::cpu_id();
+    let ipid = idle_pid(cpu);
+    let mut idle = Process::new(ipid, 0, alloc::format!("idle/{}", cpu), Kind::Idle, fx.clone());
+    let mut ks = KStack::new();
+    idle.kernel_rsp = ks.prepare_kernel(idle_entry as *const () as u64, 0);
+    idle.kstack = Some(ks);
     let kernel_l4 = memory::with(|m| m.kernel_l4);
     let mut procs = BTreeMap::new();
-    procs.insert(0, Box::new(idle));
-    *SCHED.lock() = Some(Scheduler { procs, current: 0, kernel_l4, fx_init: fx });
-}
-
-impl Scheduler {
-    fn can_run(&self, pid: Pid) -> bool {
-        let p = &self.procs[&pid];
-        if pid == 0 { return EXECUTOR_HAS_WORK.load(Ordering::Relaxed); }
-        match p.state {
-            State::Runnable => true,
-            State::Zombie(_) => false,
-            State::Blocked(Wait::Stopped) => !p.sig.stopped || p.sig.pending & crate::signal::bit(SIGKILL) != 0,
-            State::Blocked(Wait::Event { interruptible, deadline }) => {
-                p.woken || (interruptible && p.sig.deliverable() != 0) || crate::time::monotonic_ns() >= deadline
-            }
-            State::Blocked(_) if p.sig.deliverable() != 0 => true,
-            State::Blocked(Wait::Signal) => false,
-            State::Blocked(Wait::Tty) => crate::tty::has_input(),
-            State::Blocked(Wait::TtyUntil(t)) => crate::tty::has_input() || crate::task::timer::ticks() >= t,
-            State::Blocked(Wait::Sleep(deadline)) => crate::task::timer::ticks() >= deadline,
-            State::Blocked(Wait::Pipe(gen)) => crate::pipe::changed_since(gen),
-            State::Blocked(Wait::Poll { pipe_gen, net_gen, deadline }) => {
-                crate::tty::has_input() || crate::pipe::changed_since(pipe_gen)
-                    || net_gen.is_some_and(crate::net::maybe_ready) || crate::task::timer::ticks() >= deadline
-            }
-            State::Blocked(Wait::Net(gen, deadline)) => {
-                crate::net::maybe_ready(gen) || crate::task::timer::ticks() >= deadline
-            }
-            State::Blocked(Wait::Child) => {
-                let mut kids = self.procs.values().filter(|c| c.ppid == pid && c.pid != 0).peekable();
-                kids.peek().is_none() || kids.any(|c| matches!(c.state, State::Zombie(_))
-                    || c.sig.stop_report.is_some() || c.sig.cont_report)
-            }
-        }
-    }
-
-    /// Round-robin: the next process after `current` that can run, else pid 0 (idle).
-    fn pick_next(&self) -> Pid {
-        let cur = self.current;
-        self.procs
-            .range(cur + 1..)
-            .chain(self.procs.range(..=cur))
-            .map(|(&p, _)| p)
-            .find(|&p| self.can_run(p))
-            .unwrap_or(0)
-    }
-}
-
-/// Is any user process ready to run? (Used by pid 0 to decide between yielding and `hlt`.)
-pub fn others_runnable() -> bool {
-    interrupts::without_interrupts(|| match SCHED.lock().as_ref() {
-        Some(s) => s.procs.keys().any(|&p| p != 0 && s.can_run(p)),
-        None => false,
-    })
+    procs.insert(0, Box::new(boot));
+    procs.insert(ipid, Box::new(idle));
+    this_cpu().current.store(0, Ordering::Relaxed);
+    *SCHED.lock() = Some(Scheduler {
+        procs, rq: VecDeque::new(), next_deadline: u64::MAX, deferred_wakes: Vec::new(), kernel_l4, fx_init: fx,
+    });
+    crate::kthread::init();
 }
 
 fn set_kernel_stack(top: u64) {
@@ -333,28 +411,38 @@ fn set_kernel_stack(top: u64) {
     syscall::set_kernel_stack(top);
 }
 
-/// Switch to the next runnable process (may return immediately if that's us).
+/// Give the CPU to the next runnable task. If the current task is still `Running` it
+/// goes to the back of the run queue (a yield); otherwise it stays off the queue until
+/// something wakes it. Must not be called in atomic context.
+#[track_caller]
 pub fn schedule() {
+    percpu::might_sleep();
     let enabled = interrupts::are_enabled();
     interrupts::disable();
+    let cpu = this_cpu();
     let switch_to = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("process::init not called");
-        let next = s.pick_next();
-        let prev = s.current;
-        if next == prev {
+        let prev = cpu.current.load(Ordering::Relaxed);
+        {
             let p = s.procs.get_mut(&prev).unwrap();
-            if let State::Blocked(_) = p.state { p.state = State::Runnable; }
+            if p.state == State::Running && p.kind != Kind::Idle && !p.on_rq {
+                p.on_rq = true;
+                s.rq.push_back(prev);
+            }
+        }
+        cpu.need_resched.store(false, Ordering::Relaxed);
+        let next = s.pick_next(prev);
+        if next == prev {
             None
         } else {
             let p = s.procs.get_mut(&prev).unwrap();
             p.fs_base = FsBase::read().as_u64();
             fxsave(&mut p.fx);
             let save: *mut u64 = &mut p.kernel_rsp;
-
             let kernel_l4 = s.kernel_l4;
             let n = s.procs.get_mut(&next).unwrap();
-            if let State::Blocked(_) = n.state { n.state = State::Runnable; }
+            n.on_cpu = true;
             fxrstor(&n.fx);
             FsBase::write(VirtAddr::new(n.fs_base));
             let l4 = n.space.as_ref().map(|sp| sp.l4).unwrap_or(kernel_l4);
@@ -362,39 +450,84 @@ pub fn schedule() {
             if cur_l4 != l4 { unsafe { Cr3::write(l4, flags) }; }
             if let Some(k) = &n.kstack { set_kernel_stack(k.top()); }
             let load = n.kernel_rsp;
-            s.current = next;
+            cpu.prev.store(prev, Ordering::Relaxed);
+            cpu.current.store(next, Ordering::Relaxed);
             Some((save, load))
         }
     };
     if let Some((save, load)) = switch_to {
         unsafe { switch(save, load) };
+        finish_task_switch();
     }
     if enabled { interrupts::enable(); }
 }
 
-/// Mark the current process blocked and run something else until it's woken.
-/// Callers loop: wake-ups are hints, the condition must be re-checked.
-pub fn block(w: Wait) {
-    interrupts::disable();
-    with_current(|p| p.state = State::Blocked(w));
-    schedule();
-    // If nothing else could run we come straight back, maybe for a wake-up that turns
-    // out to be spurious. Open a short interrupt window so pending IRQs (the timer,
-    // which drives everything else) are always serviced: a caller that loops on
-    // block() can then never starve the system with interrupts off.
-    interrupts::enable();
-    x86_64::instructions::nop();
-    interrupts::disable();
+/// Runs in the task we just switched to (also first thing in a new task): the previous
+/// task is now off its stack. Free it if it was a dead kernel thread, requeue it if it
+/// was woken while switching out, tell the parent if it became a zombie.
+pub(crate) extern "C" fn finish_task_switch() {
+    let prev = this_cpu().prev.load(Ordering::Relaxed);
+    let mut dead = None;
+    with_sched(|s| {
+        let Some(p) = s.procs.get_mut(&prev) else { return };
+        p.on_cpu = false;
+        match p.state {
+            State::Dead => dead = s.procs.remove(&prev),
+            State::Zombie(_) => {
+                let parent = p.ppid;
+                if let Some(pp) = s.procs.get(&parent) { let q = pp.child_wq.clone(); s.defer_wake(&q); }
+            }
+            State::Running if p.kind != Kind::Idle && !p.on_rq => s.enqueue(prev),
+            _ => {}
+        }
+    });
+    drop(dead); // frees the kernel stack, outside the lock
 }
 
-/// Run something else; the current task's state was set by `prepare_sleep`.
-fn block_current() {
-    let enabled = interrupts::are_enabled();
-    interrupts::disable();
-    schedule();
-    interrupts::enable();
-    x86_64::instructions::nop();
-    if !enabled { interrupts::disable(); }
+// ---------------- sleeping (the interface sync::waitqueue uses) ----------------
+
+/// Mark the current task sleeping (on a wait queue it has just joined).
+pub fn prepare_sleep(interruptible: bool, deadline_ns: Option<u64>) {
+    let c = current_pid();
+    with_sched(|s| {
+        let d = deadline_ns.unwrap_or(u64::MAX);
+        s.next_deadline = s.next_deadline.min(d);
+        let p = s.procs.get_mut(&c).unwrap();
+        p.state = if interruptible { State::Interruptible } else { State::Uninterruptible };
+        p.wake_deadline = d;
+    });
+}
+
+/// Give up the CPU unless something woke us since `prepare_sleep`.
+pub fn sleep() {
+    if with_current(|p| p.state != State::Running) { schedule(); }
+}
+
+/// Back to running (after a wait).
+pub fn finish_sleep() {
+    with_current(|p| { p.state = State::Running; p.wake_deadline = u64::MAX; });
+}
+
+/// Make a sleeping task runnable. Any context.
+pub fn wake_up_process(pid: Pid) -> bool {
+    match SCHED.lock().as_mut() { Some(s) => s.wake(pid), None => false }
+}
+
+/// Does the current task have a signal to act on?
+pub fn signal_pending() -> bool {
+    with_current(|p| p.sig.deliverable() != 0)
+}
+
+/// Is anything waiting to run? (The idle loop.)
+pub fn has_runnable() -> bool { SCHED.lock().as_ref().is_some_and(|s| s.has_runnable()) }
+
+/// Interim: sleep until some activity wakes `LEGACY_WQ` or the next tick, interruptibly.
+/// Callers loop and re-check their condition. (Replaced by real wait queues.)
+pub static LEGACY_WQ: WaitQueue = WaitQueue::new();
+pub fn block_legacy(deadline_ns: Option<u64>) {
+    let tick = crate::time::monotonic_ns() + 10_000_000;
+    let d = deadline_ns.map_or(tick, |d| d.min(tick));
+    let _ = crate::sync::wait_on(&[&LEGACY_WQ], crate::sync::WaitOpts { interruptible: true, deadline_ns: Some(d) }, || false);
 }
 
 /// Save callee-saved registers on the current stack, store rsp in `*save`, load `load`,
@@ -410,31 +543,54 @@ unsafe extern "C" fn switch(save: *mut u64, load: u64) {
     );
 }
 
-/// First code a new process runs in the kernel: restore its user registers from the
-/// `SyscallFrame` at the top of its kernel stack and drop to ring 3.
+/// First code a new process runs in the kernel: finish the switch, restore its user
+/// registers from the `SyscallFrame` at the top of its kernel stack and drop to ring 3.
 #[unsafe(naked)]
 unsafe extern "C" fn user_entry_trampoline() -> ! {
     core::arch::naked_asm!(
+        "call {finish}",
         "pop rax", "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
         "pop r11", "pop rcx", "pop rsp",
         "sysretq",
+        finish = sym finish_task_switch,
     );
+}
+
+/// First code an idle task runs.
+#[unsafe(naked)]
+unsafe extern "C" fn idle_entry() -> ! {
+    core::arch::naked_asm!("call {main}", "ud2", main = sym idle_main);
+}
+
+/// The idle loop: run whatever is runnable, else halt until an interrupt.
+extern "C" fn idle_main() -> ! {
+    finish_task_switch();
+    loop {
+        interrupts::disable();
+        if has_runnable() {
+            schedule(); // returns with interrupts still off
+            continue;
+        }
+        interrupts::enable_and_hlt(); // atomic `sti; hlt`: no wakeup slips in between
+    }
 }
 
 // ---------------- signals & exit ----------------
 
 /// Deliver `sig` to every live user process matching `pred`.
-/// Returns (processes matched, processes that will act on it).
+/// Returns (processes matched, processes that will act on it). Kernel threads count as
+/// matched but ignore every signal.
 pub fn signal_where(sig: u8, pred: impl Fn(&Process) -> bool) -> (usize, usize) {
     with_sched(|s| {
-        let (mut matched, mut delivered) = (0, 0);
-        for p in s.procs.values_mut() {
-            if p.pid == 0 || matches!(p.state, State::Zombie(_)) || !pred(p) { continue; }
-            matched += 1;
-            if crate::signal::post(p, sig) { delivered += 1; }
+        let targets: Vec<(Pid, bool)> = s.procs.values()
+            .filter(|p| p.pid != 0 && p.kind != Kind::Idle && !matches!(p.state, State::Zombie(_) | State::Dead) && pred(p))
+            .map(|p| (p.pid, p.is_user())).collect();
+        let mut delivered = 0;
+        for &(pid, user) in &targets {
+            if user && s.send_signal(pid, sig) { delivered += 1; }
         }
-        (matched, delivered)
+        (targets.len(), delivered)
     })
 }
 
@@ -450,29 +606,32 @@ pub fn check_signals() -> bool {
 /// Turn the current process into a zombie and never return.
 pub fn exit_current(wstatus: i32) -> ! {
     interrupts::disable();
-    let (pid, space) = with_sched(|s| {
-        let cur = s.current;
+    let (pid, space, fds) = with_sched(|s| {
+        let cur = current_pid();
         assert!(cur != 0, "pid 0 tried to exit");
         let init = INIT_PID.load(Ordering::Relaxed);
         let new_parent = if init != cur && s.procs.contains_key(&init) { init } else { 0 };
-        for p in s.procs.values_mut() {
-            if p.ppid == cur {
-                p.ppid = new_parent;
-                // Orphaned stopped job: nobody is left to `fg` it (Linux: SIGHUP + SIGCONT).
-                if p.sig.stopped {
-                    crate::signal::post(p, crate::signal::SIGHUP);
-                    crate::signal::post(p, crate::signal::SIGCONT);
-                }
+        let orphans: Vec<(Pid, bool)> = s.procs.values().filter(|p| p.ppid == cur).map(|p| (p.pid, p.sig.stopped)).collect();
+        for &(o, stopped) in &orphans {
+            s.procs.get_mut(&o).unwrap().ppid = new_parent;
+            // Orphaned stopped job: nobody is left to `fg` it (Linux: SIGHUP + SIGCONT).
+            if stopped {
+                s.send_signal(o, crate::signal::SIGHUP);
+                s.send_signal(o, crate::signal::SIGCONT);
             }
+        }
+        if !orphans.is_empty() {
+            if let Some(np) = s.procs.get(&new_parent) { let q = np.child_wq.clone(); s.defer_wake(&q); }
         }
         let p = s.procs.get_mut(&cur).unwrap();
         p.state = State::Zombie(wstatus);
-        p.fds.clear();
+        let fds = core::mem::take(&mut p.fds);
         p.sig.alarm = None;
         let (space, parent) = (p.space.take(), p.ppid);
-        if let Some(pp) = s.procs.get_mut(&parent) { crate::signal::post(pp, crate::signal::SIGCHLD); }
-        (cur, space)
+        s.send_signal(parent, crate::signal::SIGCHLD);
+        (cur, space, fds)
     });
+    drop(fds); // closing files may wake other tasks: not under the scheduler lock
     if let Some(space) = space {
         memory::with(|m| {
             let (_, flags) = Cr3::read();
@@ -481,15 +640,18 @@ pub fn exit_current(wstatus: i32) -> ! {
         });
     }
     serial_println!("[proc] pid {} exited, wstatus {:#x}", pid, wstatus);
-    schedule();
+    schedule(); // the parent is told in finish_task_switch, once we're off the CPU
     unreachable!("a zombie was scheduled");
 }
 
 /// Remove a zombie and return its wait status.
 pub fn try_reap(pid: Pid) -> Option<i32> {
-    with_sched(|s| match s.procs.get(&pid)?.state {
-        State::Zombie(st) => { s.procs.remove(&pid); Some(st) }
-        _ => None,
+    with_sched(|s| match s.procs.get(&pid)? {
+        p if p.on_cpu => None,
+        p => match p.state {
+            State::Zombie(st) => { s.procs.remove(&pid); Some(st) }
+            _ => None,
+        },
     })
 }
 
@@ -498,19 +660,27 @@ pub fn try_reap(pid: Pid) -> Option<i32> {
 pub fn reap_orphans(except: Pid) {
     with_sched(|s| {
         let dead: Vec<Pid> = s.procs.values()
-            .filter(|p| p.ppid == 0 && p.pid != 0 && p.pid != except && matches!(p.state, State::Zombie(_)))
+            .filter(|p| p.ppid == 0 && p.pid != 0 && p.pid != except && !p.on_cpu && matches!(p.state, State::Zombie(_)))
             .map(|p| p.pid).collect();
         for pid in dead { s.procs.remove(&pid); }
     });
 }
 
-/// From pid 0: wait for `pid` to exit, letting other processes run meanwhile.
+/// From a kernel task (pid 0, tests): wait for child `pid` to exit and reap it.
 pub fn wait_blocking(pid: Pid) -> i32 {
-    loop {
-        if let Some(st) = try_reap(pid) { return st; }
-        interrupts::disable();
-        if others_runnable() { schedule(); interrupts::enable(); } else { interrupts::enable_and_hlt(); }
-    }
+    let wq = with_current(|p| p.child_wq.clone());
+    let mut st = None;
+    wq.wait_event(|| { st = try_reap(pid); st.is_some() });
+    st.unwrap()
+}
+
+/// Wait until any child of the current task changes state (exit, stop, continue), or
+/// `ms` pass.
+pub fn wait_any_child_event(ms: u64) {
+    let wq = with_current(|p| p.child_wq.clone());
+    let me = current_pid();
+    let ready = || with_sched(|s| s.procs.values().any(|c| c.ppid == me && c.pid != me && !c.on_cpu && matches!(c.state, State::Zombie(_))));
+    wq.wait_event_timeout(ready, ms * 1_000_000);
 }
 
 /// wait4(): reap a child. `target`: -1/0 = any child, >0 = that pid, < -1 = that group.
@@ -522,36 +692,42 @@ pub const WCONTINUED: u64 = 8;
 /// With WUNTRACED / WCONTINUED, stopped (status 0x7f | sig << 8) and continued (0xffff)
 /// children are reported too, once each.
 pub fn wait_child(target: i64, options: u64) -> Result<(Pid, i32, u64), i64> {
-    let nohang = options & WNOHANG != 0;
-    loop {
-        let found = with_sched(|s| {
-            let me = s.current;
-            let mut any = false;
-            let mut zombie = None;
-            for p in s.procs.values_mut() {
-                let matches = p.pid != 0 && p.ppid == me
-                    && (target <= 0 && target >= -1 || p.pid as i64 == target || (target < -1 && p.pgid as i64 == -target));
-                if !matches { continue; }
-                any = true;
-                if let State::Zombie(st) = p.state { zombie = Some((p.pid, st, p.cpu_ticks)); break; }
-                if options & WUNTRACED != 0 {
-                    if let Some(sig) = p.sig.stop_report.take() { return Ok(Some((p.pid, 0x7f | (sig as i32) << 8, 0))); }
-                }
-                if options & WCONTINUED != 0 && p.sig.cont_report {
-                    p.sig.cont_report = false;
-                    return Ok(Some((p.pid, 0xffff, 0)));
-                }
+    let scan = || with_sched(|s| {
+        let me = current_pid();
+        let mut any = false;
+        let mut zombie = None;
+        for p in s.procs.values_mut() {
+            let matches = p.pid != 0 && p.ppid == me && p.kind == Kind::User
+                && (target <= 0 && target >= -1 || p.pid as i64 == target || (target < -1 && p.pgid as i64 == -target));
+            if !matches { continue; }
+            any = true;
+            if let State::Zombie(st) = p.state {
+                if !p.on_cpu { zombie = Some((p.pid, st, p.cpu_ticks)); break; }
+                continue; // still switching away: finish_task_switch wakes us
             }
-            match zombie {
-                Some((pid, st, t)) => { s.procs.remove(&pid); Ok(Some((pid, st, t))) }
-                None if !any => Err(ECHILD),
-                None => Ok(None),
+            if options & WUNTRACED != 0 {
+                if let Some(sig) = p.sig.stop_report.take() { return Ok(Some((p.pid, 0x7f | (sig as i32) << 8, 0))); }
             }
-        })?;
-        if let Some(r) = found { return Ok(r); }
-        if nohang { return Ok((0, 0, 0)); }
-        block(Wait::Child);
-        if check_signals() { return Err(EINTR); }
+            if options & WCONTINUED != 0 && p.sig.cont_report {
+                p.sig.cont_report = false;
+                return Ok(Some((p.pid, 0xffff, 0)));
+            }
+        }
+        match zombie {
+            Some((pid, st, t)) => { s.procs.remove(&pid); Ok(Some((pid, st, t))) }
+            None if !any => Err(ECHILD),
+            None => Ok(None),
+        }
+    });
+    if options & WNOHANG != 0 { return scan().map(|r| r.unwrap_or((0, 0, 0))); }
+    let wq = with_current(|p| p.child_wq.clone());
+    let mut result = Ok(None);
+    let r = wq.wait_event_interruptible(|| { result = scan(); !matches!(result, Ok(None)) });
+    match (r, result) {
+        (_, Ok(Some(v))) => Ok(v),
+        (_, Err(e)) => Err(e),
+        (Err(_), Ok(None)) => Err(ERESTARTSYS),
+        (Ok(()), Ok(None)) => unreachable!(),
     }
 }
 
@@ -578,17 +754,15 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
     let tty = fs::open_tty();
     let stdio = Some(Fd { file: tty, cloexec: false });
     with_sched(|s| {
-        let p = Process {
-            pid, ppid: s.current, pgid: pid, name: basename(path), state: State::Runnable,
-            kernel_rsp, kstack: Some(kstack),
-            space: Some(AddressSpace { l4: loaded.l4, brk_start: loaded.brk, brk: loaded.brk, mmap_next: MMAP_BASE }),
-            fs_base: 0, fx: s.fx_init.clone(),
-            fds: vec![stdio.clone(), stdio.clone(), stdio],
-            cwd: "/".to_string(), sig: crate::signal::SigState::new(),
-            cmdline: cmdline_of(&argv), exe: path.to_string(), cpu_ticks: 0,
-            start_tick: crate::task::timer::ticks(), umask: 0o022, woken: false,
-        };
+        let mut p = Process::new(pid, current_pid(), basename(path), Kind::User, s.fx_init.clone());
+        p.kernel_rsp = kernel_rsp;
+        p.kstack = Some(kstack);
+        p.space = Some(AddressSpace { l4: loaded.l4, brk_start: loaded.brk, brk: loaded.brk, mmap_next: MMAP_BASE });
+        p.fds = vec![stdio.clone(), stdio.clone(), stdio];
+        p.cmdline = cmdline_of(&argv);
+        p.exe = path.to_string();
         s.procs.insert(pid, Box::new(p));
+        s.enqueue(pid);
     });
     serial_println!("[proc] spawned pid {} ({})", pid, path);
     Ok(pid)
@@ -614,13 +788,14 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
     let mut kstack = KStack::new();
     let kernel_rsp = kstack.prepare(&child_frame);
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    let p = Process {
-        pid, ppid, pgid, name, state: State::Runnable, kernel_rsp, kstack: Some(kstack),
-        space: Some(AddressSpace { l4: child_l4, brk_start, brk, mmap_next }),
-        fs_base: FsBase::read().as_u64(), fx, fds, cwd, sig, cmdline, exe, umask,
-        cpu_ticks: 0, start_tick: crate::task::timer::ticks(), woken: false,
-    };
-    with_sched(|s| s.procs.insert(pid, Box::new(p)));
+    let mut p = Process::new(pid, ppid, name, Kind::User, fx);
+    p.pgid = pgid;
+    p.kernel_rsp = kernel_rsp;
+    p.kstack = Some(kstack);
+    p.space = Some(AddressSpace { l4: child_l4, brk_start, brk, mmap_next });
+    p.fs_base = FsBase::read().as_u64();
+    p.fds = fds; p.cwd = cwd; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.umask = umask;
+    with_sched(|s| { s.procs.insert(pid, Box::new(p)); s.enqueue(pid); });
     Ok(pid)
 }
 
@@ -652,19 +827,20 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         ENOEXEC
     })?;
     // Point of no return: the old program is gone.
-    let (old, fx_init) = with_sched(|s| {
+    let (old, fx_init, _closed) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
-        let c = s.current;
+        let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
         p.sig.exec_reset();
         p.cmdline = cmdline_of(&argv);
         p.exe = fs::to_path(&fs::normalize(&cwd, path));
+        let mut closed = Vec::new(); // dropped after the lock: closing may wake tasks
         for fd in p.fds.iter_mut() {
-            if fd.as_ref().is_some_and(|f| f.cloexec) { *fd = None; }
+            if fd.as_ref().is_some_and(|f| f.cloexec) { closed.push(fd.take()); }
         }
         let old = p.space.replace(AddressSpace { l4: loaded.l4, brk_start: loaded.brk, brk: loaded.brk, mmap_next: MMAP_BASE });
-        (old, fx_init)
+        (old, fx_init, closed)
     });
     memory::with(|m| {
         let (_, flags) = Cr3::read();
@@ -682,20 +858,11 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
 
 /// (pid, ppid, pgid, state, name) for /proc/ps.
 pub fn ps() -> Vec<(Pid, Pid, Pid, char, String)> {
-    with_sched(|s| {
-        s.procs.values().map(|p| {
-            let st = match p.state {
-                _ if p.pid == s.current => 'R',
-                State::Runnable => 'R',
-                State::Blocked(_) => 'S',
-                State::Zombie(_) => 'Z',
-            };
-            (p.pid, p.ppid, p.pgid, st, p.name.clone())
-        }).collect()
-    })
+    procs_info().into_iter().map(|p| (p.pid, p.ppid, p.pgid, p.state, p.name)).collect()
 }
 
-pub fn process_count() -> usize { with_sched(|s| s.procs.len() - 1) }
+/// Live user processes (kernel threads not counted).
+pub fn process_count() -> usize { with_sched(|s| s.procs.values().filter(|p| p.is_user()).count()) }
 
 pub fn frames_in_use() -> u64 { memory::with(|m| m.frames.in_use()) }
 

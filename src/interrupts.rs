@@ -277,6 +277,7 @@ pub fn init_apic() -> Result<(), &'static str> {
 fn dispatch(vector: u8, frame: &InterruptStackFrame) {
     COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
     if vector == lapic::SPURIOUS_VECTOR { return; } // no EOI for spurious interrupts
+    crate::sync::percpu::irq_enter();
     let mut action = IRQ_NONE;
     let mut handled = false;
     for s in &HANDLERS[vector as usize] {
@@ -290,8 +291,11 @@ fn dispatch(vector: u8, frame: &InterruptStackFrame) {
         serial_println!("[irq] unhandled vector {:#x}", vector);
     }
     eoi(vector);
+    crate::sync::percpu::irq_exit_count();
+    if action & IRQ_RESCHEDULE != 0 { crate::sync::percpu::set_need_resched(); }
+    // Returning to user mode: the only place the kernel preempts.
     if from_user(frame) {
-        if action & IRQ_RESCHEDULE != 0 { process::schedule(); }
+        if crate::sync::percpu::need_resched() { process::schedule(); }
         if action & IRQ_SIGNALS != 0 { process::check_signals(); }
     }
 }
@@ -368,7 +372,7 @@ pub static TICKS: AtomicU64 = AtomicU64::new(0);
 fn timer_tick() -> u8 {
     let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     crate::signal::tick_alarms(now);
-    process::account_tick();
+    process::tick(crate::time::monotonic_ns());
     crate::task::timer::on_tick();
     let keys = crate::usb::hid::tick(now); // USB key repeat
     // Preemption: only user code is preempted, so kernel code never loses the CPU while

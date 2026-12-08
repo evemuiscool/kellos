@@ -6,7 +6,7 @@
 //! default "terminate" actions. So a handler for a signal sent to a process that is
 //! spinning without making system calls runs at its next system call: blocking
 //! calls (read, wait4, nanosleep, ...) are interrupted with EINTR.
-use crate::process::{self, Process, Wait};
+use crate::process::{self, Process};
 use crate::syscall::errno::*;
 use crate::syscall::{self, SyscallFrame};
 
@@ -114,9 +114,9 @@ enum Next { Nothing, Kill(u8), Stop(u8), Handler(u8, SigAction) }
 /// are dropped), a handled one is returned (and removed from pending only if `take`).
 fn next_signal(take: bool) -> Next {
     process::with_sched(|s| {
-        let cur = s.current;
-        if cur == 0 { return Next::Nothing; }
+        let cur = process::current_pid();
         let p = s.procs.get_mut(&cur).unwrap();
+        if !p.is_user() { return Next::Nothing; }
         loop {
             let d = p.sig.deliverable();
             if d == 0 { return Next::Nothing; }
@@ -153,17 +153,26 @@ pub fn check() -> bool {
 /// (SIGCHLD + a WUNTRACED report) and sleep.
 fn stop_current(sig: u8) {
     process::with_sched(|s| {
-        let cur = s.current;
+        let cur = process::current_pid();
         let p = s.procs.get_mut(&cur).unwrap();
         p.sig.stopped = true;
         p.sig.stop_report = Some(sig);
         p.sig.cont_report = false;
         let parent = p.ppid;
-        if let Some(pp) = s.procs.get_mut(&parent) { post(pp, SIGCHLD); }
+        s.send_signal(parent, SIGCHLD);
+        if let Some(pp) = s.procs.get(&parent) { let q = pp.child_wq.clone(); s.defer_wake(&q); } // WUNTRACED
     });
     crate::serial_println!("[proc] pid {} stopped by signal {}", process::current_pid(), sig);
-    while process::with_current(|p| p.sig.stopped && p.sig.pending & bit(SIGKILL) == 0) {
-        process::block(Wait::Stopped);
+    // Sleep in the Stopped state; SIGCONT / SIGKILL (send_signal) wake us. The check and
+    // the state change happen under the scheduler lock, so the wakeup can't be missed.
+    loop {
+        let stay = process::with_current(|p| {
+            let stay = p.sig.stopped && p.sig.pending & bit(SIGKILL) == 0;
+            if stay { p.state = process::State::Stopped; }
+            stay
+        });
+        if !stay { break; }
+        process::schedule();
     }
 }
 
@@ -197,6 +206,8 @@ const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
 /// by rewriting the return frame. `ret` is the syscall's result; returns the value to
 /// put in rax.
 pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
+    // Interim: restart semantics come with the syscall conversion.
+    let ret = if ret == (-ERESTARTSYS) as u64 || ret == (-ERESTARTNOHAND) as u64 { (-EINTR) as u64 } else { ret };
     let next = loop {
         match next_signal(true) {
             Next::Kill(sig) => {
@@ -337,9 +348,11 @@ pub fn sys_sigsuspend(mask: Option<u64>) -> Result<u64, i64> {
     if let Some(m) = mask {
         process::with_current(|p| { p.sig.saved_mask = Some(p.sig.blocked); p.sig.blocked = m & !UNBLOCKABLE; });
     }
+    // Nothing wakes this queue: only a signal ends the wait.
+    let never = crate::sync::WaitQueue::new();
     loop {
         if check() { return Err(EINTR); }
-        process::block(Wait::Signal);
+        let _ = never.wait_event_interruptible(|| false);
     }
 }
 
@@ -376,15 +389,17 @@ pub fn tick_alarms(now: u64) {
     if !ALARMS.load(core::sync::atomic::Ordering::Relaxed) { return; }
     let mut any = false;
     process::with_sched(|s| {
+        let mut due = alloc::vec::Vec::new();
         for p in s.procs.values_mut() {
             if let Some((at, iv)) = p.sig.alarm {
                 any = true;
                 if now >= at {
                     p.sig.alarm = if iv > 0 { Some((now + iv, iv)) } else { None };
-                    post(p, SIGALRM);
+                    due.push(p.pid);
                 }
             }
         }
+        for pid in due { s.send_signal(pid, SIGALRM); }
     });
     if !any { ALARMS.store(false, core::sync::atomic::Ordering::Relaxed); }
 }

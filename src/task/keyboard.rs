@@ -122,6 +122,7 @@ pub(crate) fn add_scancode(scancode: u8) {
             crate::serial_println!("WARNING: scancode queue full; dropping input");
         } else {
             WAKER.wake();
+            crate::process::LEGACY_WQ.wake_all();
         }
     }
     // Queue not created yet: nobody is listening, so drop the key.

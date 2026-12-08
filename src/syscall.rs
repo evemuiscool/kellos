@@ -8,7 +8,7 @@
 //!
 //! See SYSCALLS.md for the list. Unknown calls return -ENOSYS and are logged to serial.
 use crate::fs::{self, O_CLOEXEC};
-use crate::process::{self, Fd, Wait, USER_END, USER_START};
+use crate::process::{self, Fd, USER_END, USER_START};
 use crate::task::timer;
 use crate::{gdt, memory, serial_println, signal, tty};
 use alloc::string::String;
@@ -232,6 +232,11 @@ pub mod errno {
     pub const ENOSPC: i64 = 28;
     pub const EXDEV: i64 = 18;
     pub const EROFS: i64 = 30;
+    /// Kernel-internal (never seen by user space): a sleep was interrupted by a signal
+    /// with a handler. Restart the call after the handler if it has SA_RESTART, else EINTR.
+    pub const ERESTARTSYS: i64 = 512;
+    /// Kernel-internal: EINTR if a handler runs, restart transparently otherwise.
+    pub const ERESTARTNOHAND: i64 = 514;
 }
 use errno::*;
 
@@ -560,10 +565,11 @@ fn dup_into(old: u64, new: Option<u64>, cloexec: bool) -> SysResult {
         None => install_fd(file, cloexec, 0),
         Some(n) => {
             if n as usize >= MAX_FDS { return Err(EBADF); }
-            process::with_current(|p| {
+            let old = process::with_current(|p| {
                 if p.fds.len() <= n as usize { p.fds.resize_with(n as usize + 1, || None); }
-                p.fds[n as usize] = Some(Fd { file, cloexec });
+                p.fds[n as usize].replace(Fd { file, cloexec })
             });
+            drop(old); // outside the scheduler lock
             Ok(n)
         }
     }
@@ -653,10 +659,13 @@ fn sys_openat(dirfd: i64, path: u64, flags: u64, _mode: u64) -> SysResult {
 }
 
 fn sys_close(fd: u64) -> SysResult {
-    process::with_current(|p| match p.fds.get_mut(fd as usize) {
-        Some(slot @ Some(_)) => { *slot = None; Ok(0) }
+    // The file is dropped (maybe closed) after the scheduler lock is released.
+    let old = process::with_current(|p| match p.fds.get_mut(fd as usize) {
+        Some(slot @ Some(_)) => Ok(slot.take()),
         _ => Err(EBADF),
-    })
+    })?;
+    drop(old);
+    Ok(0)
 }
 
 fn sys_stat(path: u64, buf: u64) -> SysResult {
@@ -783,14 +792,14 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
 
 fn sys_getpgid(pid: u64) -> SysResult {
     process::with_sched(|s| {
-        let pid = if pid == 0 { s.current } else { pid };
+        let pid = if pid == 0 { process::current_pid() } else { pid };
         s.procs.get(&pid).filter(|p| p.pid != 0).map(|p| p.pgid).ok_or(ESRCH)
     })
 }
 
 fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
     process::with_sched(|s| {
-        let me = s.current;
+        let me = process::current_pid();
         let pid = if pid == 0 { me } else { pid };
         let pgid = if pgid == 0 { pid } else { pgid };
         let p = s.procs.get_mut(&pid).ok_or(ESRCH)?;
@@ -943,7 +952,7 @@ fn sys_nanosleep(req: u64) -> SysResult {
     if nsec >= 1_000_000_000 { return Err(EINVAL); }
     let deadline = timer::ticks() + timer::ms_to_ticks(sec.saturating_mul(1000) + nsec / 1_000_000);
     while timer::ticks() < deadline {
-        process::block(Wait::Sleep(deadline));
+        process::block_legacy(None);
         if process::check_signals() { return Err(EINTR); }
     }
     Ok(0)
@@ -989,7 +998,7 @@ fn net_wait<T>(id: u32, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result
         let gen = crate::net::generation();
         if let Some(v) = f()? { return Ok(v); }
         if timer::ticks() >= deadline { return Err(EAGAIN); }
-        process::block(Wait::Net(gen, deadline));
+        let _ = gen; process::block_legacy(None);
         crate::signal::interrupted()?; // default actions (SIGINT, SIGKILL) end the process here
     }
 }
@@ -1183,7 +1192,7 @@ fn poll_wait(timeout_ms: Option<u64>, sockets: bool, mut ready: impl FnMut() -> 
         let n = ready()?;
         if n > 0 || timer::ticks() >= deadline { return Ok(n); }
         if process::check_signals() { return Err(EINTR); }
-        process::block(Wait::Poll { pipe_gen, net_gen, deadline });
+        let _ = (pipe_gen, net_gen); process::block_legacy(None);
     }
 }
 
@@ -1372,7 +1381,7 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: u64) -> SysResult {
     } else { want };
     let deadline = timer::ticks() + timer::ms_to_ticks(rel_ns / 1_000_000);
     while timer::ticks() < deadline {
-        process::block(Wait::Sleep(deadline));
+        process::block_legacy(None);
         if process::check_signals() { return Err(EINTR); }
     }
     Ok(0)

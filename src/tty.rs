@@ -1,7 +1,7 @@
 //! The console tty: VGA + serial output, keyboard input through a Linux-style line
 //! discipline driven by `termios` (canonical line editing or raw mode, echo, signals),
 //! and the foreground process group that gets Ctrl+C.
-use crate::process::{self, Wait};
+use crate::process;
 use crate::syscall::errno::*;
 use crate::task::{keyboard, timer};
 use alloc::collections::VecDeque;
@@ -285,6 +285,6 @@ pub fn read(out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         }
         if nonblock { return if got > 0 { Ok(got) } else { Err(EAGAIN) }; }
         if got == 0 && process::check_signals() { return Err(EINTR); }
-        process::block(if deadline == u64::MAX { Wait::Tty } else { Wait::TtyUntil(deadline) });
+        process::block_legacy(None);
     }
 }
