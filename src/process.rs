@@ -467,7 +467,26 @@ pub(crate) extern "C" fn finish_task_switch() {
             _ => {}
         }
     });
-    drop(dead); // frees the kernel stack, outside the lock
+    // Outside the lock: frees the kernel stack and tells kthread_stop.
+    if let Some(d) = dead { crate::kthread::reaped(d); }
+}
+
+/// Create a kernel thread: its own kernel stack, the kernel address space, first
+/// switched to at `entry` with `arg` in r12. Queued to run.
+pub(crate) fn spawn_kernel(name: &str, entry: u64, arg: u64, info: Arc<crate::kthread::KthreadInfo>) -> Pid {
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let mut ks = KStack::new();
+    let rsp = ks.prepare_kernel(entry, arg);
+    with_sched(|s| {
+        let mut p = Process::new(pid, 0, name.to_string(), Kind::Kernel, s.fx_init.clone());
+        p.pgid = 0;
+        p.kernel_rsp = rsp;
+        p.kstack = Some(ks);
+        p.kthread = Some(info);
+        s.procs.insert(pid, Box::new(p));
+        s.enqueue(pid);
+    });
+    pid
 }
 
 // ---------------- sleeping (the interface sync::waitqueue uses) ----------------

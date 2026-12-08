@@ -118,6 +118,19 @@ fn processes_via_proc() {
 }
 
 #[test_case]
+fn kernel_threads_in_ps_and_immune_to_kill() {
+    if !have_busybox() { return; }
+    let t = rust_os::kthread::spawn("kdemo", || {
+        while !rust_os::kthread::kthread_should_stop() { rust_os::timer::msleep(5); }
+        0
+    });
+    let (_, out) = ash(&alloc::format!("ps | grep kdemo\nkill -9 {0}; echo kill=$?\nsleep 1\nps | grep -c '\\[kdemo\\]'\nexit\n", t.pid));
+    expect(&out, &["[kdemo]", "kill=0"]);
+    assert!(rust_os::process::proc_info(t.pid).is_some(), "kill -9 from the shell killed a kernel thread:\n{}", out);
+    assert_eq!(t.stop(), 0);
+}
+
+#[test_case]
 fn wget_through_our_tcp() {
     if !have_busybox() { return; }
     // The host side of QEMU's network: a connection refused by 10.0.2.2:1 proves the

@@ -261,14 +261,15 @@ fn proc_pid_file(pid: u64, name: &str) -> Result<Vec<u8>, i64> {
         "comm" => format!("{}\n", p.name).into_bytes(),
         "exe" => p.exe.into_bytes(),
         "stat" => format!(
-            "{} ({}) {} {} {} {} 0 {} 0 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+            "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
             p.pid, p.name, p.state, p.ppid, p.pgid, p.pgid, crate::tty::foreground(),
+            if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
             p.cpu_ticks, p.start_tick, p.mem_kb * 1024, p.mem_kb / 4,
         ).into_bytes(),
         "status" => format!(
-            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\n",
-            p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", _ => "S (sleeping)" },
-            p.pid, p.pid, p.ppid, p.mem_kb, p.mem_kb,
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\nKthread:\t{}\n",
+            p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
+            p.pid, p.pid, p.ppid, p.mem_kb, p.mem_kb, p.kernel_thread as u8,
         ).into_bytes(),
         _ => return Err(ENOENT),
     })
