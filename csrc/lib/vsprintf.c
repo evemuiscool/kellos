@@ -173,3 +173,21 @@ int sprintf(char *buf, const char *fmt, ...) {
     va_end(ap);
     return n;
 }
+
+char *kvasprintf(gfp_t flags, const char *fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap2);
+    va_end(ap2);
+    char *s = kmalloc((size_t)n + 1, flags);
+    if (s) vsnprintf(s, (size_t)n + 1, fmt, ap);
+    return s;
+}
+
+char *kasprintf(gfp_t flags, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char *s = kvasprintf(flags, fmt, ap);
+    va_end(ap);
+    return s;
+}

@@ -54,6 +54,10 @@ int kc_test_printf(void) {
     CHECK(scnprintf(b, 0, "abcdef") == 0);
     CHECK(sprintf(b, "%s-%d", "x", 1) == 3);
     CHECK_STR(b, "x-1");
+    char *k = kasprintf(GFP_KERNEL, "%s/%s-%u", "driver/nvidia", "gpu", 12u);
+    CHECK(k != NULL);
+    CHECK_STR(k, "driver/nvidia/gpu-12");
+    kfree(k);
     /* printk: levels stripped, long lines truncated, nothing crashes. */
     char big[700];
     memset(big, 'y', sizeof big - 1);

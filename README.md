@@ -80,7 +80,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - virtio-net ❌
 - CMOS real-time clock ✅
 - Framebuffer graphics: `/dev/fb0` (FBIOGET_*SCREENINFO, mmap write-combining), `KDSETMODE` hands the screen over ✅
-- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; `/dev/nvidiactl`, GPU bring-up and bare-metal testing are next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
+- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; user programs talk to it through `/dev/nvidiactl` (version check, RM clients, control calls); GPU bring-up and bare-metal testing are next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
 - GPU acceleration ❌
 - Sound ❌
 
@@ -152,7 +152,7 @@ instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RU
 `RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
 `RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard).
 Build-time: `RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
-and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts).
+and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts and answers `/dev/nvidiactl` ioctls).
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),

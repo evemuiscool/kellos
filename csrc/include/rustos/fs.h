@@ -57,6 +57,14 @@ struct file {
     void *rk;
 };
 static inline unsigned int iminor(const struct file *f) { return f->minor; }
+static inline unsigned int imajor(const struct file *f) { return f->major; }
+
+/* The C character-device file open as `fd` in the calling process, holding a
+ * reference; NULL if `fd` is not open or is some other kind of file. If the process
+ * closes `fd` meanwhile, the release runs inside fput() (Linux defers it to the
+ * task's return to user space), so don't fput() holding a lock release takes. */
+struct file *fget(unsigned int fd);
+void fput(struct file *f);
 
 #define VM_READ 0x1UL
 #define VM_WRITE 0x2UL

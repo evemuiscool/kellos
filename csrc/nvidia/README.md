@@ -30,31 +30,41 @@ define gets a weak stub (generated `nvidia-stubs.S`). The stub panics with the
 symbol's name, so the kernel always links, and running it shows what to write next.
 The current list is written to `target/nvidia/missing.txt` on each build.
 
-`nv-kernel.o` is entered from `nvidia_init_module` (`nv.c`, a `module_init`), which
-calls `rm_init_rm()`. This works in QEMU without a GPU: RM's core initialises (the
-registry, debug, the system/OS objects, the GPU manager). `tests/nvidia.rs` checks it.
+`nv-kernel.o` is entered from `nvidia_init_module` (`nv.c`, a `module_init`): it makes
+the capability root, calls `rm_init_rm()`, sets up the control device's state and
+registers major 195 with `/dev/nvidiactl`. This works in QEMU without a GPU: RM's core
+initialises (the registry, debug, the system/OS objects, the GPU manager) and user
+space can talk to it. `tests/nvidia.rs` checks both, running `user/c/nvctl.c`: the
+version check, the GPU list, an RM client (`NV01_ROOT_CLIENT`), the control call
+`NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (must answer the pinned version), error
+statuses, freeing, and cleanup on close. `nvctl` is built against NVIDIA's own ioctl
+headers, so struct layouts are theirs.
 
-## Status (610.43.02: 416 symbols needed, 125 provided)
+## Status (610.43.02: 416 symbols needed, 345 provided)
 
 | file | provides |
 |---|---|
 | `nv.c` | driver entry, `nv_printf`/`out_string` (line-buffered into printk), retpoline thunks, `nv_parms` (from NVIDIA's `nv-reg.h`), panicking stub target |
-| `os-interface.c` | memory, user copies, strings, mutex/semaphore/rwlock/spinlock, time and delays, CPUs, port I/O, `os_map_kernel_space` (ioremap), registry init, debug |
+| `nv-chrdev.c` | major 195: `/dev/nvidiactl` open/release/ioctl/poll, control-device state, per-file state, event queue (`nv_post_event`/`nv_get_event`), fd lookup (`nv_get_file_private`) |
+| `nv-caps.c` | the capability tree (`/driver/nvidia/capabilities`, Linux's paths and minors), in memory only: no `/proc` entries or `nvidia-caps` device nodes yet |
+| `os-interface.c` | memory, user copies, strings, mutex/semaphore/rwlock/spinlock, wait queues, time and delays, CPUs, port I/O, `os_map_kernel_space` (ioremap), process identity, registry init, debug |
 | `platform.c` | ACPI RSDP, SMBIOS entry point, chassis and power-management queries |
 | `acpi.c` | ACPI methods: all `NV_ERR_NOT_SUPPORTED` (no AML interpreter), as NVIDIA's own glue on a kernel without ACPI events |
+| `unsupported.c` | features this machine doesn't have, answering as Linux's glue does with the matching kernel config off: libspdm crypto (confidential computing), NVLink/NVSwitch, Tegra/SoC display, NUMA/EGM/CXL, cgroups, IMEX, vGPU, crash log, I2C, dma-buf, peer-to-peer, UVM, runtime power management |
 
-The other 291 symbols, by what they need:
+**ioctls** (`nv-chrdev.c`, after Linux's `nvidia_ioctl`): the argument is copied in
+(through `NV_ESC_IOCTL_XFER_CMD` when it is larger than an ioctl number can describe),
+the OS-side escapes are answered by the glue (`CHECK_VERSION_STR` via
+`rm_perform_version_check`, `CARD_INFO` (empty), `ATTACH_GPUS_TO_FD` (only zero IDs),
+`SYS_PARAMS`, `WAIT_OPEN_COMPLETE`; the GPU-only escapes fail with `EINVAL`), and
+everything else goes to `rm_ioctl()`. The argument is copied back even on failure,
+since RM reports its status inside it. Not ported yet: deferred opens of GPU devices
+(Linux opens a GPU in a kthread when another open holds it) and the system
+power-management lock around each ioctl.
+
+The other 71 symbols, by what they need:
 
 | group | count | plan |
 |---|---|---|
-| libspdm crypto (SPDM attestation for confidential computing, Hopper and later) | 71 | stub as unsupported |
-| NVSwitch, NVLink | 53 | stub as unsupported (single GPU, no NVLink bridge) |
-| Tegra/SoC: BPMP, DCE IPC, IMP, clocks, syncpoints, SMMU, backlight, platform devices | ~25 | stub as unsupported (we target a PCIe dGPU) |
-| NUMA, EGM, CXL, IMEX channels, cgroups, vGPU, crash log | ~20 | stub as unsupported |
-| **GPU bring-up**: adapter/ctl state, `os_pci_*`, `nv_alloc_pages`/kernel mappings, DMA mapping (`nv_dma_*`), firmware loading (`nv_get_firmware`), work queues, wait queues, RC/nano timers, interrupts | ~70 | next: the PCI probe path (`nv_pci_probe` → `rm_init_private_state` → `rm_init_adapter`), testable only on the RTX 2080 Ti on bare metal |
-| **User interface**: `/dev/nvidiactl` and `/dev/nvidia0` file state, ioctls, mmap of GPU/system memory, `pin_user_pages` (`os_lock_user_pages`), events, capability fds, temp files | ~45 | `/dev/nvidiactl` works without a GPU, so its ioctl path (client alloc, version query) can be tested in QEMU first |
-
-RM does not need the hardware-specific Linux code paths it would use on other GPUs
-(Tegra, NVSwitch, SPDM), but `nv-kernel.o` still references them. Stubbing them as
-"not supported" mirrors what Linux's glue returns when a feature's kernel config is
-off.
+| **GPU bring-up**: `os_pci_*`, `nv_alloc_pages`/kernel mappings, DMA mapping (`nv_dma_*`), firmware loading (`nv_get_firmware`), work queues, RC/nano timers, console access, screen info | ~50 | next: the PCI probe path (`nv_pci_probe` → `rm_init_private_state` → `rm_init_adapter`), testable only on the RTX 2080 Ti on bare metal |
+| **User memory**: mmap of GPU/system memory (`nv_alloc_user_mapping`, `os_match_mmap_offset`, mapping revocation), `pin_user_pages` (`os_lock_user_pages`), registered user/physical pages and sg tables, temporary files | ~20 | when a client maps memory; needs GPU memory or `nv_alloc_pages` first |

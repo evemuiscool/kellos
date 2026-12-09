@@ -87,6 +87,8 @@ naturally. Where Linux uses jiffies, the names say the unit: `mod_timer_ns`,
   `rk_devfs_create` for the /dev node, `copy_to_user`/`copy_from_user`/`get_user`/
   `put_user` (kernel addresses work too, like `set_fs(KERNEL_DS)`), `remap_pfn_range`
   with `pgprot_noncached`/`pgprot_writecombine`, `poll_wait`, `_IOWR` & co.
+  `fget(fd)`/`fput` turn an fd the caller passed in an ioctl into the `struct file`
+  of a C character device (NULL for any other kind of file).
 - **Init calls**: `module_init(fn)` (and `core_`/`subsys_`/`device_`/`late_initcall`)
   run from `kc::init()` at boot, after the scheduler, PCI and the VFS are up.
 

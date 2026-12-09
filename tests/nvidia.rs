@@ -1,12 +1,16 @@
 //! NVIDIA's resource manager (nv-kernel.o from tools/build-nvidia.sh) running on our
 //! glue (csrc/nvidia/). Only meaningful in a kernel built with
 //! RUSTOS_NVIDIA=target/nvidia/nv-kernel.o; otherwise every test passes as skipped.
-//! QEMU has no NVIDIA GPU: this covers what RM does without one (its core init).
+//! QEMU has no NVIDIA GPU: this covers what RM does without one: its core init, and
+//! the control device /dev/nvidiactl, driven from user space by user/c/nvctl.c the way
+//! NVIDIA's libraries start (version check, RM client, build-version control call).
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
 #![test_runner(rust_os::test_runner)]
 #![reexport_test_harness_main = "test_main"]
+
+extern crate alloc;
 
 use core::panic::PanicInfo;
 use rust_os::process;
@@ -20,7 +24,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     process::init();
-    kc::init(); // runs nvidia_init_module -> rm_init_rm()
+    kc::init(); // runs nvidia_init_module -> rm_init_rm(), /dev/nvidiactl
     test_main();
     rust_os::hlt_loop();
 }
@@ -29,16 +33,81 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 
 #[cfg(rustos_nvidia)]
-extern "C" {
-    static rk_nv_rm_state: i32;
+mod nv {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use rust_os::process::{self, exited};
+    use rust_os::{serial_println, tty};
+
+    extern "C" {
+        pub static rk_nv_rm_state: i32;
+    }
+
+    pub const VERSION: &str = env!("RUSTOS_NVIDIA_VERSION");
+
+    pub fn run(argv: &[&str]) -> (i32, String) {
+        x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
+        let pid = process::spawn_foreground(argv[0], argv).expect("spawn");
+        let st = process::wait_blocking(pid);
+        let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+        (st, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    pub fn nvctl() {
+        let (st, out) = run(&["/usr/bin/nvctl", VERSION]);
+        serial_println!("{}", out.trim_end());
+        assert_eq!(st, exited(0), "nvctl:\n{}", out);
+        assert!(out.contains(&alloc::format!("nvctl: RM {}, 0 cards, 0 GPUs attached", VERSION)), "{}", out);
+    }
+
+    pub fn log() -> String { String::from_utf8_lossy(&rust_os::klog::snapshot()).into_owned() }
 }
+
+fn skipped() { serial_println!("(skipped: built without RUSTOS_NVIDIA)"); }
 
 #[test_case]
 fn rm_core_initialises() {
     #[cfg(rustos_nvidia)]
-    assert_eq!(unsafe { rk_nv_rm_state }, 1, "rm_init_rm() did not succeed (see NVRM lines above)");
+    assert_eq!(unsafe { nv::rk_nv_rm_state }, 1, "nvidia_init_module failed (see NVRM lines above)");
     #[cfg(not(rustos_nvidia))]
-    serial_println!("(skipped: built without RUSTOS_NVIDIA)");
+    skipped();
+}
+
+/// The capability tree exists before rm_init_rm, so RM's system capabilities register.
+#[test_case]
+fn rm_capabilities_register() {
+    #[cfg(rustos_nvidia)]
+    {
+        let log = nv::log();
+        assert!(!log.contains("Sys Cap creation failed"), "{}", log);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
+}
+
+/// Version check, GPU list, RM client, GET_BUILD_VERSION_V2 -> our pinned version.
+#[test_case]
+fn nvidiactl_from_user_space() {
+    #[cfg(rustos_nvidia)]
+    nv::nvctl();
+    #[cfg(not(rustos_nvidia))]
+    skipped();
+}
+
+/// Clients left allocated at exit are freed by close(), and opening again works:
+/// repeated runs don't leak memory.
+#[test_case]
+fn nvidiactl_repeated_opens_do_not_leak() {
+    #[cfg(rustos_nvidia)]
+    {
+        nv::nvctl(); // warm up RM's caches and the program's page cache
+        let frames = rust_os::frame::free_frames();
+        for _ in 0..5 { nv::nvctl(); }
+        let after = rust_os::frame::free_frames();
+        assert!(after + 64 >= frames, "5 runs of nvctl leaked {} frames", frames - after);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
 }
 
 #[test_case]

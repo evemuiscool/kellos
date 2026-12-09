@@ -90,21 +90,52 @@ void NV_API_CALL out_string(const char *str) { nv_log_str(NV_DBG_INFO, str); }
 
 /* ---------------- driver entry ---------------- */
 
-/* For tests/nvidia.rs: 0 not run, 1 RM core up, negative errno on failure. */
+/* For tests/nvidia.rs: 0 not run, 1 RM core up and /dev/nvidiactl registered,
+ * negative errno on failure. */
 int rk_nv_rm_state;
 
+/* Linux's nvidia_init_module, minus what needs GPUs (probing, /proc, power
+ * management): capabilities root, RM core, control-device state, char devices. */
 static int nvidia_init_module(void) {
     nvidia_stack_t *sp = NULL; /* altstacks are not used by gcc builds (rm_is_altstack_in_use) */
+    int rc;
     BUG_ON(rm_is_altstack_in_use());
 
     pr_info("NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64 " NV_VERSION_STRING " (rust-os glue)\n");
+
+    nvidia_caps_root = os_nv_cap_init("driver/nvidia");
+    if (!nvidia_caps_root) {
+        pr_err("NVRM: failed to initialize capabilities.\n");
+        rc = -ENOENT;
+        goto fail;
+    }
+
     if (!rm_init_rm(sp)) {
         pr_err("NVRM: rm_init_rm() failed!\n");
-        rk_nv_rm_state = -EIO;
-        return -EIO;
+        rc = -EIO;
+        goto fail_caps;
     }
-    pr_info("NVRM: resource manager core initialised\n");
+
+    rc = nv_module_state_init(sp);
+    if (rc < 0) goto fail_rm;
+
+    rc = nv_register_chrdev();
+    if (rc < 0) {
+        pr_err("NVRM: failed to register /dev/nvidiactl (%d)\n", rc);
+        goto fail_rm;
+    }
+
+    pr_info("NVRM: resource manager core initialised, /dev/nvidiactl ready\n");
     rk_nv_rm_state = 1;
     return 0;
+
+fail_rm:
+    rm_shutdown_rm(sp);
+fail_caps:
+    os_nv_cap_destroy_entry(nvidia_caps_root);
+    nvidia_caps_root = NULL;
+fail:
+    rk_nv_rm_state = rc;
+    return rc;
 }
 module_init(nvidia_init_module);

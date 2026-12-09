@@ -173,6 +173,7 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
         flags.push(d.to_string());
     }
     flags.push(format!("-DNV_VERSION_STRING=\"{}\"", version.trim()));
+    println!("cargo:rustc-env=RUSTOS_NVIDIA_VERSION={}", version.trim());
 
     let mut objs = Vec::new();
     let mut srcs: Vec<PathBuf> = fs::read_dir(&glue).unwrap().map(|e| e.unwrap().path())

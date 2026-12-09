@@ -367,3 +367,47 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
         rm_write_registry_dword(NULL, NULL, e->name, *e->data);
     return NV_OK;
 }
+
+/* ---------------- wait queues ---------------- */
+
+/* RM's one-shot "wait until woken" objects: a completion, as on Linux. A wake-up
+ * releases every waiter, present and future. */
+struct os_wait_queue { struct completion q; };
+
+NV_STATUS NV_API_CALL os_alloc_wait_queue(os_wait_queue **wq) {
+    *wq = kmalloc(sizeof **wq, GFP_KERNEL);
+    if (!*wq) return NV_ERR_NO_MEMORY;
+    init_completion(&(*wq)->q);
+    return NV_OK;
+}
+
+void NV_API_CALL os_free_wait_queue(os_wait_queue *wq) {
+    if (!wq) return;
+    destroy_completion(&wq->q);
+    kfree(wq);
+}
+
+void NV_API_CALL os_wait_uninterruptible(os_wait_queue *wq) { wait_for_completion(&wq->q); }
+void NV_API_CALL os_wait_interruptible(os_wait_queue *wq) { (void)wait_for_completion_interruptible(&wq->q); }
+void NV_API_CALL os_wake_up(os_wait_queue *wq) { complete_all(&wq->q); }
+
+/* ---------------- process identity ---------------- */
+
+/* RM records which process allocated a client (for accounting and logs) with a
+ * reference to its thread group. Linux holds a struct pid; we have one PID namespace
+ * and no PID reuse while RM can see it, so the number itself will do. */
+struct nv_pid_info { pid_t tgid; };
+
+void *NV_API_CALL os_get_pid_info(void) {
+    struct nv_pid_info *p = kmalloc(sizeof *p, GFP_KERNEL);
+    if (p) p->tgid = rk_current_pid();
+    return p;
+}
+
+void NV_API_CALL os_put_pid_info(void *pid_info) { kfree(pid_info); }
+
+NV_STATUS NV_API_CALL os_find_ns_pid(void *pid_info, NvU32 *ns_pid) {
+    if (pid_info == NULL || ns_pid == NULL) return NV_ERR_INVALID_ARGUMENT;
+    *ns_pid = (NvU32)((struct nv_pid_info *)pid_info)->tgid;
+    return *ns_pid ? NV_OK : NV_ERR_OBJECT_NOT_FOUND;
+}

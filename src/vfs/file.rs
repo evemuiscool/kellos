@@ -66,6 +66,9 @@ pub trait FileOps: Send + Sync + 'static {
     /// A socket: its id in the network stack.
     fn socket_id(&self) -> Option<u32> { None }
     fn is_tty(&self) -> bool { false }
+    /// For callers that need the concrete type behind a `File` (the C driver API's
+    /// fget() finds the C file of a character device this way).
+    fn as_any(&self) -> Option<&dyn Any> { None }
 }
 
 impl File {

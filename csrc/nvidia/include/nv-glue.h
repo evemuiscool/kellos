@@ -14,6 +14,45 @@
  * count instead, so only the last two apply. */
 static inline bool nv_may_sleep(void) { return !in_atomic() && !in_interrupt(); }
 
+/* ---------------- device and file state (nv-chrdev.c) ---------------- */
+
+/* Linux's nv_linux_state_t, cut down to what the glue uses: one per device node.
+ * nv_state.os_state points back here. Only the control device exists so far. */
+typedef struct nv_dev {
+    nv_state_t nv_state;
+    struct semaphore ldata_lock;  /* open/close and per-device data */
+    atomic64_t usage_count;       /* open files */
+    NvU32 minor_num;
+    NvU64 numa_memblock_size;     /* NV_ESC_SYS_PARAMS (control device) */
+} nv_dev_t;
+
+static inline nv_dev_t *nv_dev_of(nv_state_t *nv) { return (nv_dev_t *)nv->os_state; }
+
+/* One event RM posted to a file, waiting for NV_ESC_RM_GET_EVENT_DATA. */
+typedef struct nv_event_node {
+    struct nv_event_node *next;
+    nv_event_t event;
+} nv_event_node_t;
+
+/* Linux's nv_linux_file_private_t, cut down: the per-open state of a device file.
+ * RM sees only nvfp. */
+typedef struct nv_file {
+    nv_file_private_t nvfp;
+    nv_dev_t *dev;
+    struct file *file;
+    spinlock_t fp_lock;                    /* the event queue */
+    wait_queue_head_t waitqueue;           /* poll() for events */
+    nv_event_node_t *event_head, *event_tail;
+    NvBool dataless_event_pending;
+    NvU32 *attached_gpus;                  /* NV_ESC_ATTACH_GPUS_TO_FD */
+    size_t num_attached_gpus;
+} nv_file_t;
+
+static inline nv_file_t *nv_file_of(nv_file_private_t *nvfp) { return container_of(nvfp, nv_file_t, nvfp); }
+
+int nv_module_state_init(nvidia_stack_t *sp);
+int nv_register_chrdev(void);
+
 /* RM's log output (nv.c): line-buffered, since RM builds lines out of several calls. */
 int nv_vlog(NvU32 debuglevel, const char *fmt, va_list ap);
 void nv_log_str(NvU32 debuglevel, const char *s);

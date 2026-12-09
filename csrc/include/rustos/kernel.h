@@ -82,6 +82,9 @@ static inline void kfree(const void *p) { rk_kfree(p); }
 static inline size_t ksize(const void *p) { return rk_ksize(p); }
 char *kstrdup(const char *s, gfp_t flags);
 void *kmemdup(const void *p, size_t n, gfp_t flags);
+/* A kmalloc'd formatted string (kfree it), or NULL. */
+char *kvasprintf(gfp_t flags, const char *fmt, va_list ap);
+char *kasprintf(gfp_t flags, const char *fmt, ...) __printf(2, 3);
 
 /* Virtually contiguous, page granular, zeroed (vmalloc and vzalloc are the same here). */
 void *rk_vmalloc(size_t size);

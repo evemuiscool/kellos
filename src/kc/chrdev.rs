@@ -132,7 +132,8 @@ impl CDevFile {
     fn ops(&self) -> &CFileOps { unsafe { &*self.fops } }
     fn file(&self, f: &File) -> *mut CFile {
         let cf = self.cf.get();
-        unsafe { (*cf).f_flags = f.flags() };
+        // rk = the File, which outlives every call into the driver (fget/fput use it).
+        unsafe { (*cf).f_flags = f.flags(); (*cf).rk = f as *const File as *mut c_void };
         cf
     }
 }
@@ -206,6 +207,26 @@ impl FileOps for CDevFile {
     fn release(&self, f: &File) {
         if let Some(r) = self.ops().release { unsafe { r(self.file(f)) }; }
     }
+    fn as_any(&self) -> Option<&dyn core::any::Any> { Some(self) }
+}
+
+/// The C file behind descriptor `fd` of the current process, if it is a C character
+/// device, with a reference held until fput(). Lets a driver accept an fd of its own
+/// device as an ioctl argument (as Linux drivers do with fget()).
+#[no_mangle]
+extern "C" fn fget(fd: c_uint) -> *mut CFile {
+    let Ok(file) = crate::vfs::syscalls::get_file(fd as u64) else { return core::ptr::null_mut() };
+    let Some(cdev) = file.fops.as_any().and_then(|a| a.downcast_ref::<CDevFile>()) else { return core::ptr::null_mut() };
+    let cf = cdev.file(&file);
+    core::mem::forget(file); // the reference fput() drops
+    cf
+}
+
+#[no_mangle]
+unsafe extern "C" fn fput(cf: *mut CFile) {
+    if cf.is_null() { return; }
+    // Dropping the last reference closes the file (release runs here).
+    unsafe { Arc::decrement_strong_count((*cf).rk as *const File) };
 }
 
 #[no_mangle]

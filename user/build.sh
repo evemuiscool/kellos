@@ -11,10 +11,15 @@ CFLAGS=(-static -nostdlib -fno-pie -no-pie -ffreestanding -fno-builtin
         -fno-tree-loop-distribute-patterns -fno-stack-protector -fcf-protection=none
         -fno-asynchronous-unwind-tables -O2 -Wall -Wextra -Wno-unused-parameter
         -Wl,-Ttext-segment=$BASE -Wl,--build-id=none -Wl,-z,noexecstack)
+# NVIDIA's ioctl headers, for nvctl (present after tools/build-nvidia.sh).
+NV=../third_party/nvidia-open
+NVINC=(-I$NV/kernel-open/common/inc -I$NV/src/nvidia/arch/nvalloc/unix/include -I$NV/src/common/sdk/nvidia/inc)
 for src in c/*.c; do
     name=$(basename "$src" .c)
     [ "$name" = crt ] && continue
-    gcc "${CFLAGS[@]}" c/crt.c "$src" -o "bin/$name"
+    extra=()
+    [ "$name" = nvctl ] && extra=("${NVINC[@]}")
+    gcc "${CFLAGS[@]}" "${extra[@]}" c/crt.c "$src" -o "bin/$name"
 done
 
 # Rust program: built for the bare-metal target, linked non-PIE at the user base.
