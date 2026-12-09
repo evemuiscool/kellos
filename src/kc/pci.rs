@@ -100,9 +100,11 @@ fn make(d: Device) -> *mut CPciDev {
         res[n as usize] = match d.bar_info(n) {
             Some(Bar::Memory { addr, size, prefetchable, is64 }) if size != 0 => CResource {
                 start: addr, end: addr + size - 1,
-                flags: IORESOURCE_MEM | if prefetchable { IORESOURCE_PREFETCH } else { 0 } | if is64 { IORESOURCE_MEM_64 } else { 0 },
+                // Low bits as Linux keeps them (the BAR register's own type bits, which
+                // NVIDIA's glue tests): 0x4 = 64-bit, 0x8 = prefetchable.
+                flags: IORESOURCE_MEM | if prefetchable { IORESOURCE_PREFETCH | 0x8 } else { 0 } | if is64 { IORESOURCE_MEM_64 | 0x4 } else { 0 },
             },
-            Some(Bar::Io { port, size }) if size != 0 => CResource { start: port as u64, end: (port + size - 1) as u64, flags: IORESOURCE_IO },
+            Some(Bar::Io { port, size }) if size != 0 => CResource { start: port as u64, end: (port + size - 1) as u64, flags: IORESOURCE_IO | 0x1 },
             _ => CResource { start: 0, end: 0, flags: 0 },
         };
     }

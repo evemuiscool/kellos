@@ -33,6 +33,12 @@ static void fail(const char *what, long v) {
 }
 #define CHECK(c, v) do { if (!(c)) fail(#c, (long)(v)); } while (0)
 
+static void nv_hex(unsigned long long v, int digits) {
+    char b[17];
+    for (int i = digits - 1; i >= 0; i--, v >>= 4) b[i] = "0123456789abcdef"[v & 0xf];
+    b[digits] = 0;
+    print(b);
+}
 static void copy(char *d, const char *s) { while ((*d++ = *s++)) {} }
 
 /* An RM control call on `object` of `client`: returns the ioctl result, status in *st. */
@@ -67,7 +73,7 @@ int main(int argc, char **argv) {
     r = ioctl(fd, NV_IOCTL(NV_ESC_CHECK_VERSION_STR, nv_ioctl_rm_api_version_t), &wrong);
     CHECK(r == -22 && streq(wrong.versionString, rm_version), r); /* EINVAL, RM's version back */
 
-    /* 2. The GPU list (empty in QEMU). */
+    /* 2. The GPU list (empty in QEMU; the probed GPUs on bare metal). */
     static nv_ioctl_card_info_t cards[32];
     for (int i = 0; i < 32; i++) cards[i].valid = 1;
     r = ioctl(fd, NV_IOCTL(NV_ESC_CARD_INFO, nv_ioctl_card_info_t[32]), cards);
@@ -126,6 +132,29 @@ int main(int argc, char **argv) {
     print(" cards, ");
     print_num(ngpus);
     print(" GPUs attached\n");
+    /* One line per probed GPU, as on the bare-metal log. */
+    for (int i = 0; i < 32; i++) {
+        if (!cards[i].valid) continue;
+        print("nvctl: /dev/nvidia");
+        print_num(cards[i].minor_number);
+        print(" ");
+        nv_hex(cards[i].pci_info.domain, 4);
+        print(":");
+        nv_hex(cards[i].pci_info.bus, 2);
+        print(":");
+        nv_hex(cards[i].pci_info.slot, 2);
+        print(".0 ");
+        nv_hex(cards[i].pci_info.vendor_id, 4);
+        print(":");
+        nv_hex(cards[i].pci_info.device_id, 4);
+        print(" regs 0x");
+        nv_hex(cards[i].reg_address, 8);
+        print(" fb 0x");
+        nv_hex(cards[i].fb_address, 8);
+        print(" (");
+        print_num((long)(cards[i].fb_size >> 20));
+        print(" MiB)\n");
+    }
     if (failures) return 1;
     print("nvctl: ok\n");
     return 0;

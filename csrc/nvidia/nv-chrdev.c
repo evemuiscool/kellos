@@ -2,8 +2,9 @@
  *
  * /dev/nvidiactl (minor 255) is the control device: user space opens it first,
  * checks the driver version, and allocates its RM client on it. It needs no GPU.
- * /dev/nvidia0.. (minors 0..254) will be the GPUs; none are probed yet, so opening one
- * fails with ENODEV.
+ * /dev/nvidia0.. (minors 0..254) are the GPUs nv-pci.c probed. Opening one still fails
+ * with ENODEV: that open is where Linux runs rm_init_adapter (GPU bring-up), not
+ * ported yet.
  *
  * The ioctl path follows Linux's nvidia_ioctl (kernel-open/nvidia/nv.c): copy the
  * argument in (directly, or through NV_ESC_IOCTL_XFER_CMD for ones larger than an
@@ -27,9 +28,6 @@ static nv_dev_t nv_ctl_device;
 static bool nv_is_control_device(const struct file *f) { return iminor(f) == NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE; }
 
 nv_state_t *NV_API_CALL nv_get_ctl_state(void) { return &nv_ctl_device.nv_state; }
-
-/* No GPUs yet: there is no adapter at any PCI address. */
-nv_state_t *NV_API_CALL nv_get_adapter_state(NvU32 domain, NvU8 bus, NvU8 slot) { return NULL; }
 
 NvU32 NV_API_CALL nv_get_dev_minor(nv_state_t *nv) { return nv_dev_of(nv)->minor_num; }
 
@@ -67,7 +65,13 @@ static void nv_free_file(nv_file_t *nvf) {
 }
 
 static int nvidia_open(struct file *f) {
-    if (!nv_is_control_device(f)) return -ENODEV; /* no GPUs probed */
+    if (!nv_is_control_device(f)) {
+        nv_dev_t *gpu = nv_find_minor(iminor(f));
+        if (gpu)
+            printk(KERN_WARNING "NVRM: %s: opening a GPU (rm_init_adapter) is not implemented yet\n",
+                   pci_name(gpu->pci_dev));
+        return -ENODEV;
+    }
 
     nv_file_t *nvf = nv_alloc_file(f);
     if (!nvf) return -ENOMEM;
@@ -197,8 +201,35 @@ void NV_API_CALL nv_put_file_private(void *os_private) { fput(os_private); }
 
 /* NV_ESC_CARD_INFO: one entry per GPU, invalid entries after them. */
 static int nvidia_read_card_info(nv_ioctl_card_info_t *ci, size_t num_entries) {
+    size_t i = 0;
+    int rc = 0;
     memset(ci, 0, num_entries * sizeof ci[0]);
-    return 0; /* no GPUs yet */
+    mutex_lock(&nv_devices_lock);
+    if (num_entries < num_nv_devices) {
+        rc = -EINVAL;
+        goto out;
+    }
+    for (nv_dev_t *d = nv_devices; d && i < num_entries; d = d->next) {
+        nv_state_t *nv = &d->nv_state;
+        if (nv->flags & NV_FLAG_EXCLUDE) continue;
+        ci[i].valid = NV_TRUE;
+        ci[i].pci_info.domain = nv->pci_info.domain;
+        ci[i].pci_info.bus = nv->pci_info.bus;
+        ci[i].pci_info.slot = nv->pci_info.slot;
+        ci[i].pci_info.vendor_id = nv->pci_info.vendor_id;
+        ci[i].pci_info.device_id = nv->pci_info.device_id;
+        ci[i].gpu_id = nv->gpu_id;
+        ci[i].interrupt_line = nv->interrupt_line;
+        ci[i].reg_address = nv->regs->cpu_address;
+        ci[i].reg_size = nv->regs->size;
+        ci[i].minor_number = d->minor_num;
+        ci[i].fb_address = nv->fb->cpu_address;
+        ci[i].fb_size = nv->fb->size;
+        i++;
+    }
+out:
+    mutex_unlock(&nv_devices_lock);
+    return rc;
 }
 
 /* The OS-side escapes and their argument sizes (Linux's nv_validate_ioctls); RM
@@ -352,6 +383,18 @@ int nv_register_chrdev(void) {
     int rc = register_chrdev(NV_MAJOR_DEVICE_NUMBER, "nvidia", &nvidia_fops);
     if (rc < 0) return rc;
     rc = rk_devfs_create("nvidiactl", NV_MAJOR_DEVICE_NUMBER, NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE, 0666);
-    if (rc < 0) unregister_chrdev(NV_MAJOR_DEVICE_NUMBER, "nvidia");
-    return rc;
+    if (rc < 0) {
+        unregister_chrdev(NV_MAJOR_DEVICE_NUMBER, "nvidia");
+        return rc;
+    }
+    /* One node per probed GPU (Linux leaves these to nvidia-modprobe/udev). */
+    mutex_lock(&nv_devices_lock);
+    for (nv_dev_t *d = nv_devices; d; d = d->next) {
+        char name[16];
+        snprintf(name, sizeof name, "nvidia%u", d->minor_num);
+        if (rk_devfs_create(name, NV_MAJOR_DEVICE_NUMBER, d->minor_num, 0666) < 0)
+            printk(KERN_WARNING "NVRM: could not create /dev/%s\n", name);
+    }
+    mutex_unlock(&nv_devices_lock);
+    return 0;
 }

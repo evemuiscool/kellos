@@ -16,14 +16,25 @@ static inline bool nv_may_sleep(void) { return !in_atomic() && !in_interrupt(); 
 
 /* ---------------- device and file state (nv-chrdev.c) ---------------- */
 
-/* Linux's nv_linux_state_t, cut down to what the glue uses: one per device node.
- * nv_state.os_state points back here. Only the control device exists so far. */
+/* What RM's nv_dma_device_t points at (opaque to RM): the device DMA is done for. */
+struct nv_dma_device {
+    struct device *dev;
+    NvU64 addressable_limit;      /* nv_set_dma_address_size */
+};
+
+/* Linux's nv_linux_state_t, cut down to what the glue uses: one per device node
+ * (the control device, and each GPU probed in nv-pci.c). nv_state.os_state points
+ * back here. */
 typedef struct nv_dev {
     nv_state_t nv_state;
     struct semaphore ldata_lock;  /* open/close and per-device data */
     atomic64_t usage_count;       /* open files */
     NvU32 minor_num;
     NvU64 numa_memblock_size;     /* NV_ESC_SYS_PARAMS (control device) */
+    /* GPUs only: */
+    struct pci_dev *pci_dev;
+    nv_dma_device_t dma_dev;
+    struct nv_dev *next;          /* nv_devices list (nv-pci.c) */
 } nv_dev_t;
 
 static inline nv_dev_t *nv_dev_of(nv_state_t *nv) { return (nv_dev_t *)nv->os_state; }
@@ -52,6 +63,16 @@ static inline nv_file_t *nv_file_of(nv_file_private_t *nvfp) { return container_
 
 int nv_module_state_init(nvidia_stack_t *sp);
 int nv_register_chrdev(void);
+
+/* ---------------- GPUs (nv-pci.c) ---------------- */
+
+/* Probed GPUs, in probe order; the list only grows (no hot-unplug). Readers take
+ * nv_devices_lock (a mutex: lookups happen in process context). */
+extern nv_dev_t *nv_devices;
+extern struct mutex nv_devices_lock;
+extern NvU32 num_nv_devices;
+int nv_pci_register_driver(void);
+nv_dev_t *nv_find_minor(NvU32 minor);
 
 /* RM's log output (nv.c): line-buffered, since RM builds lines out of several calls. */
 int nv_vlog(NvU32 debuglevel, const char *fmt, va_list ap);

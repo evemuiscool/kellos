@@ -195,6 +195,22 @@ extern "C" fn rk_current_comm(buf: *mut u8, len: usize) {
 #[no_mangle]
 extern "C" fn rk_efi_booted() -> bool { crate::boot::booted_uefi() }
 
+#[repr(C)]
+struct CScreenInfo { phys: u64, width: u32, height: u32, depth: u32, pitch: u32, size: u64 }
+
+/// The boot framebuffer, for drivers that must leave it alone (NVIDIA's console
+/// reservation). False if there is none or its physical address is unknown.
+#[no_mangle]
+unsafe extern "C" fn rk_screen_info(out: *mut CScreenInfo) -> bool {
+    let Some(i) = crate::fbcon::info() else { return false };
+    *out = CScreenInfo {
+        phys: i.phys, width: i.width as u32, height: i.height as u32,
+        depth: (i.bytes_per_pixel * 8) as u32, pitch: i.pitch as u32,
+        size: (i.pitch * i.height) as u64,
+    };
+    true
+}
+
 /// Physical address of the ACPI RSDP the firmware handed over, or 0.
 #[no_mangle]
 extern "C" fn rk_acpi_rsdp() -> u64 { crate::boot::handover().and_then(|h| h.rsdp).unwrap_or(0) }

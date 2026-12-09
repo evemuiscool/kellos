@@ -94,8 +94,8 @@ void NV_API_CALL out_string(const char *str) { nv_log_str(NV_DBG_INFO, str); }
  * negative errno on failure. */
 int rk_nv_rm_state;
 
-/* Linux's nvidia_init_module, minus what needs GPUs (probing, /proc, power
- * management): capabilities root, RM core, control-device state, char devices. */
+/* Linux's nvidia_init_module, minus /proc and power management: capabilities root,
+ * RM core, control-device state, GPU probe, char devices. */
 static int nvidia_init_module(void) {
     nvidia_stack_t *sp = NULL; /* altstacks are not used by gcc builds (rm_is_altstack_in_use) */
     int rc;
@@ -117,6 +117,11 @@ static int nvidia_init_module(void) {
     }
 
     rc = nv_module_state_init(sp);
+    if (rc < 0) goto fail_rm;
+
+    /* Find the GPUs (nv-pci.c). Finding none is not an error: the control device
+     * still works, as on Linux. */
+    rc = nv_pci_register_driver();
     if (rc < 0) goto fail_rm;
 
     rc = nv_register_chrdev();

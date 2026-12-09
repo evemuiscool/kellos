@@ -408,6 +408,9 @@ void rk_get_random_bytes(void *buf, size_t len);
 static inline void get_random_bytes(void *buf, size_t len) { rk_get_random_bytes(buf, len); }
 void rk_current_comm(char *buf, size_t len);   /* current process name, NUL-terminated */
 bool rk_efi_booted(void);                      /* booted through UEFI */
+/* The boot framebuffer (Linux's screen_info for an EFI/VESA console). */
+struct rk_screen_info { u64 phys; u32 width, height, depth, pitch; u64 size; };
+bool rk_screen_info(struct rk_screen_info *si); /* false: no framebuffer */
 u64 rk_acpi_rsdp(void);                        /* physical address of the ACPI RSDP, or 0 */
 
 /* ---------------- init calls ---------------- */
