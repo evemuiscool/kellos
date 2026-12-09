@@ -80,6 +80,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - virtio-net ❌
 - CMOS real-time clock ✅
 - Framebuffer graphics: `/dev/fb0` (FBIOGET_*SCREENINFO, mmap write-combining), `KDSETMODE` hands the screen over ✅
+- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; `/dev/nvidiactl`, GPU bring-up and bare-metal testing are next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
 - GPU acceleration ❌
 - Sound ❌
 
@@ -121,6 +122,7 @@ tools/build-busybox.sh      # BusyBox (static musl), embedded in the kernel
 tools/build-bash.sh         # GNU bash, embedded in the kernel
 tools/build-python.sh       # CPython + zlib, ncurses, SQLite
 tools/install-python.sh     # put Python on disk.img
+tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
 ./run-headless.sh           # boot without a window, save screen.png + serial.log
@@ -149,6 +151,8 @@ Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `to
 instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
 `RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
 `RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard).
+Build-time: `RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
+and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts).
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
