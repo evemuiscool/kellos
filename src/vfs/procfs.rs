@@ -1,0 +1,315 @@
+//! procfs: a dynamic filesystem. Nothing is stored: directories are listed and names
+//! looked up from the live state (the process table, the mount table, counters), and
+//! files are generated when opened. Its dentries are never cached (names come and go
+//! with processes).
+//!
+//! /proc/<pid>/{fd/N, exe, cwd, root} are "magic links": following one jumps straight
+//! to the open file / program / directory (even if deleted or unreachable by name);
+//! readlink shows its path.
+use super::file::{DirFile, File, FileOps};
+use super::inode::{InodeMeta, InodeOps, Link};
+use super::mount::{self, Path};
+use super::{FileSystem, FileSystemType, Inode, InodeRef, Result, StatFs, SuperBlock, Timespec};
+use super::{S_IFDIR, S_IFLNK, S_IFREG};
+use crate::process::{self, Pid};
+use crate::syscall::errno::*;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+pub const PROC_MAGIC: u64 = 0x9fa0;
+
+type Gen = fn() -> Vec<u8>;
+
+/// Files directly in /proc.
+const STATIC: &[(&str, Gen)] = &[
+    ("cpuinfo", cpuinfo), ("devices", super::chrdev::proc_devices), ("filesystems", filesystems),
+    ("hardware", hardware), ("kmsg", crate::klog::snapshot), ("loadavg", loadavg), ("meminfo", meminfo),
+    ("mounts", mounts), ("net", net), ("partitions", partitions), ("ps", ps), ("stat", stat),
+    ("uptime", uptime), ("usb", usb), ("version", version),
+];
+
+const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "mounts", "root", "stat", "status"];
+
+#[derive(Clone, Copy)]
+enum Node {
+    Root,
+    Static(usize),
+    SelfLink,
+    PidDir(Pid),
+    PidFile(Pid, usize),
+    FdDir(Pid),
+    Fd(Pid, usize),
+}
+
+struct ProcOps(Node);
+
+fn ino_of(n: Node) -> u64 {
+    match n {
+        Node::Root => 1,
+        Node::SelfLink => 2,
+        Node::Static(i) => 16 + i as u64,
+        Node::PidDir(p) => p << 16,
+        Node::PidFile(p, i) => p << 16 | (1 + i as u64),
+        Node::FdDir(p) => p << 16 | 0x100,
+        Node::Fd(p, fd) => p << 16 | (0x200 + fd as u64),
+    }
+}
+
+fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
+    let mode = match n {
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) => S_IFDIR | 0o555,
+        Node::SelfLink | Node::Fd(..) => S_IFLNK | 0o777,
+        Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
+        Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
+        Node::Static(_) | Node::PidFile(..) => S_IFREG | 0o444,
+    };
+    let t = match n {
+        Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) => process::proc_info(p)
+            .map(|i| Timespec::from_secs(crate::time::boot_unix() as i64 + (i.start_tick / 100) as i64))
+            .unwrap_or_else(Timespec::now),
+        _ => Timespec::from_secs(crate::time::boot_unix() as i64),
+    };
+    let meta = InodeMeta { mode, nlink: if super::is_dir(mode) { 2 } else { 1 }, atime: t, mtime: t, ctime: t, ..Default::default() };
+    Inode::new(sb, ino_of(n), meta, Box::new(ProcOps(n)), None)
+}
+
+fn alive(pid: Pid) -> bool { process::proc_info(pid).is_some_and(|p| p.state != 'Z') }
+
+/// A file generated when opened, by a closure.
+struct GenFile(Box<dyn Fn() -> Result<Vec<u8>> + Send + Sync>);
+
+impl FileOps for GenFile {
+    fn open(&self, f: &File) -> Result<()> {
+        *f.private.lock() = Some(Box::new((self.0)()?));
+        Ok(())
+    }
+    fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { super::file::SnapshotFile(|| Vec::new()).read(f, buf, pos) }
+    fn write(&self, _f: &File, _buf: &[u8], _pos: &mut u64) -> Result<usize> { Err(EACCES) }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        super::file::SnapshotFile(|| Vec::new()).llseek(f, pos, off, whence)
+    }
+}
+
+impl InodeOps for ProcOps {
+    fn lookup(&self, dir: &InodeRef, name: &str) -> Result<Option<InodeRef>> {
+        let sb = &dir.sb;
+        let n = match self.0 {
+            Node::Root => {
+                if name == "self" { Some(Node::SelfLink) }
+                else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
+                else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
+            }
+            Node::PidDir(p) => {
+                if !alive(p) { return Err(ENOENT); }
+                PID_FILES.iter().position(|f| *f == name).map(|i| if PID_FILES[i] == "fd" { Node::FdDir(p) } else { Node::PidFile(p, i) })
+            }
+            Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
+            _ => return Err(ENOTDIR),
+        };
+        Ok(n.map(|n| make(sb, n)))
+    }
+
+    fn readdir(&self, dir: &InodeRef, pos: u64, emit: &mut dyn FnMut(&str, u64, u8, u64) -> bool) -> Result<()> {
+        // Positions: 0 ".", 1 "..", 2.. fixed entries, 1000 + n numbered ones (pids, fds).
+        let mut entries: Vec<(u64, String, u64, u8)> = Vec::new();
+        entries.push((0, String::from("."), dir.ino, 4));
+        entries.push((1, String::from(".."), 1, 4));
+        match self.0 {
+            Node::Root => {
+                entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
+                for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
+                for p in process::procs_info() {
+                    if p.pid != 0 && p.state != 'Z' { entries.push((1000 + p.pid, format!("{}", p.pid), ino_of(Node::PidDir(p.pid)), 4)); }
+                }
+            }
+            Node::PidDir(p) => {
+                for (i, n) in PID_FILES.iter().enumerate() {
+                    let t = match *n { "fd" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
+                    entries.push((2 + i as u64, String::from(*n), ino_of(Node::PidFile(p, i)), t));
+                }
+            }
+            Node::FdDir(p) => {
+                for fd in process::fd_list(p) { entries.push((1000 + fd as u64, format!("{}", fd), ino_of(Node::Fd(p, fd)), 10)); }
+            }
+            _ => return Err(ENOTDIR),
+        }
+        for (at, name, ino, t) in entries {
+            if at < pos { continue; }
+            if !emit(&name, ino, t, at + 1) { break; }
+        }
+        Ok(())
+    }
+
+    fn get_link(&self, _inode: &InodeRef) -> Result<Link> {
+        match self.0 {
+            Node::SelfLink => Ok(Link::Path(format!("{}", process::current_pid()))),
+            Node::Fd(p, fd) => Ok(Link::Jump(process::fd_file(p, fd).ok_or(ENOENT)?.path.clone())),
+            Node::PidFile(p, i) => match PID_FILES[i] {
+                "exe" => process::exe_path(p).map(Link::Jump).ok_or(ENOENT),
+                "cwd" => process::fs_context(p).map(|f| Link::Jump(f.cwd)).ok_or(ENOENT),
+                "root" => process::fs_context(p).map(|f| Link::Jump(f.root)).ok_or(ENOENT),
+                _ => Err(EINVAL),
+            },
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn readlink(&self, inode: &InodeRef) -> Result<String> {
+        match self.get_link(inode)? {
+            Link::Path(s) => Ok(s),
+            Link::Jump(p) => Ok(mount::d_path(&p, &super::current_root())),
+        }
+    }
+
+    fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> {
+        match self.0 {
+            Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
+            Node::PidFile(p, i) => {
+                let name = PID_FILES[i];
+                Arc::new(GenFile(Box::new(move || pid_file(p, name))))
+            }
+            _ => Arc::new(DirFile),
+        }
+    }
+
+    fn cacheable(&self) -> bool { false }
+    fn as_any(&self) -> &dyn core::any::Any { self }
+}
+
+fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
+    let p = process::proc_info(pid).ok_or(ENOENT)?;
+    Ok(match name {
+        "cmdline" => p.cmdline,
+        "comm" => format!("{}\n", p.name).into_bytes(),
+        "mounts" => mounts(),
+        // Linux reports times in USER_HZ (100) units; our tick is ~100 Hz too.
+        "stat" => format!(
+            "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+            p.pid, p.name, p.state, p.ppid, p.pgid, p.pgid, crate::tty::foreground(),
+            if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
+            p.cpu_ticks, p.start_tick, p.mem_kb * 1024, p.mem_kb / 4,
+        ).into_bytes(),
+        "status" => format!(
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\nKthread:\t{}\n",
+            p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
+            p.pid, p.pid, p.ppid, p.mem_kb, p.mem_kb, p.kernel_thread as u8,
+        ).into_bytes(),
+        _ => return Err(ENOENT),
+    })
+}
+
+struct ProcSb;
+impl FileSystem for ProcSb {
+    fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs> { Ok(StatFs { fs_type: PROC_MAGIC, bsize: 4096, namelen: 255, ..Default::default() }) }
+    fn as_any(&self) -> &dyn core::any::Any { self }
+}
+
+pub struct ProcType;
+impl FileSystemType for ProcType {
+    fn name(&self) -> &'static str { "proc" }
+    fn mount(&self, _source: &str, flags: u64, _data: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
+        let sb = SuperBlock::new(mount::anon_dev(), "proc", PROC_MAGIC, 4096, flags, "proc", Box::new(ProcSb));
+        let root = make(&sb, Node::Root);
+        Ok((sb, root))
+    }
+}
+
+pub static PROC_TYPE: ProcType = ProcType;
+
+// ---------------- generated files ----------------
+
+fn uptime() -> Vec<u8> {
+    let ms = crate::task::timer::uptime_ms();
+    format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10).into_bytes()
+}
+
+/// /proc/meminfo, straight from the frame allocator and the page cache.
+pub fn meminfo() -> Vec<u8> {
+    let f = crate::frame::stats();
+    let shared = crate::memory::with(|m| m.shared_frames() as u64 * 4);
+    let (total, free) = (f.total_frames * 4, f.free_frames * 4);
+    let cached = super::pagecache::cached_pages() * 4;
+    let dirty = super::pagecache::dirty_pages() * 4;
+    format!(
+        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:         {:>8} kB\nDirty:          {:>8} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\nDMA32Total:     {:>8} kB\nDMA32Free:      {:>8} kB\n",
+        total, free, free + cached.saturating_sub(dirty), cached, dirty,
+        crate::allocator::heap_size() / 1024, crate::allocator::heap_free_bytes() / 1024, shared,
+        f.dma32_total * 4, f.dma32_free * 4,
+    ).into_bytes()
+}
+
+fn stat() -> Vec<u8> {
+    // CPU time in USER_HZ (100/s, about our tick rate): user processes vs idle (pid 0).
+    let infos = process::procs_info();
+    let idle = infos.iter().find(|p| p.pid == 0).map(|p| p.cpu_ticks).unwrap_or(0);
+    let user: u64 = infos.iter().filter(|p| p.pid != 0).map(|p| p.cpu_ticks).sum();
+    format!("cpu  {} 0 0 {} 0 0 0 0 0 0\ncpu0 {} 0 0 {} 0 0 0 0 0 0\nbtime {}\nprocesses {}\nprocs_running 1\n",
+        user, idle, user, idle, crate::time::boot_unix(), infos.len()).into_bytes()
+}
+
+fn loadavg() -> Vec<u8> {
+    let infos = process::procs_info();
+    let running = infos.iter().filter(|p| p.state == 'R' && p.pid != 0).count();
+    let last = infos.iter().map(|p| p.pid).max().unwrap_or(0);
+    format!("0.00 0.00 0.00 {}/{} {}\n", running, infos.len().saturating_sub(1), last).into_bytes()
+}
+
+/// /proc/mounts from the mount table, paths as seen from the caller's root.
+pub fn mounts() -> Vec<u8> {
+    let root = super::current_root();
+    let mut s = String::new();
+    for m in mount::mounts() {
+        let at = Path { mnt: m.clone(), dentry: m.root.clone() };
+        let ro = m.sb.read_only() || m.flags.load(core::sync::atomic::Ordering::Relaxed) & mount::MS_RDONLY != 0;
+        s += &format!("{} {} {} {} 0 0\n", m.sb.source, mount::d_path(&at, &root), m.sb.fs_type, if ro { "ro" } else { "rw" });
+    }
+    s.into_bytes()
+}
+
+fn filesystems() -> Vec<u8> {
+    let mut s = String::new();
+    for t in mount::fs_types() {
+        s += &format!("{}\t{}\n", if t == "ext2" { "" } else { "nodev" }, t);
+    }
+    s.into_bytes()
+}
+
+fn version() -> Vec<u8> { b"rust-os version 0.2.0 (rustc nightly) #1\n".to_vec() }
+
+fn cpuinfo() -> Vec<u8> {
+    format!("processor\t: 0\nvendor_id\t: rust-os\nmodel name\t: x86_64\ncpu MHz\t\t: {}\n\n", crate::time::tsc_mhz()).into_bytes()
+}
+
+fn usb() -> Vec<u8> { crate::usb::describe().into_bytes() }
+
+fn hardware() -> Vec<u8> {
+    let mut s = String::new();
+    for (what, why) in crate::hw::skipped_list() { s += &format!("skipped {}: {}\n", what, why); }
+    s += &format!("ps2 keyboard: {}\nusb: {}\ntsc: {} MHz ({})\n", if crate::ps2::present() { "yes" } else { "no" },
+        crate::usb::summary(), crate::time::tsc_mhz(), crate::time::tsc_source());
+    s.into_bytes()
+}
+
+/// Block devices and partitions, like Linux's (size in KiB) plus where they came from.
+fn partitions() -> Vec<u8> {
+    let mut s = String::from("major minor  #blocks  name        flags\n\n");
+    for (i, d) in crate::block::devices().iter().enumerate() {
+        s += &format!("{:>5} {:>5} {:>9}  {:<11} {}{}\n", super::bdev::BLOCK_MAJOR, i, d.sectors() / 2, d.name(),
+            if d.read_only() { "ro" } else { "rw" },
+            d.label().map(|l| format!(" \"{}\"", l)).unwrap_or_default());
+    }
+    s.into_bytes()
+}
+
+fn net() -> Vec<u8> { crate::net::describe().into_bytes() }
+
+fn ps() -> Vec<u8> {
+    let mut s = String::from("  PID  PPID  PGID S NAME\n");
+    for (pid, ppid, pgid, state, name) in process::ps() {
+        s += &format!("{:>5} {:>5} {:>5} {} {}\n", pid, ppid, pgid, state, name);
+    }
+    s.into_bytes()
+}

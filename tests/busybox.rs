@@ -13,14 +13,14 @@ use alloc::vec::Vec;
 use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use rust_os::process::{self, exited};
-use rust_os::{ext2, fs, net, programs, serial_println, tty};
+use rust_os::{ext2, vfs, net, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
-    fs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     net::init().expect("no network");
     process::init();

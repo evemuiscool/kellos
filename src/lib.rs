@@ -21,7 +21,6 @@ pub mod elf;
 pub mod ext2;
 pub mod fbcon;
 pub mod frame;
-pub mod fs;
 pub mod gdt;
 pub mod hw;
 pub mod interrupts;

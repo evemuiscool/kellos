@@ -164,6 +164,18 @@ impl Drop for Inode {
         // new one with the same number may already be there), then free the storage.
         let ino = self.ino;
         self.sb.forget_inode(ino);
+        // A file that still has a name keeps its data: dirty pages are written back
+        // before the inode (and its page cache) goes. An unlinked one's are dropped.
+        let nlink = self.meta.lock().nlink;
+        if nlink > 0 {
+            if let Some(m) = self.mapping.as_ref().filter(|m| m.ndirty() > 0).cloned() {
+                super::mount::run_or_defer(alloc::boxed::Box::new(move || {
+                    if let Err(e) = m.writeback() {
+                        crate::serial_println!("[vfs] writeback of evicted inode {} failed: {}", ino, e);
+                    }
+                }));
+            }
+        }
         if let Some(work) = self.ops.evict(self) { super::mount::run_or_defer(work); }
     }
 }

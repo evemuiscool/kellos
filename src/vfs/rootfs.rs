@@ -1,0 +1,97 @@
+//! The namespace at boot: a tmpfs root holding /bin, /usr/bin (the programs built
+//! into the kernel image, served from it without copies) and /etc, with tmpfs on
+//! /tmp, procfs on /proc and devfs on /dev. The data disk is mounted on /disk by
+//! `ext2::init`.
+use super::{devfs, mount, namei, procfs, tmpfs};
+use alloc::vec::Vec;
+
+static TMPFS: tmpfs::TmpfsType = tmpfs::TmpfsType("tmpfs");
+static RAMFS: tmpfs::TmpfsType = tmpfs::TmpfsType("ramfs");
+
+pub fn init(programs: &[(&str, &'static [u8])]) {
+    init_with_applets(programs, &[]);
+}
+
+/// Like `init`, plus BusyBox: its applets fill /bin (each is the busybox binary
+/// itself; BusyBox picks the applet from argv[0]), and /bin/sh is BusyBox ash.
+/// rust-os's own programs are always in /usr/bin, and in /bin where BusyBox has no
+/// equivalent (or ours suits rust-os better, like `ping` with ping sockets).
+pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
+    const OURS_WIN: &[&str] = &["ping"];
+    mount::register_fs(&TMPFS);
+    mount::register_fs(&RAMFS);
+    mount::register_fs(&procfs::PROC_TYPE);
+    super::chrdev::init();
+    super::pagecache::register_shrinker(super::dentry::shrink);
+
+    let (sb, r) = tmpfs::new_instance("rootfs", 0, 0o755);
+    let bin = tmpfs::add_dir(&r, "bin", 0o755);
+    let usr = tmpfs::add_dir(&r, "usr", 0o755);
+    let usr_bin = tmpfs::add_dir(&usr, "bin", 0o755);
+    let busybox = programs.iter().find(|(n, _)| *n == "busybox").map(|(_, d)| *d);
+    for (name, data) in programs {
+        if *name != "busybox" { tmpfs::add_static(&usr_bin, name, 0o755, data); }
+        let shadowed = busybox.is_some() && applets.contains(name) && !OURS_WIN.contains(name);
+        if !shadowed { tmpfs::add_static(&bin, name, 0o755, data); }
+    }
+    if let Some(bb) = busybox {
+        for a in applets {
+            if OURS_WIN.contains(a) && programs.iter().any(|(n, _)| n == a) { continue; }
+            if bin.ops.lookup(&bin, a).ok().flatten().is_some() { continue; }
+            tmpfs::add_static(&bin, a, 0o755, bb);
+        }
+    }
+    let has_bash = programs.iter().any(|(n, _)| *n == "bash");
+    let motd: &'static [u8] = if has_bash {
+        b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
+          The shell is GNU bash (BusyBox ash is /bin/sh). Python: python3. /disk: ext2 (see /proc/mounts).\n"
+    } else if busybox.is_some() {
+        b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
+          The shell is BusyBox ash. rust-os's own tools are in /usr/bin; /disk: ext2 (see /proc/mounts).\n"
+    } else {
+        b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
+          Builtins: cd, pwd, exit, help.  Supports  cmd &,  cmd > file,  cmd >> file,  cmd < file,  a | b\n"
+    };
+    let etc = tmpfs::add_dir(&r, "etc", 0o755);
+    let f = |name: &str, data: &'static [u8]| { tmpfs::add_static(&etc, name, 0o644, data); };
+    f("motd", motd);
+    f("passwd", if has_bash { b"root:x:0:0:root:/root:/bin/bash\n" } else { b"root:x:0:0:root:/root:/bin/sh\n" });
+    f("group", b"root:x:0:\n");
+    f("hostname", b"rust-os\n");
+    f("shells", b"/bin/sh\n/bin/ash\n/bin/bash\n");
+    f("profile", b"export PS1='\\w \\$ '\n\
+[ -n \"$BASH_VERSION\" ] && [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n\
+cat /etc/motd\n");
+    // Interactive bash: coloured prompt, history kept on the persistent disk, the usual
+    // aliases. ~/.bashrc (if any) is read last, so it can override all of this.
+    f("bash.bashrc", br#"export SHELL=/bin/bash
+PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+HISTFILE=/disk/.bash_history
+HISTSIZE=1000
+HISTFILESIZE=5000
+shopt -s histappend checkwinsize 2>/dev/null
+PROMPT_COMMAND='history -a'
+alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
+[ -f ~/.bashrc ] && . ~/.bashrc
+"#);
+    // The DNS server comes from DHCP (option 6), so resolv.conf is generated.
+    tmpfs::add_generated(&etc, "resolv.conf", 0o444, resolv_conf);
+    tmpfs::add_symlink(&etc, "mtab", "/proc/mounts");
+    for d in ["tmp", "home", "root", "disk", "proc", "dev", "mnt"] {
+        tmpfs::add_dir(&r, d, if d == "tmp" { 0o1777 } else { 0o755 });
+    }
+    mount::set_root(sb, r);
+
+    let root = mount::root_path();
+    let at = |p: &str| namei::lookup_path(&root, &root, p, namei::FOLLOW).expect("rootfs mount point");
+    mount::do_mount("tmpfs", &at("/tmp"), "tmpfs", 0, "mode=1777").expect("mount /tmp");
+    mount::do_mount("proc", &at("/proc"), "proc", 0, "").expect("mount /proc");
+    devfs::mount_on(&at("/dev")).expect("mount /dev");
+}
+
+fn resolv_conf() -> Vec<u8> {
+    match crate::net::dns_server() {
+        Some(ip) => alloc::format!("nameserver {}\n", crate::net::fmt_ip(ip)).into_bytes(),
+        None => b"# no DNS server yet (waiting for DHCP)\n".to_vec(),
+    }
+}

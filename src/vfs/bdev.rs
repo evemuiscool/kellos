@@ -1,7 +1,187 @@
-//! Block-device files and the block-device page cache.
-use super::{FileOps, Result};
+//! Block devices in the VFS: the buffer cache (each block device's page cache, used by
+//! filesystems for their metadata) and block-device files (/dev/sda, read-only).
+//!
+//! The buffer cache is a page cache like any file's: page `i` holds device bytes
+//! `[4096 i, 4096 (i+1))`. Filesystem blocks (512 B .. 4 KiB, aligned) never straddle a
+//! page. Changes mark only the 512-byte sectors they touch dirty, and writeback writes
+//! only those, so a 1 KiB bitmap block change writes 1 KiB, not the page.
+//!
+//! File data does not go through here: filesystems read and write it directly from the
+//! file's own page cache. A block that stops being metadata (freed) must have its
+//! dirty sectors here dropped (`discard`), or a late writeback would overwrite whatever
+//! the block holds next; a block that becomes metadata is initialised here (`zero`), so
+//! a stale cached copy is never read.
+use super::file::{File, FileOps};
+use super::pagecache::{AddressSpace, AddressSpaceOps, PageRef, PAGE};
+use super::Result;
+use crate::block::BlockDevice;
+use crate::page;
+use crate::sync::SpinLockNoIrq;
 use crate::syscall::errno::*;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+pub const BLOCK_MAJOR: u32 = 8;
+
+pub struct Bdev {
+    pub dev: Arc<BlockDevice>,
+    pub mapping: Arc<AddressSpace>,
+}
+
+struct BdevAops { dev: Arc<BlockDevice> }
+
+impl AddressSpaceOps for BdevAops {
+    fn readpages(&self, start: u64, bufs: &mut [&mut [u8]]) -> Result<()> {
+        let total = self.dev.sectors();
+        for (i, b) in bufs.iter_mut().enumerate() {
+            let lba = (start + i as u64) * 8;
+            b.fill(0);
+            if lba >= total { continue; }
+            let n = (total - lba).min(8) as usize;
+            self.dev.read(lba, &mut b[..n * 512]).map_err(|_| EIO)?;
+        }
+        Ok(())
+    }
+
+    fn writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
+        // Runs of dirty sectors, merged across page boundaries.
+        let mut run: Option<(u64, Vec<u8>)> = None;
+        let mut res = Ok(());
+        let mut flush = |run: &mut Option<(u64, Vec<u8>)>| {
+            if let Some((lba, data)) = run.take() {
+                if self.dev.write(lba, &data).is_err() { res = Err(EIO); }
+            }
+        };
+        for (i, (b, &m)) in bufs.iter().zip(masks).enumerate() {
+            for s in 0..8u64 {
+                let lba = (start + i as u64) * 8 + s;
+                if m & (1 << s) == 0 || lba >= self.dev.sectors() { flush(&mut run); continue; }
+                let bytes = &b[s as usize * 512..(s as usize + 1) * 512];
+                match &mut run {
+                    Some((l, d)) if *l + (d.len() / 512) as u64 == lba && d.len() < 256 * 1024 => d.extend_from_slice(bytes),
+                    _ => { flush(&mut run); run = Some((lba, bytes.to_vec())); }
+                }
+            }
+        }
+        flush(&mut run);
+        res
+    }
+}
+
+/// One `Bdev` per block device, shared by everyone using it.
+static BDEVS: SpinLockNoIrq<Vec<(usize, Weak<Bdev>)>> = SpinLockNoIrq::new(Vec::new());
+
+/// The buffer cache of `dev`.
+pub fn get(dev: &Arc<BlockDevice>) -> Arc<Bdev> {
+    let key = Arc::as_ptr(dev) as usize;
+    let mut l = BDEVS.lock();
+    l.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(b) = l.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) { return b; }
+    let b = Arc::new(Bdev { dev: dev.clone(), mapping: AddressSpace::new_raw(key, alloc::boxed::Box::new(BdevAops { dev: dev.clone() })) });
+    l.push((key, Arc::downgrade(&b)));
+    b
+}
+
+/// A cached block: `len` bytes at `off` in a buffer-cache page.
+pub struct Buf { page: PageRef, off: usize, len: usize }
+
+impl Buf {
+    pub fn data(&self) -> &[u8] { &self.page.bytes()[self.off..self.off + self.len] }
+}
+
+impl Bdev {
+    fn split(pos: u64, len: usize) -> (u64, usize) {
+        let off = (pos % PAGE as u64) as usize;
+        assert!(off + len <= PAGE, "buffer straddles a page");
+        (pos / PAGE as u64, off)
+    }
+
+    /// The `len` bytes at device byte `pos` (read from disk if not cached).
+    pub fn read(&self, pos: u64, len: usize) -> Result<Buf> {
+        let (idx, off) = Self::split(pos, len);
+        let page = self.mapping.read_page(idx, false)?;
+        Ok(Buf { page, off, len })
+    }
+
+    /// Change the `len` bytes at `pos` with `f`, marking them dirty.
+    pub fn modify<R>(&self, pos: u64, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R> {
+        let (idx, off) = Self::split(pos, len);
+        let page = self.mapping.read_page(idx, false)?;
+        page.page().lock();
+        let r = f(&mut page.bytes()[off..off + len]);
+        self.mapping.set_dirty(&page, page::sectors_for(off, off + len));
+        page.page().unlock();
+        Ok(r)
+    }
+
+    /// Fill the `len` bytes at `pos` with zeros (a block becoming metadata): no read if
+    /// the block covers the page.
+    pub fn zero(&self, pos: u64, len: usize) -> Result<()> {
+        let (idx, off) = Self::split(pos, len);
+        let page = self.mapping.grab_for_write(idx, off, off + len, false)?;
+        page.bytes()[off..off + len].fill(0);
+        self.mapping.set_dirty(&page, page::sectors_for(off, off + len));
+        page.page().unlock();
+        Ok(())
+    }
+
+    /// Forget unwritten changes to the `len` bytes at `pos` (the block was freed).
+    pub fn discard(&self, pos: u64, len: usize) {
+        let (idx, off) = Self::split(pos, len);
+        self.mapping.discard_sectors(idx, page::sectors_for(off, off + len));
+    }
+
+    /// Write back every dirty buffer.
+    pub fn sync(&self) -> Result<()> { self.mapping.writeback() }
+}
+
+// ---------------- block device files ----------------
+
+/// /dev/sda etc.: read-only access to the device's bytes (through the buffer cache).
+struct BdevFile(Arc<Bdev>);
+
+impl FileOps for BdevFile {
+    fn read(&self, _f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> {
+        let size = self.0.dev.sectors() * 512;
+        let n = self.0.mapping.read(size, *pos, buf)?;
+        *pos += n as u64;
+        Ok(n)
+    }
+    fn write(&self, _f: &File, _buf: &[u8], _pos: &mut u64) -> Result<usize> { Err(EROFS) }
+    fn llseek(&self, _f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        let size = (self.0.dev.sectors() * 512) as i64;
+        let new = match whence { 0 => off, 1 => *pos as i64 + off, 2 => size + off, _ => return Err(EINVAL) };
+        if new < 0 { return Err(EINVAL); }
+        *pos = new as u64;
+        Ok(*pos)
+    }
+    fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> {
+        const BLKGETSIZE64: u64 = 0x80081272;
+        const BLKSSZGET: u64 = 0x1268;
+        match cmd {
+            BLKGETSIZE64 => { crate::syscall::write_user(arg, self.0.dev.sectors() * 512)?; Ok(0) }
+            BLKSSZGET => { crate::syscall::write_user(arg, 512u32)?; Ok(0) }
+            _ => Err(ENOTTY),
+        }
+    }
+}
+
+/// Device number of the `i`th registered block device.
+pub fn devno(i: usize) -> u64 { super::makedev(BLOCK_MAJOR, i as u32) }
+
+/// The block device with number `rdev`.
+pub fn device(rdev: u64) -> Option<Arc<BlockDevice>> {
+    if super::major(rdev) != BLOCK_MAJOR { return None; }
+    crate::block::devices().get(super::minor(rdev) as usize).cloned()
+}
 
 /// File operations for opening the block device `rdev`.
-pub fn open_fops(_rdev: u64) -> Result<Arc<dyn FileOps>> { Err(ENXIO) }
+pub fn open_fops(rdev: u64) -> Result<Arc<dyn FileOps>> {
+    let dev = device(rdev).ok_or(ENXIO)?;
+    Ok(Arc::new(BdevFile(get(&dev))))
+}
+
+/// The device number of `dev` (for stat's st_dev of filesystems on it).
+pub fn devno_of(dev: &Arc<BlockDevice>) -> u64 {
+    crate::block::devices().iter().position(|d| Arc::ptr_eq(d, dev)).map(devno).unwrap_or(super::makedev(BLOCK_MAJOR, 255))
+}

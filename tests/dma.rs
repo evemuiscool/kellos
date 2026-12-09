@@ -119,7 +119,7 @@ fn scatter_gather_limits() {
 fn scatter_gather_of_user_buffer() {
     use rust_os::process::{self, USER_START};
     use x86_64::structures::paging::PageTableFlags as F;
-    rust_os::fs::init(rust_os::programs::PROGRAMS);
+    rust_os::vfs::rootfs::init(rust_os::programs::PROGRAMS);
     let image = rust_os::programs::find("hello").expect("hello");
     let (l4, entry) = memory::with(|m| {
         let l = process::load_image(m, image, &[String::from("hello")], &[]).unwrap();

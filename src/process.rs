@@ -27,7 +27,7 @@
 //! Each process has its own PML4 and its own PML3 for slot 0 (entries 1..512 belong to the
 //! process; entry 0 stays empty). The kernel lives entirely in the higher half.
 use crate::elf::{self, PF_W, PF_X};
-use crate::fs::{self, FileRef};
+use crate::vfs::{self, FileRef, FsContext};
 use crate::memory::{self, Memory};
 use crate::sync::percpu::{self, this_cpu};
 use crate::sync::{SpinLock, WaitQueue};
@@ -175,15 +175,17 @@ pub struct Process {
     fs_base: u64,
     fx: Box<FxArea>,
     pub fds: Vec<Option<Fd>>,
-    pub cwd: String,
     /// Root and working directory in the VFS. Taken out (never dropped) under SCHED:
     /// dropping the last reference to a dentry may do I/O.
     pub fs: Option<crate::vfs::FsContext>,
     /// Pending/blocked signals, handlers, alarm.
     pub sig: crate::signal::SigState,
-    /// argv joined with NULs (/proc/<pid>/cmdline) and the program path (/proc/<pid>/exe).
+    /// argv joined with NULs (/proc/<pid>/cmdline) and the program path as given to
+    /// execve (for ps); `exe_path` is where it is in the VFS (/proc/<pid>/exe). Like
+    /// `fs`, taken out under SCHED and dropped outside it.
     pub cmdline: Vec<u8>,
     pub exe: String,
+    pub exe_path: Option<vfs::Path>,
     /// Timer ticks spent running this process, and the tick it was created.
     pub cpu_ticks: u64,
     pub start_tick: u64,
@@ -202,7 +204,7 @@ impl Process {
         Process {
             pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false,
             kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
-            fds: Vec::new(), cwd: "/".to_string(), fs: None,
+            fds: Vec::new(), fs: None, exe_path: None,
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
@@ -226,6 +228,23 @@ fn state_char(p: &Process) -> char {
         State::Zombie(_) | State::Dead => 'Z',
     }
 }
+
+/// The open file on descriptor `fd` of process `pid` (/proc/<pid>/fd/N).
+pub fn fd_file(pid: Pid, fd: usize) -> Option<FileRef> {
+    with_sched(|s| s.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|f| f.as_ref()).map(|f| f.file.clone()))
+}
+
+/// The open descriptors of process `pid`.
+pub fn fd_list(pid: Pid) -> Vec<usize> {
+    with_sched(|s| s.procs.get(&pid).map(|p| p.fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect()))
+        .unwrap_or_default()
+}
+
+/// Where the program of process `pid` is (/proc/<pid>/exe).
+pub fn exe_path(pid: Pid) -> Option<vfs::Path> { with_sched(|s| s.procs.get(&pid).and_then(|p| p.exe_path.clone())) }
+
+/// The root and working directory of process `pid`.
+pub fn fs_context(pid: Pid) -> Option<FsContext> { with_sched(|s| s.procs.get(&pid).and_then(|p| p.fs.clone())) }
 
 /// What /proc shows about a process.
 pub struct ProcInfo {
@@ -397,6 +416,8 @@ pub fn init() {
         procs, rq: VecDeque::new(), deferred_wakes: Vec::new(), kernel_l4, fx_init: fx,
     });
     crate::kthread::init();
+    // Periodic page-cache writeback (a kernel thread, so it needs the scheduler).
+    crate::vfs::pagecache::start_flusher();
 }
 
 fn set_kernel_stack(top: u64) {
@@ -664,13 +685,15 @@ pub fn exit_current(wstatus: i32) -> ! {
         }
         let p = s.procs.get_mut(&cur).unwrap();
         p.state = State::Zombie(wstatus);
-        let fds = core::mem::take(&mut p.fds);
+        let fds = (core::mem::take(&mut p.fds), p.fs.take(), p.exe_path.take());
         p.sig.alarm = None;
         let (space, parent) = (p.space.take(), p.ppid);
         s.send_signal(parent, crate::signal::SIGCHLD);
         (cur, space, fds)
     });
-    drop(fds); // closing files may wake other tasks: not under the scheduler lock
+    // Closing files and dropping dentries may wake tasks or do I/O: not under the
+    // scheduler lock.
+    drop(fds);
     if let Some(space) = space {
         memory::with(|m| {
             let (_, flags) = Cr3::read();
@@ -776,7 +799,8 @@ fn basename(path: &str) -> String { path.rsplit('/').next().unwrap_or(path).to_s
 
 /// Start `path` as a new process (child of the caller), with stdin/out/err on the tty.
 pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
-    let exe = fs::read_executable("/", path)?;
+    let (exe, exe_path) = vfs::syscalls::read_executable(path)?;
+    let tty = vfs::syscalls::open_console()?;
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     let envp: Vec<String> = DEFAULT_ENV.iter().map(|s| s.to_string()).collect();
     let loaded = memory::with(|m| load_image(m, exe.bytes(), &argv, &envp)).map_err(|e| {
@@ -790,8 +814,8 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
     let mut kstack = KStack::new();
     let kernel_rsp = kstack.prepare(&frame);
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    let tty = fs::open_tty();
     let stdio = Some(Fd { file: tty, cloexec: false });
+    let fsc = FsContext::initial();
     with_sched(|s| {
         let mut p = Process::new(pid, current_pid(), basename(path), Kind::User, s.fx_init.clone());
         p.kernel_rsp = kernel_rsp;
@@ -800,6 +824,8 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
         p.fds = vec![stdio.clone(), stdio.clone(), stdio];
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();
+        p.exe_path = Some(exe_path);
+        p.fs = Some(fsc);
         s.procs.insert(pid, Box::new(p));
         s.enqueue(pid);
     });
@@ -809,16 +835,17 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
 
 /// fork(): duplicate the current process. The child returns 0 from the syscall.
 pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
-    let (ppid, l4, brk_start, brk, mmap_next, fds, cwd, pgid, mut sig, name, cmdline, exe, umask) = with_current(|p| {
+    let (ppid, l4, brk_start, brk, mmap_next, fds, fsc, pgid, mut sig, name, cmdline, exe, exe_path, umask) = with_current(|p| {
         let sp = p.space.as_ref().expect("fork from kernel thread");
-        (p.pid, sp.l4, sp.brk_start, sp.brk, sp.mmap_next, p.fds.clone(), p.cwd.clone(), p.pgid, p.sig.clone(),
-         p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.umask)
+        (p.pid, sp.l4, sp.brk_start, sp.brk, sp.mmap_next, p.fds.clone(), p.fs.clone(), p.pgid, p.sig.clone(),
+         p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(), p.umask)
     });
     sig.pending = 0;
     sig.alarm = None;
     sig.stopped = false;
     sig.stop_report = None;
     sig.cont_report = false;
+    // On failure the clones above are dropped here, outside the scheduler lock.
     let child_l4 = memory::with(|m| clone_address_space(m, l4)).map_err(|_| ENOMEM)?;
     let mut fx = Box::new(FxArea([0; 512]));
     fxsave(&mut fx);
@@ -833,7 +860,7 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
     p.kstack = Some(kstack);
     p.space = Some(AddressSpace { l4: child_l4, brk_start, brk, mmap_next });
     p.fs_base = FsBase::read().as_u64();
-    p.fds = fds; p.cwd = cwd; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.umask = umask;
+    p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     with_sched(|s| { s.procs.insert(pid, Box::new(p)); s.enqueue(pid); });
     Ok(pid)
 }
@@ -845,8 +872,7 @@ pub fn execve(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: Vec
 }
 
 fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: Vec<String>, depth: u32) -> Result<(), i64> {
-    let cwd = with_current(|p| p.cwd.clone());
-    let exe = fs::read_executable(&cwd, path)?;
+    let (exe, exe_path) = vfs::syscalls::read_executable(path)?;
     // "#!interpreter [arg]" scripts: run the interpreter with the script's path.
     if exe.bytes().starts_with(b"#!") {
         if depth > 3 { return Err(ELOOP); }
@@ -866,20 +892,21 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         ENOEXEC
     })?;
     // Point of no return: the old program is gone.
-    let (old, fx_init, _closed) = with_sched(|s| {
+    let (old, fx_init, _closed, _old_exe) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
         p.sig.exec_reset();
         p.cmdline = cmdline_of(&argv);
-        p.exe = fs::to_path(&fs::normalize(&cwd, path));
+        p.exe = path.to_string();
+        let old_exe = p.exe_path.replace(exe_path);
         let mut closed = Vec::new(); // dropped after the lock: closing may wake tasks
         for fd in p.fds.iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) { closed.push(fd.take()); }
         }
         let old = p.space.replace(AddressSpace { l4: loaded.l4, brk_start: loaded.brk, brk: loaded.brk, mmap_next: MMAP_BASE });
-        (old, fx_init, closed)
+        (old, fx_init, closed, old_exe)
     });
     memory::with(|m| {
         let (_, flags) = Cr3::read();

@@ -13,7 +13,15 @@ pub const CAPACITY: usize = 64 * 1024;
 /// Writes up to this size are atomic (never interleaved with other writers), like Linux.
 pub const PIPE_BUF: usize = 4096;
 
-pub struct PipeBuf { buf: VecDeque<u8>, readers: usize, writers: usize }
+pub struct PipeBuf {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+    /// Opens of each end so far (a FIFO opener waits for the other end to have been
+    /// opened, even if it was closed again since).
+    reader_opens: u64,
+    writer_opens: u64,
+}
 
 pub struct Pipe {
     inner: SpinLockNoIrq<PipeBuf>,
@@ -29,19 +37,50 @@ pub fn poll_state(p: &PipeRef, writer: bool) -> (bool, bool, bool) {
     else { (!p.buf.is_empty() || p.writers == 0, false, p.writers == 0) }
 }
 
+/// An anonymous pipe: one reader and one writer.
 pub fn new() -> PipeRef {
     Arc::new(Pipe {
-        inner: SpinLockNoIrq::new(PipeBuf { buf: VecDeque::new(), readers: 1, writers: 1 }),
+        inner: SpinLockNoIrq::new(PipeBuf { buf: VecDeque::new(), readers: 1, writers: 1, reader_opens: 1, writer_opens: 1 }),
         readq: WaitQueue::new_arc(),
         writeq: WaitQueue::new_arc(),
     })
 }
+
+/// A pipe with no ends open yet (a FIFO's).
+pub fn new_unopened() -> PipeRef {
+    Arc::new(Pipe {
+        inner: SpinLockNoIrq::new(PipeBuf { buf: VecDeque::new(), readers: 0, writers: 0, reader_opens: 0, writer_opens: 0 }),
+        readq: WaitQueue::new_arc(),
+        writeq: WaitQueue::new_arc(),
+    })
+}
+
+/// Open one more end (a FIFO open).
+pub fn open_end(p: &PipeRef, writer: bool) {
+    {
+        let mut b = p.inner.lock();
+        if writer { b.writers += 1; b.writer_opens += 1; } else { b.readers += 1; b.reader_opens += 1; }
+    }
+    p.readq.wake_all();
+    p.writeq.wake_all();
+}
+
+/// (readers, writers, reader opens, writer opens).
+pub fn counts(p: &PipeRef) -> (usize, usize, u64, u64) {
+    let b = p.inner.lock();
+    (b.readers, b.writers, b.reader_opens, b.writer_opens)
+}
+
+/// Bytes waiting (FIONREAD).
+pub fn queued(p: &PipeRef) -> usize { p.inner.lock().buf.len() }
 
 /// One end's open-file object went away (last close of that end).
 pub fn close_end(p: &PipeRef, writer: bool) {
     {
         let mut b = p.inner.lock();
         if writer { b.writers -= 1 } else { b.readers -= 1 }
+        // A FIFO with nobody left: its data goes (Linux drops it too).
+        if b.readers == 0 && b.writers == 0 { b.buf.clear(); }
     }
     // EOF for readers / EPIPE for writers.
     p.readq.wake_all();

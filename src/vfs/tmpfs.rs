@@ -297,6 +297,7 @@ impl FileSystem for TmpfsSb {
         Ok(StatFs { fs_type: TMPFS_MAGIC, bsize: 4096, blocks: f.total_frames, bfree: f.free_frames, bavail: f.free_frames,
                     files: files + 1_000_000, ffree: 1_000_000, namelen: 255, flags: 0 })
     }
+    fn as_any(&self) -> &dyn core::any::Any { self }
 }
 
 pub struct TmpfsType(pub &'static str);

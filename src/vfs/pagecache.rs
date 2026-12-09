@@ -52,8 +52,11 @@ pub trait AddressSpaceOps: Send + Sync {
     /// Write the dirty sectors (`masks[i]`, bit k = bytes 512k..512(k+1)) of pages
     /// `start + i` back to storage.
     fn writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> { Ok(()) }
-    /// About to write bytes [pos, pos+len): allocate storage for them.
-    fn prepare_write(&self, pos: u64, len: u64) -> Result<()> { Ok(()) }
+    /// About to write bytes [pos, pos+len) (within one page, which is locked and valid):
+    /// allocate storage for them. Returns the sectors of that page whose storage was
+    /// just allocated: they are written back whole (the page holds zeros or data
+    /// there), so no stale disk contents survive in a new block.
+    fn prepare_write(&self, pos: u64, len: u64) -> Result<u8> { Ok(0) }
     /// Clean pages can be dropped and read again; dirty ones can be written back. False
     /// for memory-only files (tmpfs): their pages are the data.
     fn backed(&self) -> bool { true }
@@ -251,6 +254,19 @@ impl AddressSpace {
             }
             if DIRTY_PAGES.load(Ordering::Relaxed) > dirty_background() { kick_flusher(); }
         }
+    }
+
+    /// Forget the dirty state of sectors `mask` of page `index` (their storage is gone).
+    pub fn discard_sectors(&self, index: u64, mask: u8) {
+        let Some(p) = self.find_get_page(index) else { return };
+        p.page().lock();
+        let left = p.page().take_dirty() & !mask;
+        if left != 0 {
+            p.page().mark_dirty_sectors(left);
+        } else if self.dirty.lock().remove(&index) {
+            DIRTY_PAGES.fetch_sub(1, Ordering::Relaxed);
+        }
+        p.page().unlock();
     }
 
     /// Take a page out of the cache (it must not be in use by I/O: the caller holds it

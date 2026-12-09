@@ -26,12 +26,17 @@
 pub mod bdev;
 pub mod chrdev;
 pub mod dentry;
+pub mod devfs;
 pub mod file;
 pub mod inode;
 pub mod mount;
 pub mod namei;
 pub mod pagecache;
 pub mod pipefs;
+pub mod procfs;
+pub mod rootfs;
+pub mod sockfs;
+pub mod syscalls;
 pub mod tmpfs;
 
 pub use dentry::{Dentry, DentryRef};

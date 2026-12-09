@@ -145,7 +145,7 @@ fn per_frame_metadata_tracks_references() {
 
 #[test_case]
 fn meminfo_reports_the_allocator() {
-    let text = alloc::string::String::from_utf8(rust_os::fs::proc_meminfo()).unwrap();
+    let text = alloc::string::String::from_utf8(rust_os::vfs::procfs::meminfo()).unwrap();
     let field = |name: &str| -> u64 {
         let line = text.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("no {} in {}", name, text));
         line.split_whitespace().nth(1).unwrap().parse().unwrap()

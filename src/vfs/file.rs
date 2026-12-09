@@ -185,15 +185,23 @@ pub fn write_locked(inode: &InodeRef, m: &pagecache::AddressSpace, start: u64, d
         let p = start + done as u64;
         let (idx, off) = (p / PAGE as u64, (p % PAGE as u64) as usize);
         let len = (PAGE - off).min(data.len() - done);
-        if let Err(e) = m.ops.prepare_write(p, len as u64) { err = Some(e); break; }
         let size = inode.size();
         let beyond = idx * PAGE as u64 >= size;
         let pg = match m.grab_for_write(idx, off, off + len, beyond) {
             Ok(pg) => pg,
             Err(e) => { err = Some(e); break; }
         };
+        let fresh = match m.ops.prepare_write(p, len as u64) {
+            Ok(mask) => mask,
+            Err(e) => { pg.page().unlock(); err = Some(e); break; }
+        };
+        if fresh != 0 && !pg.page().test(crate::page::PG_UPTODATE) {
+            // Only part of the page was going to be written: the rest of a new block
+            // must be zeros, not whatever the frame held.
+            pg.bytes().fill(0);
+        }
         pg.bytes()[off..off + len].copy_from_slice(&data[done..done + len]);
-        m.set_dirty(&pg, page::sectors_for(off, off + len));
+        m.set_dirty(&pg, page::sectors_for(off, off + len) | fresh);
         pg.page().unlock();
         done += len;
         let end = start + done as u64;

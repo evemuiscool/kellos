@@ -1,0 +1,52 @@
+//! devfs: /dev is a tmpfs instance filled with device nodes at boot. The nodes open
+//! through the character-device registry (chrdev.rs) and the block devices (bdev.rs),
+//! like nodes made with mknod anywhere else.
+use super::chrdev::{MEM_MAJOR, TTYAUX_MAJOR, TTY_MAJOR};
+use super::mount::{self, Path};
+use super::{makedev, namei, tmpfs, InodeRef, Result, S_IFBLK, S_IFCHR};
+use crate::sync::SpinLockNoIrq;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+static ROOT: SpinLockNoIrq<Option<InodeRef>> = SpinLockNoIrq::new(None);
+static BLOCK_NODES: SpinLockNoIrq<Vec<String>> = SpinLockNoIrq::new(Vec::new());
+
+/// Make the /dev tmpfs, populate it and mount it on `target`.
+pub fn mount_on(target: &Path) -> Result<()> {
+    let (sb, root) = tmpfs::new_instance("devtmpfs", 0, 0o755);
+    for (name, mode, major, minor) in [
+        ("null", 0o666, MEM_MAJOR, 3), ("zero", 0o666, MEM_MAJOR, 5), ("full", 0o666, MEM_MAJOR, 7),
+        ("random", 0o666, MEM_MAJOR, 8), ("urandom", 0o666, MEM_MAJOR, 9), ("kmsg", 0o644, MEM_MAJOR, 11),
+        ("tty", 0o666, TTYAUX_MAJOR, 0), ("console", 0o600, TTYAUX_MAJOR, 1), ("tty0", 0o620, TTY_MAJOR, 0),
+    ] {
+        tmpfs::add_node(&root, name, S_IFCHR | mode, makedev(major, minor));
+    }
+    // The caller's own descriptors (bash's <(cmd) passes /dev/fd/63).
+    tmpfs::add_symlink(&root, "fd", "/proc/self/fd");
+    tmpfs::add_symlink(&root, "stdin", "/proc/self/fd/0");
+    tmpfs::add_symlink(&root, "stdout", "/proc/self/fd/1");
+    tmpfs::add_symlink(&root, "stderr", "/proc/self/fd/2");
+    tmpfs::add_dir(&root, "shm", 0o1777);
+    *ROOT.lock() = Some(root.clone());
+    mount::mount_sb(sb, root, target, 0)?;
+    add_block_devices();
+    Ok(())
+}
+
+/// Nodes for block devices registered since (called after probing disks).
+pub fn add_block_devices() {
+    let Some(root) = ROOT.lock().clone() else { return };
+    for (i, d) in crate::block::devices().iter().enumerate() {
+        let name = d.name();
+        if name.contains('/') || BLOCK_NODES.lock().contains(&name) { continue; }
+        let mode = S_IFBLK | if d.read_only() { 0o440 } else { 0o660 };
+        if root.ops.lookup(&root, &name).ok().flatten().is_none() {
+            tmpfs::add_node(&root, &name, mode, super::bdev::devno(i));
+        }
+        BLOCK_NODES.lock().push(name);
+    }
+    // Names may have been looked up (negatively) before the nodes existed.
+    if let Some(p) = namei::lookup_path(&mount::root_path(), &mount::root_path(), "/dev", namei::FOLLOW).ok() {
+        super::dentry::purge_sb(&p.mnt.sb);
+    }
+}

@@ -13,14 +13,14 @@ use alloc::vec::Vec;
 use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use rust_os::process::{self, exited};
-use rust_os::{allocator, frame, fs, programs, serial_println, tty};
+use rust_os::{allocator, frame, vfs, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
-    fs::init(programs::PROGRAMS);
+    vfs::rootfs::init(programs::PROGRAMS);
     process::init();
     rust_os::task::keyboard::init();
     test_main();

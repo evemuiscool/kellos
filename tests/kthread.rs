@@ -23,7 +23,7 @@ entry_point!(main, config = &BOOTLOADER_CONFIG);
 fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
-    rust_os::fs::init(rust_os::programs::PROGRAMS);
+    rust_os::vfs::rootfs::init(rust_os::programs::PROGRAMS);
     process::init();
     test_main();
     rust_os::hlt_loop();
@@ -80,9 +80,10 @@ fn kthreads_are_listed_and_ignore_signals() {
     assert!(info.kernel_thread);
     assert!(info.cmdline.is_empty(), "kernel threads have an empty cmdline (ps shows [name])");
     assert_eq!(info.name, "ktest-ps");
-    let f = rust_os::fs::open("/", &alloc::format!("/proc/{}/stat", t.pid), 0).expect("no /proc/<pid>/stat");
+    let r = rust_os::vfs::mount::root_path();
+    let f = rust_os::vfs::namei::open(&r, &r, &alloc::format!("/proc/{}/stat", t.pid), 0, 0).expect("no /proc/<pid>/stat");
     let mut buf = [0u8; 512];
-    let n = f.lock().read(&mut buf).unwrap();
+    let n = f.read(&mut buf).unwrap();
     let stat = alloc::string::String::from_utf8_lossy(&buf[..n]).into_owned();
     assert!(stat.contains("(ktest-ps)"), "{}", stat);
     let flags: u64 = stat.split(' ').nth(8).unwrap().parse().unwrap();

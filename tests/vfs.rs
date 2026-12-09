@@ -27,7 +27,6 @@ static HELLO: &[u8] = b"hello from the kernel image\n";
 fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
-    rust_os::fs::init(rust_os::programs::PROGRAMS);
     process::init();
     mount::register_fs(&TMPFS);
     let (sb, root) = tmpfs::new_instance("rootfs", 0, 0o755);

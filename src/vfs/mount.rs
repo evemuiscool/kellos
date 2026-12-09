@@ -49,6 +49,8 @@ pub trait FileSystem: Send + Sync {
     fn umount(&self, sb: &SuperBlock) -> Result<()> { Ok(()) }
     /// Switch between read-only and read-write.
     fn remount(&self, sb: &SuperBlock, flags: u64) -> Result<()> { Ok(()) }
+    /// For the filesystem to get its own type back.
+    fn as_any(&self) -> &dyn core::any::Any;
 }
 
 pub struct SuperBlock {
@@ -232,6 +234,15 @@ pub fn do_mount(source: &str, target: &Path, fstype: &str, flags: u64, data: &st
     attach(sb, d, target, flags)
 }
 
+/// Mount an existing superblock (made by the kernel itself, e.g. /disk at boot) on
+/// `target`.
+pub fn mount_sb(sb: Arc<SuperBlock>, root: InodeRef, target: &Path, flags: u64) -> Result<Arc<Mount>> {
+    let _ns = NAMESPACE.lock();
+    if !target.inode().is_dir() { return Err(ENOTDIR); }
+    let d = Dentry::new_root(&sb, root);
+    attach(sb, d, target, flags)
+}
+
 fn attach(sb: Arc<SuperBlock>, root: DentryRef, target: &Path, flags: u64) -> Result<Arc<Mount>> {
     if !target.dentry.is_hashed() && !target.dentry.is_root() { return Err(ENOENT); }
     let m = new_mount(sb, root, Some(target.mnt.clone()), Some(target.dentry.clone()), flags);
@@ -352,7 +363,10 @@ static DEFER_WORK: spin::Once<crate::workqueue::Work> = spin::Once::new();
 /// Run `work` (freeing an evicted inode's storage) now if we may sleep, else from a
 /// worker thread soon.
 pub fn run_or_defer(work: Box<dyn FnOnce() + Send>) {
-    if crate::process::can_sleep() { work(); return; }
+    // Under a spinlock (e.g. the last reference dropped under SCHED): defer. Otherwise
+    // run it now: a task can sleep, and before the scheduler starts, boot code runs
+    // alone and does its I/O synchronously anyway.
+    if !crate::sync::percpu::in_atomic() { work(); return; }
     DEFERRED.lock().push(work);
     let w = DEFER_WORK.call_once(|| crate::workqueue::Work::new("vfs-evict", run_deferred));
     w.queue();

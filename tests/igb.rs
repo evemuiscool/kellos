@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::process::{self};
-use rust_os::{entry_point, fs, net, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
+use rust_os::{entry_point, vfs, net, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
@@ -22,7 +22,7 @@ static mut DESC: Option<String> = None;
 fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
-    fs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     let d = net::init().expect("no network");
     serial_println!("[test] net: {}", d);
     unsafe { DESC = Some(d) };

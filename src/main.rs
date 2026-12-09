@@ -10,7 +10,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::task::keyboard;
 use rust_os::vga::{Color, WRITER};
-use rust_os::{allocator, fs, println, process, programs, serial_println, statusbar, tty};
+use rust_os::{allocator, vfs, println, process, programs, serial_println, statusbar, tty};
 use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
@@ -28,7 +28,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     let ram = rust_os::init_memory(boot_info); // heap, then ACPI + APIC + PCIe
 
-    fs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     keyboard::init(); // scancode queue, before any keyboard can deliver
     println!("usb: {}", rust_os::usb::init());
     match rust_os::ext2::init() {
