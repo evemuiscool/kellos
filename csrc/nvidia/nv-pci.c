@@ -9,9 +9,8 @@
  * decision, a minor number and /dev/nvidiaN.
  *
  * GPU initialisation proper (rm_init_adapter: GSP boot, memory, interrupts) is NOT
- * done here: on Linux it happens on the first open of /dev/nvidiaN (or at probe with
- * NVreg_GpuInitOnProbe), and that open path is the next piece to port. Opening a GPU
- * node still fails with ENODEV.
+ * done here: as on Linux (without NVreg_GpuInitOnProbe) it happens on the first open
+ * of /dev/nvidiaN, in nv-gpu.c.
  *
  * Also here: RM's PCI config-space access (os_pci_*, Linux's os-pci.c), adapter
  * lookup, the DMA address width, and the boot console's location.
@@ -37,6 +36,14 @@ nv_dev_t *nv_find_minor(NvU32 minor) {
     mutex_lock(&nv_devices_lock);
     nv_dev_t *d = nv_devices;
     while (d && d->minor_num != minor) d = d->next;
+    mutex_unlock(&nv_devices_lock);
+    return d;
+}
+
+nv_dev_t *nv_find_gpu_id(NvU32 gpu_id) {
+    mutex_lock(&nv_devices_lock);
+    nv_dev_t *d = nv_devices;
+    while (d && d->nv_state.gpu_id != gpu_id) d = d->next;
     mutex_unlock(&nv_devices_lock);
     return d;
 }
@@ -321,6 +328,8 @@ static int nv_pci_probe(struct pci_dev *pci_dev, const struct pci_device_id *id)
 
     /* Linux's nv_lock_init_locks. */
     sema_init(&d->ldata_lock, 1);
+    sema_init(&d->mmap_lock, 1);
+    d->irq = -1;
     atomic64_set(&d->usage_count, 0);
     if (!rm_init_event_locks(sp, nv)) goto err_free;
 

@@ -119,6 +119,10 @@ static int nvidia_init_module(void) {
     rc = nv_module_state_init(sp);
     if (rc < 0) goto fail_rm;
 
+    /* The driver-wide work queue (Linux's nv_kthread_q). */
+    rc = nvq_init(&nv_global_queue, "nv_queue");
+    if (rc < 0) goto fail_rm;
+
     /* Find the GPUs (nv-pci.c). Finding none is not an error: the control device
      * still works, as on Linux. */
     rc = nv_pci_register_driver();
@@ -135,6 +139,7 @@ static int nvidia_init_module(void) {
     return 0;
 
 fail_rm:
+    nvq_stop(&nv_global_queue);
     rm_shutdown_rm(sp);
 fail_caps:
     os_nv_cap_destroy_entry(nvidia_caps_root);

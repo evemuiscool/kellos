@@ -40,7 +40,7 @@ version check, the GPU list, an RM client (`NV01_ROOT_CLIENT`), the control call
 statuses, freeing, and cleanup on close. `nvctl` is built against NVIDIA's own ioctl
 headers, so struct layouts are theirs.
 
-## Status (610.43.02: 416 symbols needed, 345 provided)
+## Status (610.43.02: 416 symbols needed, 401 provided)
 
 | file | provides |
 |---|---|
@@ -62,9 +62,26 @@ since RM reports its status inside it. Not ported yet: deferred opens of GPU dev
 (Linux opens a GPU in a kthread when another open holds it) and the system
 power-management lock around each ioctl.
 
-The other 71 symbols, by what they need:
+**GPU bring-up** (written, not yet run on the GPU): the first open of `/dev/nvidiaN`, or
+attaching the GPU to a control file (`NV_ESC_ATTACH_GPUS_TO_FD`), runs `nv-gpu.c`'s
+port of Linux's `nv_start_device`: MSI (INTx fallback) with `rm_isr` as the handler,
+kernel threads for the two bottom halves and the GPU's work queue, then
+`rm_init_adapter` (GSP boot on Turing). The last close runs `nv_stop_device`. Each step
+is logged with its duration (on bare metal: to the USB stick). `nvctl` then allocates
+`NV01_DEVICE_0` + `NV20_SUBDEVICE_0` and prints the GPU's name and memory size.
 
-| group | count | plan |
-|---|---|---|
-| **GPU bring-up**: `os_pci_*`, `nv_alloc_pages`/kernel mappings, DMA mapping (`nv_dma_*`), firmware loading (`nv_get_firmware`), work queues, RC/nano timers, console access, screen info | ~50 | next: the PCI probe path (`nv_pci_probe` → `rm_init_private_state` → `rm_init_adapter`), testable only on the RTX 2080 Ti on bare metal |
-| **User memory**: mmap of GPU/system memory (`nv_alloc_user_mapping`, `os_match_mmap_offset`, mapping revocation), `pin_user_pages` (`os_lock_user_pages`), registered user/physical pages and sg tables, temporary files | ~20 | when a client maps memory; needs GPU memory or `nv_alloc_pages` first |
+| file | provides |
+|---|---|
+| `nv-gpu.c` | GPU start/stop, interrupt top half, bottom halves, user-mapping revocation state, `nv_match_gpu_os_info` |
+| `nv-vm.c` | `nv_alloc_pages` (contiguous or in `page_size` chunks, zeroed; non-WB types switch the physical-map alias to UC as Linux's `set_memory_uc`), kernel mappings (`vmap`), DMA mapping (no IOMMU: device address = physical, checked against the DMA mask), `nv_get_firmware` (`request_firmware`: `/lib/firmware`, then `/disk/lib/firmware`) |
+| `nv-queue.c` | kernel-thread queues (Linux's `nv_kthread_q`), `os_queue_work_item`/flush, the 1 s RC timer, nano timers |
+| `nv-selftest.c` | `rk_nv_glue_selftest`, run by `tests/nvidia.rs`: allocations of every kind, mappings across pages, DMA limits, queues, firmware errors |
+
+The firmware must be on the machine: `tools/mkusb.sh` (with `RUSTOS_NVIDIA` set) writes
+`target/nvidia/{gsp,ucodes}_*.bin` into the ramdisk under
+`/lib/firmware/nvidia/<version>/`.
+
+The 15 symbols left are all **user memory**: mmap of GPU/system memory
+(`nv_alloc_user_mapping`, `os_match_mmap_offset`, mapping contexts), `pin_user_pages`
+(`os_lock_user_pages`), registered user/physical pages and sg tables. They come next,
+when a client maps memory.

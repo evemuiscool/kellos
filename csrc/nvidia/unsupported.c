@@ -268,3 +268,12 @@ NV_STATUS NV_API_CALL nv_indicate_idle(nv_state_t *nv) { return NV_ERR_NOT_SUPPO
 NV_STATUS NV_API_CALL nv_indicate_not_idle(nv_state_t *nv) { return NV_ERR_NOT_SUPPORTED; }
 void NV_API_CALL nv_idle_holdoff(nv_state_t *nv) {}
 void NV_API_CALL nv_audio_dynamic_power(nv_state_t *nv) {}
+
+/* ---------------- temporary files ----------------
+ * RM saves video memory to an unlinked temporary file across suspend
+ * (NVreg_TemporaryFilePath). No suspend here, so no file: RM's callers handle the
+ * error. The other three are only reached with a file. */
+NV_STATUS NV_API_CALL os_open_temporary_file(void **ppFile) { return NV_ERR_NOT_SUPPORTED; }
+void NV_API_CALL os_close_file(void *pFile) {}
+NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) { return NV_ERR_NOT_SUPPORTED; }
+NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) { return NV_ERR_NOT_SUPPORTED; }

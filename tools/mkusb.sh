@@ -10,6 +10,9 @@
 #
 #   tools/mkusb.sh [--netconsole IP:PORT] [--release]
 #
+# With RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o in the environment the kernel has
+# the NVIDIA driver, and the ramdisk gets its GSP firmware under /lib/firmware.
+#
 # --netconsole writes /etc/netconsole.conf into the ramdisk copy (disk.img itself is
 # not touched), so the kernel log goes out as UDP once DHCP is up. On the receiving
 # machine: `nc -klu PORT` (or socat -u UDP-RECV:PORT -).
@@ -52,6 +55,39 @@ if [ -n "$netconsole" ]; then
   debugfs -w -R "write $out/netconsole.conf /etc/netconsole.conf" "$out/ramdisk.img" >/dev/null 2>&1
   e2fsck -fn "$out/ramdisk.img" >/dev/null 2>&1 || { echo "mkusb: ramdisk fails fsck after writing netconsole.conf" >&2; exit 1; }
   echo "netconsole: $netconsole (in /etc/netconsole.conf on the ramdisk)"
+fi
+
+# NVIDIA's GSP firmware, for a kernel built with RUSTOS_NVIDIA: rm_init_adapter asks for
+# nvidia/<version>/gsp_*.bin, looked up in /lib/firmware then /disk/lib/firmware (this
+# ramdisk). Copied from target/nvidia (tools/build-nvidia.sh).
+if [ -n "${RUSTOS_NVIDIA:-}" ]; then
+  ver="$(cat "$ROOT/target/nvidia/VERSION")"
+  fwdir="/lib/firmware/nvidia/$ver"
+  # One level at a time, each only if missing: debugfs mkdir needs the parent, and
+  # never mkdir an existing directory (it has corrupted ext2 here before).
+  d=""
+  for part in lib firmware nvidia "$ver"; do
+    d="$d/$part"
+    if ! debugfs -R "stat $d" "$out/ramdisk.img" 2>/dev/null | grep -q "Type: directory"; then
+      debugfs -w -R "mkdir $d" "$out/ramdisk.img" >/dev/null 2>&1
+    fi
+  done
+  shopt -s nullglob
+  fws=("$ROOT"/target/nvidia/gsp_*.bin "$ROOT"/target/nvidia/ucodes_*.bin)
+  shopt -u nullglob
+  [ ${#fws[@]} -gt 0 ] || { echo "mkusb: no firmware in target/nvidia (run tools/build-nvidia.sh)" >&2; exit 1; }
+  for fw in "${fws[@]}"; do
+    debugfs -w -R "rm $fwdir/$(basename "$fw")" "$out/ramdisk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $fw $fwdir/$(basename "$fw")" "$out/ramdisk.img" >/dev/null 2>&1
+  done
+  e2fsck -fn "$out/ramdisk.img" >/dev/null 2>&1 || { echo "mkusb: ramdisk fails fsck after writing firmware" >&2; exit 1; }
+  # Check the bytes made it.
+  for fw in "${fws[@]}"; do
+    debugfs -R "dump $fwdir/$(basename "$fw") $out/fwcheck.bin" "$out/ramdisk.img" >/dev/null 2>&1
+    cmp -s "$fw" "$out/fwcheck.bin" || { echo "mkusb: $(basename "$fw") did not copy into the ramdisk" >&2; exit 1; }
+  done
+  rm -f "$out/fwcheck.bin"
+  echo "firmware: ${fws[*]##*/} in /disk$fwdir on the ramdisk"
 fi
 
 # Built from outside the kernel tree (see tools/runner.sh).

@@ -22,6 +22,42 @@ struct nv_dma_device {
     NvU64 addressable_limit;      /* nv_set_dma_address_size */
 };
 
+/* ---------------- kernel-thread queues (nv-queue.c) ---------------- */
+
+/* Linux's nv_kthread_q: one kernel thread running queued items in order. Items may
+ * sleep; scheduling works from any context, IRQ handlers included. */
+typedef struct nvq_item {
+    struct nvq_item *next;
+    void (*fn)(void *arg);
+    void *arg;
+    NvBool queued;               /* on the list (a queued item isn't queued twice) */
+} nvq_item_t;
+
+/* RM's opaque struct os_work_queue is one of these (nv->queue). */
+struct os_work_queue {
+    spinlock_t lock;
+    nvq_item_t *head, *tail;
+    wait_queue_head_t wq;        /* the thread waits here for items */
+    wait_queue_head_t done_wq;   /* flushers wait here */
+    u64 queued, done;            /* items queued / finished so far */
+    struct task_struct *thread;
+    NvBool unload_flush;         /* os_is_queue_flush_ongoing */
+};
+
+static inline void nvq_item_init(nvq_item_t *it, void (*fn)(void *), void *arg) {
+    it->next = NULL;
+    it->fn = fn;
+    it->arg = arg;
+    it->queued = NV_FALSE;
+}
+int nvq_init(struct os_work_queue *q, const char *name);  /* starts the thread */
+void nvq_stop(struct os_work_queue *q);                   /* flush, then stop; no-op if not started */
+NvBool nvq_schedule(struct os_work_queue *q, nvq_item_t *it);
+void nvq_flush(struct os_work_queue *q);                  /* everything queued so far has run */
+
+/* The driver-wide queue (Linux's nv_kthread_q), for os_queue_work_item(NULL, ...). */
+extern struct os_work_queue nv_global_queue;
+
 /* Linux's nv_linux_state_t, cut down to what the glue uses: one per device node
  * (the control device, and each GPU probed in nv-pci.c). nv_state.os_state points
  * back here. */
@@ -35,6 +71,18 @@ typedef struct nv_dev {
     struct pci_dev *pci_dev;
     nv_dma_device_t dma_dev;
     struct nv_dev *next;          /* nv_devices list (nv-pci.c) */
+    /* GPU bring-up (nv-gpu.c), set up by nv_start_device: */
+    int irq;                      /* vector from pci_irq_vector, or -1 */
+    struct os_work_queue bh_queue;          /* rm_isr_bh (Linux: the threaded IRQ handler) */
+    struct os_work_queue bh_unlocked_queue; /* rm_isr_bh_unlocked (Linux: bottom_half_q) */
+    struct os_work_queue queue;             /* nv->queue: os_queue_work_item for this GPU */
+    nvq_item_t bh_item, bh_unlocked_item;
+    void *isr_bh_unlocked_mutex;
+    struct timer_list rc_timer;   /* nv_start_rc_timer: rm_run_rc_callback every second */
+    /* User-mapping revocation state (nv_acquire_mmap_lock and friends). No mappings
+     * of GPU memory exist yet, so this is bookkeeping only. */
+    struct semaphore mmap_lock;
+    NvBool all_mappings_revoked, safe_to_mmap;
 } nv_dev_t;
 
 static inline nv_dev_t *nv_dev_of(nv_state_t *nv) { return (nv_dev_t *)nv->os_state; }
@@ -73,6 +121,19 @@ extern struct mutex nv_devices_lock;
 extern NvU32 num_nv_devices;
 int nv_pci_register_driver(void);
 nv_dev_t *nv_find_minor(NvU32 minor);
+nv_dev_t *nv_find_gpu_id(NvU32 gpu_id);   /* RM's GPU ID (nv_state_t.gpu_id) */
+
+/* GPU bring-up and teardown (nv-gpu.c): Linux's nv_open_device/nv_close_device, with
+ * the device's ldata_lock held. */
+int nv_open_gpu(nv_dev_t *d);
+void nv_close_gpu(nv_dev_t *d);
+
+/* Linux's nv_check_gpu_state: BOOT_0 reads all-ones once the GPU fell off the bus. */
+static inline NV_STATUS nv_check_gpu_state(nv_state_t *nv) {
+    volatile NvU32 *regs = (volatile NvU32 *)nv->regs->map;
+    if (regs && *regs == 0xffffffffu) return NV_ERR_GPU_IS_LOST;
+    return NV_OK;
+}
 
 /* RM's log output (nv.c): line-buffered, since RM builds lines out of several calls. */
 int nv_vlog(NvU32 debuglevel, const char *fmt, va_list ap);

@@ -41,6 +41,7 @@ mod nv {
 
     extern "C" {
         pub static rk_nv_rm_state: i32;
+        pub fn rk_nv_glue_selftest() -> i32;
     }
 
     pub const VERSION: &str = env!("RUSTOS_NVIDIA_VERSION");
@@ -105,6 +106,23 @@ fn nvidiactl_repeated_opens_do_not_leak() {
         for _ in 0..5 { nv::nvctl(); }
         let after = rust_os::frame::free_frames();
         assert!(after + 64 >= frames, "5 runs of nvctl leaked {} frames", frames - after);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
+}
+
+/// The glue GPU bring-up runs on, without a GPU: RM's system memory (chunked and
+/// contiguous, every cache type, kernel mappings across pages), DMA limits, the
+/// kernel-thread queues, firmware lookup errors. Twice, to see it leaks nothing.
+#[test_case]
+fn glue_selftest() {
+    #[cfg(rustos_nvidia)]
+    {
+        assert_eq!(unsafe { nv::rk_nv_glue_selftest() }, 0, "C self-test failed (see log)");
+        let frames = rust_os::frame::free_frames();
+        assert_eq!(unsafe { nv::rk_nv_glue_selftest() }, 0, "C self-test failed on the second run");
+        let after = rust_os::frame::free_frames();
+        assert!(after + 8 >= frames, "self-test leaked {} frames", frames - after);
     }
     #[cfg(not(rustos_nvidia))]
     skipped();

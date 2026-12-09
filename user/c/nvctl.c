@@ -16,6 +16,10 @@
 #include "class/cl0000.h"
 #include "ctrl/ctrl0000/ctrl0000system.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
+#include "class/cl0080.h"
+#include "class/cl2080.h"
+#include "ctrl/ctrl2080/ctrl2080gpu.h"
+#include "ctrl/ctrl2080/ctrl2080fb.h"
 
 #define NV_IOCTL(nr, T) _IOWR_NV(NV_IOCTL_MAGIC, nr, sizeof(T))
 #define _IOWR_NV(type, nr, size) ((3UL << 30) | ((unsigned long)(size) << 16) | ((unsigned long)(type) << 8) | (nr))
@@ -48,6 +52,82 @@ static long rm_control(int fd, NvHandle client, NvHandle object, NvU32 cmd, void
     long r = ioctl(fd, NV_IOCTL(NV_ESC_RM_CONTROL, NVOS54_PARAMETERS), &p);
     *st = p.status;
     return r;
+}
+
+static long rm_alloc(int fd, NvHandle root, NvHandle parent, NvHandle handle, NvU32 cls, void *params, NvU32 *st) {
+    NVOS21_PARAMETERS a = { .hRoot = root, .hObjectParent = parent, .hObjectNew = handle, .hClass = cls,
+                            .pAllocParms = (NvP64)(unsigned long)params };
+    long r = ioctl(fd, NV_IOCTL(NV_ESC_RM_ALLOC, NVOS21_PARAMETERS), &a);
+    *st = a.status;
+    return r;
+}
+
+/* Bring up GPU `minor` and ask it for its name and memory size, as a CUDA or GL
+ * driver starts: open /dev/nvidiaN (the kernel runs rm_init_adapter on the first
+ * open: GSP boot, memory, engines), then on the control device a client, the GPU's
+ * device and subdevice objects, and two control calls on the subdevice. */
+static void gpu_test(unsigned minor) {
+    char path[] = "/dev/nvidia\0\0\0";
+    if (minor >= 100) { path[11] = '0' + minor / 100; path[12] = '0' + minor / 10 % 10; path[13] = '0' + minor % 10; }
+    else if (minor >= 10) { path[11] = '0' + minor / 10; path[12] = '0' + minor % 10; }
+    else path[11] = '0' + minor;
+
+    print("nvctl: opening ");
+    print(path);
+    print(" (GPU bring-up)...\n");
+    int gfd = open(path, O_RDWR, 0);
+    if (gfd < 0) { fail("open GPU (see the kernel log for rm_init_adapter)", gfd); return; }
+    print("nvctl: GPU initialised\n");
+
+    int fd = open("/dev/nvidiactl", O_RDWR, 0);
+    if (fd < 0) { fail("open /dev/nvidiactl", fd); close(gfd); return; }
+    NvU32 st;
+    NvHandle client = 0;
+    {
+        NVOS21_PARAMETERS a = { .hClass = NV01_ROOT_CLIENT };
+        long r = ioctl(fd, NV_IOCTL(NV_ESC_RM_ALLOC, NVOS21_PARAMETERS), &a);
+        if (r != 0 || a.status != NV_OK) { fail("alloc client", a.status); goto out; }
+        client = a.hObjectNew;
+    }
+
+    static NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids;
+    long r = rm_control(fd, client, client, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, &ids, sizeof ids, &st);
+    if (r != 0 || st != NV_OK || ids.gpuIds[0] == NV0000_CTRL_GPU_INVALID_ID) { fail("GPU_GET_ATTACHED_IDS", st); goto out; }
+
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS info = { .gpuId = ids.gpuIds[0] };
+    r = rm_control(fd, client, client, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &info, sizeof info, &st);
+    if (r != 0 || st != NV_OK) { fail("GPU_GET_ID_INFO_V2", st); goto out; }
+
+    const NvHandle hDevice = 0xcaf00001, hSubdevice = 0xcaf00002;
+    NV0080_ALLOC_PARAMETERS dev = { .deviceId = info.deviceInstance };
+    r = rm_alloc(fd, client, client, hDevice, NV01_DEVICE_0, &dev, &st);
+    if (r != 0 || st != NV_OK) { fail("alloc NV01_DEVICE_0", st); goto out; }
+    NV2080_ALLOC_PARAMETERS sub = { .subDeviceId = 0 };
+    r = rm_alloc(fd, client, hDevice, hSubdevice, NV20_SUBDEVICE_0, &sub, &st);
+    if (r != 0 || st != NV_OK) { fail("alloc NV20_SUBDEVICE_0", st); goto out; }
+
+    static NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS name;
+    name.gpuNameStringFlags = NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII;
+    r = rm_control(fd, client, hSubdevice, NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &name, sizeof name, &st);
+    if (r != 0 || st != NV_OK) { fail("GPU_GET_NAME_STRING", st); goto out; }
+
+    static NV2080_CTRL_FB_GET_INFO_V2_PARAMS fb;
+    fb.fbInfoListSize = 1;
+    fb.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE;
+    r = rm_control(fd, client, hSubdevice, NV2080_CTRL_CMD_FB_GET_INFO_V2, &fb, sizeof fb, &st);
+    if (r != 0 || st != NV_OK) { fail("FB_GET_INFO_V2", st); goto out; }
+
+    print("nvctl: GPU ");
+    print_num(minor);
+    print(": ");
+    print((const char *)name.gpuNameString.ascii);
+    print(", ");
+    print_num((long)(fb.fbInfoList[0].data >> 10)); /* KiB -> MiB */
+    print(" MiB video memory\n");
+
+out:
+    close(fd); /* frees the client and its objects */
+    close(gfd); /* last close: the GPU is shut down again */
 }
 
 int main(int argc, char **argv) {
@@ -155,6 +235,9 @@ int main(int argc, char **argv) {
         print_num((long)(cards[i].fb_size >> 20));
         print(" MiB)\n");
     }
+    /* Then bring each GPU up (bare metal only: QEMU has none). */
+    for (int i = 0; i < 32; i++)
+        if (cards[i].valid) gpu_test(cards[i].minor_number);
     if (failures) return 1;
     print("nvctl: ok\n");
     return 0;

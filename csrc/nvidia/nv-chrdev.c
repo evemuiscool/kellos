@@ -2,9 +2,9 @@
  *
  * /dev/nvidiactl (minor 255) is the control device: user space opens it first,
  * checks the driver version, and allocates its RM client on it. It needs no GPU.
- * /dev/nvidia0.. (minors 0..254) are the GPUs nv-pci.c probed. Opening one still fails
- * with ENODEV: that open is where Linux runs rm_init_adapter (GPU bring-up), not
- * ported yet.
+ * /dev/nvidia0.. (minors 0..254) are the GPUs nv-pci.c probed. The first open of one
+ * (or attaching it to a control file) brings the GPU up through nv-gpu.c, the last
+ * close shuts it down.
  *
  * The ioctl path follows Linux's nvidia_ioctl (kernel-open/nvidia/nv.c): copy the
  * argument in (directly, or through NV_ESC_IOCTL_XFER_CMD for ones larger than an
@@ -64,26 +64,47 @@ static void nv_free_file(nv_file_t *nvf) {
     kfree(nvf);
 }
 
+/* GPUs attached to a control file (NV_ESC_ATTACH_GPUS_TO_FD) are held open until it
+ * closes, as on Linux. Zero IDs are padding. */
+static void nv_detach_gpus(nv_file_t *nvf) {
+    for (size_t i = 0; i < nvf->num_attached_gpus; i++) {
+        NvU32 id = nvf->attached_gpus[i];
+        nv_dev_t *gpu = id ? nv_find_gpu_id(id) : NULL;
+        if (!gpu) continue;
+        down(&gpu->ldata_lock);
+        nv_close_gpu(gpu);
+        up(&gpu->ldata_lock);
+    }
+}
+
 static int nvidia_open(struct file *f) {
-    if (!nv_is_control_device(f)) {
-        nv_dev_t *gpu = nv_find_minor(iminor(f));
-        if (gpu)
-            printk(KERN_WARNING "NVRM: %s: opening a GPU (rm_init_adapter) is not implemented yet\n",
-                   pci_name(gpu->pci_dev));
+    nv_dev_t *dev;
+    if (nv_is_control_device(f)) {
+        dev = &nv_ctl_device;
+    } else if (!(dev = nv_find_minor(iminor(f)))) {
         return -ENODEV;
     }
 
     nv_file_t *nvf = nv_alloc_file(f);
     if (!nvf) return -ENOMEM;
-    nv_dev_t *dev = &nv_ctl_device;
     nv_state_t *nv = &dev->nv_state;
+    int rc = 0;
 
     down(&dev->ldata_lock);
     nvf->dev = dev;
-    if (atomic64_read(&dev->usage_count) == 0) nv->flags |= NV_FLAG_INITIALIZED | NV_FLAG_CONTROL;
-    atomic64_inc(&dev->usage_count);
+    if (dev == &nv_ctl_device) {
+        if (atomic64_read(&dev->usage_count) == 0) nv->flags |= NV_FLAG_INITIALIZED | NV_FLAG_CONTROL;
+        atomic64_inc(&dev->usage_count);
+    } else {
+        /* The first open of a GPU brings it up (nv-gpu.c): rm_init_adapter. */
+        rc = nv_open_gpu(dev);
+    }
     up(&dev->ldata_lock);
 
+    if (rc != 0) {
+        nv_free_file(nvf);
+        return rc;
+    }
     f->private_data = nvf;
     return 0;
 }
@@ -94,15 +115,22 @@ static int nvidia_release(struct file *f) {
     nv_state_t *nv = &dev->nv_state;
     nvidia_stack_t *sp = NULL;
 
-    down(&dev->ldata_lock);
-    if (atomic64_dec_and_test(&dev->usage_count)) nv->flags &= ~NV_FLAG_INITIALIZED;
-    up(&dev->ldata_lock);
-
     /* Frees the RM clients and events this file allocated. */
     rm_cleanup_file_private(sp, nv, &nvf->nvfp);
 
-    /* (Linux also frees system memory RM allocated through this file, nv_alloc_t's
-     * on its free list, and drops the GPUs it attached; neither exists yet.) */
+    nv_detach_gpus(nvf);
+
+    down(&dev->ldata_lock);
+    if (dev == &nv_ctl_device) {
+        if (atomic64_dec_and_test(&dev->usage_count)) nv->flags &= ~NV_FLAG_INITIALIZED;
+    } else {
+        /* The last close shuts the GPU down. */
+        nv_close_gpu(dev);
+    }
+    up(&dev->ldata_lock);
+
+    /* (Linux also frees system memory RM allocated through this file: nv_alloc_t's on
+     * its free list, from user mappings, which don't exist yet.) */
     f->private_data = NULL;
     nv_free_file(nvf);
     return 0;
@@ -280,19 +308,38 @@ static int nv_os_escape(nv_file_t *nvf, nv_state_t *nv, unsigned int arg_cmd, vo
         return rm_perform_version_check(sp, arg, arg_size) == NV_OK ? 0 : -EINVAL;
 
     case NV_ESC_ATTACH_GPUS_TO_FD: {
+        /* Linux's nvidia_dev_get for each GPU ID: opens it (bringing it up if this is
+         * the first user) and keeps it open until this file closes. */
         size_t n = arg_size / sizeof(NvU32);
         const NvU32 *ids = arg;
         if (!ctl || n == 0) return -EINVAL;
-        /* Zero entries are padding; any real GPU ID names a GPU we don't have. */
-        for (size_t i = 0; i < n; i++)
-            if (ids[i] != 0) return -EINVAL;
         down(&dev->ldata_lock);
-        int rc = 0;
-        if (nvf->num_attached_gpus != 0) rc = -EINVAL;
-        else if (!(nvf->attached_gpus = kmemdup(arg, arg_size, GFP_KERNEL))) rc = -ENOMEM;
-        else nvf->num_attached_gpus = n;
+        bool busy = nvf->num_attached_gpus != 0;
         up(&dev->ldata_lock);
-        return rc;
+        if (busy) return -EINVAL;
+        for (size_t i = 0; i < n; i++)
+            if (ids[i] != 0 && !nv_find_gpu_id(ids[i])) return -EINVAL;
+        NvU32 *copy = kmemdup(arg, arg_size, GFP_KERNEL);
+        if (!copy) return -ENOMEM;
+        for (size_t i = 0; i < n; i++) {
+            if (ids[i] == 0) continue;
+            nv_dev_t *gpu = nv_find_gpu_id(ids[i]);
+            down(&gpu->ldata_lock);
+            int rc = nv_open_gpu(gpu);
+            up(&gpu->ldata_lock);
+            if (rc != 0) {
+                /* Undo the ones opened so far. */
+                nv_file_t partial = { .attached_gpus = copy, .num_attached_gpus = i };
+                nv_detach_gpus(&partial);
+                kfree(copy);
+                return rc;
+            }
+        }
+        down(&dev->ldata_lock);
+        nvf->attached_gpus = copy;
+        nvf->num_attached_gpus = n;
+        up(&dev->ldata_lock);
+        return 0;
     }
 
     case NV_ESC_SYS_PARAMS: {
@@ -306,7 +353,7 @@ static int nv_os_escape(nv_file_t *nvf, nv_state_t *nv, unsigned int arg_cmd, vo
         return dev->numa_memblock_size == p->memblock_size ? 0 : -EBUSY;
     }
 
-    /* GPU-only escapes; we have no GPU devices. */
+    /* GPU-only escapes, not ported yet. */
     case NV_ESC_QUERY_DEVICE_INTR:
     case NV_ESC_NUMA_INFO:
     case NV_ESC_SET_NUMA_STATUS:
