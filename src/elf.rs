@@ -1,7 +1,11 @@
-//! Minimal ELF64 parser: just enough to load static x86_64 executables.
+//! Minimal ELF64 parser: just enough to load x86_64 executables (static, PIE and
+//! dynamically linked) and their program interpreter (the dynamic linker).
 use alloc::vec::Vec;
 
+pub const ET_EXEC: u16 = 2;
+pub const ET_DYN: u16 = 3;
 pub const PT_LOAD: u32 = 1;
+pub const PT_INTERP: u32 = 3;
 pub const PT_PHDR: u32 = 6;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
@@ -17,6 +21,8 @@ pub struct ProgramHeader {
 }
 
 pub struct Elf {
+    /// ET_EXEC (fixed addresses) or ET_DYN (position independent: loaded at a bias).
+    pub kind: u16,
     pub entry: u64,
     pub phoff: u64,
     pub phentsize: u16,
@@ -53,7 +59,8 @@ pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
     if d.len() < 64 { return Err("truncated ELF"); }
     if d[4] != 2 { return Err("not a 64-bit ELF"); }
     if d[5] != 1 { return Err("not little-endian"); }
-    if u16_at(d, 0x10)? != 2 { return Err("not a static executable (ET_EXEC); PIE/shared not supported"); }
+    let kind = u16_at(d, 0x10)?;
+    if kind != ET_EXEC && kind != ET_DYN { return Err("not an executable or shared object"); }
     if u16_at(d, 0x12)? != 0x3E { return Err("not an x86_64 binary"); }
 
     let entry = u64_at(d, 0x18)?;
@@ -73,7 +80,7 @@ pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
             filesz: u64_at(d, o + 0x20)?,
             memsz: u64_at(d, o + 0x28)?,
         };
-        if h.kind == PT_LOAD {
+        if h.kind == PT_LOAD || h.kind == PT_INTERP {
             if h.filesz > h.memsz { return Err("segment filesz > memsz"); }
             if h.offset.checked_add(h.filesz).is_none_or(|end| end > file_size) {
                 return Err("segment data outside file");
@@ -81,12 +88,26 @@ pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
         }
         headers.push(h);
     }
-    Ok(Elf { entry, phoff, phentsize, phnum, headers })
+    Ok(Elf { kind, entry, phoff, phentsize, phnum, headers })
 }
 
 impl Elf {
     pub fn loads(&self) -> impl Iterator<Item = &ProgramHeader> {
         self.headers.iter().filter(|h| h.kind == PT_LOAD)
+    }
+
+    pub fn is_dyn(&self) -> bool { self.kind == ET_DYN }
+
+    /// The PT_INTERP header (file offset and size of the interpreter's path), if any.
+    pub fn interp(&self) -> Option<&ProgramHeader> {
+        self.headers.iter().find(|h| h.kind == PT_INTERP)
+    }
+
+    /// The page-aligned address range the PT_LOAD segments span (before any bias).
+    pub fn span(&self) -> Option<(u64, u64)> {
+        let lo = self.loads().filter(|h| h.memsz > 0).map(|h| h.vaddr & !0xFFF).min()?;
+        let hi = self.loads().filter(|h| h.memsz > 0).map(|h| h.vaddr.saturating_add(h.memsz)).max()?;
+        Some((lo, hi.checked_add(0xFFF)? & !0xFFF))
     }
 
     /// Where the program headers end up in memory (for the AT_PHDR aux vector entry).

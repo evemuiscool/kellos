@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Install the host's glibc (Debian layout) onto an ext2 image (default disk.img), with
+# the glibc test programs from user/glibc/ and any host programs named on the command
+# line, plus every shared library they need (found with the host's ldd). In rust-os:
+#   /lib64/ld-linux-x86-64.so.2     -> /disk/lib64/        (glibc's dynamic linker)
+#   /lib/x86_64-linux-gnu/*.so*     -> /disk/lib/x86_64-linux-gnu/
+#   /disk/bin/ghello, gxx, <programs>                     (on PATH)
+#
+#   tools/install-glibc.sh [image] [host-program...]      e.g. /usr/bin/ls /usr/bin/stat
+#
+# Re-running replaces those files and leaves everything else on the disk alone.
+set -euo pipefail
+export PATH="$PATH:/sbin:/usr/sbin"
+root=$(cd "$(dirname "$0")/.." && pwd)
+img=${1:-$root/disk.img}
+shift || true
+[ -f "$img" ] || bash "$root/tools/mkdisk.sh" "$img"
+ld=/lib64/ld-linux-x86-64.so.2
+libdir=/lib/x86_64-linux-gnu
+[ -e "$ld" ] && [ -d "$libdir" ] || { echo "install-glibc: needs a Debian/Ubuntu-style x86_64 glibc host" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -o "$tmp/ghello" "$root/user/glibc/ghello.c" -lm
+g++ -O2 -Wall -std=c++17 -o "$tmp/gxx" "$root/user/glibc/gxx.cc"
+progs=("$tmp/ghello" "$tmp/gxx" "$@")
+
+# Libraries: everything the programs need, plus libm (ghello dlopens it).
+declare -A libs=(["$libdir/libm.so.6"]=1)
+for p in "${progs[@]}"; do
+    while read -r path; do libs["$path"]=1; done < <(ldd "$p" | awk '/=> \// { print $3 }')
+done
+
+exists() { debugfs -R "stat $1" "$img" 2>/dev/null | grep -q "^Inode:"; }
+size=0
+for f in "${progs[@]}" "${!libs[@]}" "$ld"; do size=$((size + $(stat -L -c %s "$f"))); done
+free=$(( $(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Free blocks/ { print $2 }') * $(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Block size/ { print $2 }') ))
+if [ "$free" -lt $((size + 8 * 1024 * 1024)) ]; then
+    e2fsck -fy "$img" >/dev/null || true
+    new=$(( $(stat -c %s "$img") + size + 32 * 1024 * 1024 ))
+    truncate -s $new "$img"
+    resize2fs -f "$img" >/dev/null 2>&1
+    echo "grew $img to $((new >> 20)) MiB"
+fi
+
+# NB: debugfs's mkdir on an existing directory corrupts the filesystem, so check first.
+for d in bin lib lib64 lib/x86_64-linux-gnu; do
+    exists "$d" || debugfs -w -R "mkdir $d" "$img" >/dev/null 2>&1
+done
+cmds=$tmp/cmds
+: > "$cmds"
+put() { # host-file disk-path mode
+    exists "$2" && echo "rm $2" >> "$cmds"
+    echo "write $1 $2" >> "$cmds"
+    echo "sif $2 mode $3" >> "$cmds"
+}
+put "$(readlink -f "$ld")" lib64/ld-linux-x86-64.so.2 0100755
+for l in "${!libs[@]}"; do put "$(readlink -f "$l")" "lib/x86_64-linux-gnu/$(basename "$l")" 0100644; done
+for p in "${progs[@]}"; do put "$(readlink -f "$p")" "bin/$(basename "$p")" 0100755; done
+debugfs -w -f "$cmds" "$img" >/dev/null 2>&1
+e2fsck -fn "$img" >/dev/null 2>&1 || { echo "filesystem check failed on $img" >&2; exit 1; }
+echo "installed glibc ($(ldd --version | head -1 | awk '{ print $NF }')), ${#libs[@]} libraries and ${#progs[@]} programs into $img"

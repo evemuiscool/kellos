@@ -1,5 +1,6 @@
 //! The namespace at boot: a tmpfs root holding /bin, /usr/bin (the programs built
-//! into the kernel image, served from it without copies) and /etc, with tmpfs on
+//! into the kernel image, served from it without copies), /lib and /usr/lib (shared
+//! libraries, likewise) and /etc, with tmpfs on
 //! /tmp, procfs on /proc and devfs on /dev. The data disk is mounted on /disk by
 //! `ext2::init`.
 use super::{devfs, mount, namei, procfs, tmpfs};
@@ -80,6 +81,19 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
     for d in ["tmp", "home", "root", "disk", "proc", "dev", "mnt"] {
         tmpfs::add_dir(&r, d, if d == "tmp" { 0o1777 } else { 0o755 });
     }
+    // Shared libraries (musl's dynamic linker in /lib) and dynamically linked programs.
+    for (path, mode, data) in crate::programs::ROOT_FILES {
+        let mut parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        let Some(name) = parts.pop() else { continue };
+        let dir = parts.iter().fold(r.clone(), |d, c| tmpfs::add_dir(&d, c, 0o755));
+        tmpfs::add_static(&dir, name, *mode, data);
+    }
+    // glibc programs, with glibc itself installed on the data disk by
+    // tools/install-glibc.sh: its dynamic linker is /lib64/ld-linux-x86-64.so.2 and its
+    // libraries are in /lib/x86_64-linux-gnu, as on Debian.
+    tmpfs::add_symlink(&r, "lib64", "/disk/lib64");
+    let lib = tmpfs::add_dir(&r, "lib", 0o755);
+    tmpfs::add_symlink(&lib, "x86_64-linux-gnu", "/disk/lib/x86_64-linux-gnu");
     mount::set_root(sb, r);
 
     let root = mount::root_path();

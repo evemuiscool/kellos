@@ -107,6 +107,9 @@ pub mod nr {
     pub const WAITID: u64 = 247;
     pub const MEMBARRIER: u64 = 324;
     pub const RSEQ: u64 = 334;
+    pub const SETXATTR: u64 = 188; // ..= 199: setxattr, lsetxattr, fsetxattr, getxattr, lgetxattr,
+    pub const REMOVEXATTR_LAST: u64 = 199; // fgetxattr, listxattr, llistxattr, flistxattr, removexattr...
+    pub const FADVISE64: u64 = 221;
     pub const SET_ROBUST_LIST: u64 = 273;
     pub const FUTEX: u64 = 202;
     pub const GETDENTS: u64 = 78;
@@ -256,6 +259,8 @@ pub mod errno {
     pub const EFBIG: i64 = 27;
     pub const EMLINK: i64 = 31;
     pub const EOVERFLOW: i64 = 75;
+    pub const ELIBBAD: i64 = 80;
+    pub const ENODATA: i64 = 61;
     pub const ENOKEY: i64 = 126;
     /// Kernel-internal (never seen by user space): a sleep was interrupted by a signal
     /// with a handler. Restart the call after the handler if it has SA_RESTART, else EINTR.
@@ -346,6 +351,13 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER | nr::SET_ROBUST_LIST => Ok(0),
         nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
         nr::RSEQ | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
+        // No extended attributes on any filesystem: reads find none, writes aren't supported.
+        n @ nr::SETXATTR..=nr::REMOVEXATTR_LAST => match n {
+            191..=193 => Err(ENODATA), // getxattr, lgetxattr, fgetxattr
+            194..=196 => Ok(0),        // listxattr, llistxattr, flistxattr: none
+            _ => Err(EOPNOTSUPP),
+        },
+        nr::FADVISE64 => crate::vfs::syscalls::get_file(a0).map(|_| 0), // advice only
         nr::GETPRIORITY => Ok(20), // nice 0
         nr::GETRESUID | nr::GETRESGID => { write_user(a0, 0u32)?; write_user(a1, 0u32)?; write_user(a2, 0u32)?; Ok(0) }
         nr::GETGROUPS => Ok(0),

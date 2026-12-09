@@ -907,9 +907,9 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
     let tty = vfs::syscalls::open_console()?;
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     let envp: Vec<String> = DEFAULT_ENV.iter().map(|s| s.to_string()).collect();
-    let loaded = crate::mm::exec::load(&exe, &argv, &envp).map_err(|e| {
+    let loaded = crate::mm::exec::load(&exe, path, &argv, &envp).map_err(|e| {
         serial_println!("[proc] spawn {}: {}", path, e);
-        ENOEXEC
+        e.errno
     })?;
     drop(exe);
     let mut frame = SyscallFrame::default();
@@ -999,9 +999,9 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         new_argv.extend(argv.into_iter().skip(1));
         return execve_depth(frame, &interp, new_argv, envp, depth + 1);
     }
-    let loaded = crate::mm::exec::load(&exe, &argv, &envp).map_err(|e| {
+    let loaded = crate::mm::exec::load(&exe, path, &argv, &envp).map_err(|e| {
         serial_println!("[proc] execve {}: {}", path, e);
-        ENOEXEC
+        e.errno
     })?;
     drop(exe);
     let new_l4 = loaded.mm.l4;

@@ -23,7 +23,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Local APIC (timer = 100 Hz tick) + I/O APIC routing with MADT overrides; 8259 masked ✅
 - MSI / MSI-X with an IDT vector allocator ✅
 - Threads (`clone(CLONE_VM)`, futex) ❌
-- ELF static executables, mapped from the page cache (shared between processes) ✅
+- ELF executables, mapped from the page cache (shared between processes): static, PIE, and dynamically linked through their `PT_INTERP` dynamic linker ✅
+- Shared libraries: musl's `libc.so`/dynamic linker in `/lib`, `dlopen`; the host's glibc, libstdc++ and Debian binaries run too (`tools/install-glibc.sh`) ✅
 - Dynamic linking / shared libraries ❌
 - `#!` scripts ✅
 - Freestanding C in the kernel (`csrc/`): Linux-style C API (printk, kmalloc, spinlocks/mutexes/wait queues, timers, work, kthreads, PCI drivers, MSI/MSI-X, DMA, char devices with ioctl/mmap/poll), stack protector, ABI layout checked at boot, prebuilt objects via `RUSTOS_KC_OBJECTS`; reference C driver for QEMU's edu device. See [csrc/README.md](csrc/README.md) ✅
@@ -123,6 +124,8 @@ automatically; no `bootimage` needed.
 tools/build-busybox.sh      # BusyBox (static musl), embedded in the kernel
 tools/build-bash.sh         # GNU bash, embedded in the kernel
 tools/build-python.sh       # CPython + zlib, ncurses, SQLite
+tools/build-dynamic.sh      # musl libc.so (dynamic linker) + test libraries/programs, embedded
+tools/install-glibc.sh [img] [/usr/bin/prog...]   # host glibc (+ those programs) on disk.img
 tools/install-python.sh     # put Python on disk.img
 tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)

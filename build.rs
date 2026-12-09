@@ -52,6 +52,23 @@ fn main() {
         if !ok { println!("cargo:warning=could not install Python onto the test disk"); }
     }
 
+    // glibc and its test programs (tools/install-glibc.sh) go onto the test disk too, for
+    // tests/dynlink.rs: redone when the script or the programs change, or the disk does.
+    let glibc_inputs = [root.join("tools/install-glibc.sh"), user.join("glibc/ghello.c"), user.join("glibc/gxx.cc")];
+    for p in &glibc_inputs { println!("cargo:rerun-if-changed={}", p.display()); }
+    let stamp = root.join("target/test-disk.glibc");
+    let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let glibc_stale = match mtime(&stamp) {
+        Some(t) => glibc_inputs.iter().chain([&test_disk]).any(|p| mtime(p).is_some_and(|m| m > t)),
+        None => true,
+    };
+    if test_disk.exists() && glibc_stale && std::path::Path::new("/lib64/ld-linux-x86-64.so.2").exists() {
+        let ok = Command::new("bash").arg(root.join("tools/install-glibc.sh")).arg(&test_disk)
+            .args(["/usr/bin/ls", "/usr/bin/sort", "/usr/bin/stat"])
+            .status().map(|s| s.success()).unwrap_or(false);
+        if ok { let _ = fs::write(&stamp, b""); } else { println!("cargo:warning=could not install glibc onto the test disk"); }
+    }
+
     let mut names: Vec<String> = fs::read_dir(user.join("bin"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -84,8 +101,31 @@ fn main() {
         out += &format!("    (\"bash\", include_bytes!({:?})),\n", bash.display().to_string());
     }
     out += "];\n";
+    // Shared libraries and dynamically linked programs (tools/build-dynamic.sh): a tree
+    // that goes into the root filesystem as it is (lib/ld-musl-x86_64.so.1, usr/lib, ...).
+    let dynroot = user.join("prebuilt/dynroot");
+    println!("cargo:rerun-if-changed={}", dynroot.display());
+    out += "/// Extra files for the root filesystem: (absolute path, mode, contents).\npub static ROOT_FILES: &[(&str, u32, &[u8])] = &[\n";
+    let mut files = Vec::new();
+    collect_files(&dynroot, &mut files);
+    files.sort();
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+        let rel = f.strip_prefix(&dynroot).unwrap().display().to_string();
+        let exec = fs::metadata(f).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0).unwrap_or(false);
+        out += &format!("    (\"/{}\", {:#o}, include_bytes!({:?})),\n", rel, if exec { 0o755 } else { 0o644 }, f.display().to_string());
+    }
+    out += "];\n";
     out += &format!("/// BusyBox applets: each becomes /bin/<name> unless rust-os has its own program.\npub static BUSYBOX_APPLETS: &[&str] = &[{}];\n", applet_list);
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("programs.rs"), out).unwrap();
+}
+
+fn collect_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() { collect_files(&p, out) } else if p.is_file() { out.push(p) }
+    }
 }
 
 /// Kernel C (csrc/, see csrc/README.md): every .c in csrc/{lib,drivers,tests} plus the

@@ -3,7 +3,8 @@
 rust-os implements a subset of the **Linux x86_64 syscall ABI**: same numbers, same
 registers, same struct layouts (`stat`, `linux_dirent64`, `utsname`, `timespec`,
 `winsize`), same `-errno` returns and wait-status encoding. The programs in `user/` are
-ordinary static Linux executables and also run on real Linux.
+ordinary static Linux executables and also run on real Linux; dynamically linked
+programs (musl or glibc) run through their own dynamic linker.
 
 ABI: `syscall` instruction, number in `rax`, args in `rdi rsi rdx r10 r8 r9`,
 result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
@@ -13,7 +14,7 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 |---|------|-------|
 | 57, 58 | fork, vfork | copy-on-write: writable pages are shared read-only until either side writes (`Shared:` in /proc/meminfo) |
 | 56 | clone | fork-style only (`flags` = exit signal); threads → `-ENOSYS` |
-| 59 | execve | static ELF from the filesystem; closes `O_CLOEXEC` fds |
+| 59 | execve | ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
 | 62 | kill | pid >0, 0, -1, -pgid |
@@ -61,6 +62,8 @@ enforced: everyone is root.
 | 132, 235, 261, 280 | utime, utimes, futimesat, utimensat | `UTIME_NOW`, `UTIME_OMIT` |
 | 76, 77, 285 | truncate, ftruncate, fallocate | fallocate: mode 0 only (extends the file) |
 | 74, 75, 162, 306 | fsync, fdatasync, sync, syncfs | write back the page cache and filesystem metadata |
+| 188-199 | *xattr | no extended attributes: get → `-ENODATA`, list → empty, set/remove → `-EOPNOTSUPP` |
+| 221 | fadvise64 | accepted (checks the fd), no effect |
 | 137, 138 | statfs, fstatfs | |
 | 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
 | 22, 293 | pipe, pipe2 | |

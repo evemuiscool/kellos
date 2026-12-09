@@ -32,7 +32,7 @@ const MAP_KNOWN: u64 = MAP_TYPE | MAP_FIXED | MAP_ANONYMOUS | MAP_32BIT | MAP_GR
     | MAP_EXECUTABLE | MAP_LOCKED | MAP_NORESERVE | MAP_POPULATE | MAP_NONBLOCK | MAP_STACK | MAP_FIXED_NOREPLACE;
 
 /// Highest address mmap hands out (room is left for the stack to grow).
-const MMAP_TOP: u64 = STACK_TOP - STACK_GAP;
+pub const MMAP_TOP: u64 = STACK_TOP - STACK_GAP;
 
 fn prot_flags(prot: u64) -> u32 {
     let mut f = 0;

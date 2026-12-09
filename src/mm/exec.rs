@@ -1,4 +1,4 @@
-//! exec: build a new address space from an ELF file.
+//! exec: build a new address space from an ELF file (and its dynamic linker).
 //!
 //! PT_LOAD segments are private file mappings of the executable (its page cache), so
 //! running a program reads and copies only the pages it touches, and every process
@@ -13,29 +13,63 @@ use crate::vfs::File;
 
 pub struct Loaded { pub mm: MmRef, pub entry: u64, pub rsp: u64 }
 
-/// Load the program open on `file` with arguments and environment.
-pub fn load(file: &FileRef, argv: &[String], envp: &[String]) -> Result<Loaded, &'static str> {
-    let size = file.inode.size();
-    let mut hdr = alloc::vec![0u8; size.min(PAGE) as usize];
-    read_full(file, &mut hdr, 0).map_err(|_| "cannot read the program")?;
-    // Program headers past the first page (very unusual): read up to their end.
-    let phend = elf::header_end(&hdr).unwrap_or(0);
-    if phend > hdr.len() as u64 && phend <= size && phend <= 64 * 1024 {
-        hdr.resize(phend as usize, 0);
-        read_full(file, &mut hdr, 0).map_err(|_| "cannot read the program")?;
-    }
-    let e = elf::parse_header(&hdr, size)?;
-    if !(USER_START..USER_END).contains(&e.entry) { return Err("entry point outside user space"); }
+/// Why exec failed: the errno execve returns, and a message for the kernel log.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecError { pub errno: i64, pub msg: &'static str }
+
+impl From<&'static str> for ExecError {
+    fn from(msg: &'static str) -> Self { ExecError { errno: ENOEXEC, msg } }
+}
+
+impl core::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { f.write_str(self.msg) }
+}
+
+/// Where position-independent executables (ET_DYN) are loaded: above the static
+/// programs (linked at 0x4040_0000), leaving their heap ~40 GiB to grow into before
+/// the mmap area at MMAP_BASE (where the dynamic linker goes).
+pub const ET_DYN_BASE: u64 = 0x5_5555_4000;
+
+/// One ELF file mapped into the new address space.
+struct Image { elf: elf::Elf, bias: u64, end: u64 }
+
+/// Load the program open on `file` with arguments and environment. `path` is the name
+/// it was run by (AT_EXECFN). A program with a PT_INTERP header is started through
+/// its interpreter (the dynamic linker), loaded in the mmap area, which then loads the
+/// program's shared libraries itself.
+pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Result<Loaded, ExecError> {
     let mm = Mm::new().map_err(|_| "out of memory")?;
-    let mut top = 0u64;
-    for h in e.loads() {
-        if h.memsz == 0 { continue; }
-        let end = h.vaddr.checked_add(h.memsz).ok_or("segment overflows")?;
-        if h.vaddr < USER_START || end > STACK_TOP - STACK_GAP { return Err("segment outside user space (link at 0x4040_0000)"); }
-        map_segment(&mm, file, h)?;
-        top = top.max(end);
-    }
-    let brk = page_up(top);
+    let e = read_headers(file)?;
+    let interp_path = match e.interp() {
+        Some(h) => {
+            if h.filesz < 2 || h.filesz > 4096 { return Err("bad PT_INTERP".into()); }
+            let mut b = alloc::vec![0u8; h.filesz as usize];
+            read_full(file, &mut b, h.offset).map_err(|_| "cannot read the program")?;
+            let len = b.iter().position(|&c| c == 0).ok_or("PT_INTERP not NUL-terminated")?;
+            b.truncate(len);
+            Some(String::from_utf8(b).map_err(|_| "PT_INTERP not UTF-8")?)
+        }
+        None => None,
+    };
+    let base = if e.is_dyn() { ET_DYN_BASE } else { 0 };
+    let main = map_image(&mm, file, e, base)?;
+    let interp = match &interp_path {
+        Some(p) => {
+            let (f, _) = crate::vfs::syscalls::open_executable(p)
+                .map_err(|errno| ExecError { errno: if errno == ENOENT { ENOENT } else { ELIBBAD }, msg: "cannot open the program interpreter" })?;
+            let ie = read_headers(&f).map_err(|e| ExecError { errno: ELIBBAD, msg: e.msg })?;
+            if ie.interp().is_some() { return Err(ExecError { errno: ELIBBAD, msg: "the interpreter has an interpreter" }); }
+            // Load it wherever there's room in the mmap area, like an mmap(NULL, ...).
+            let base = if ie.is_dyn() {
+                let (lo, hi) = ie.span().ok_or("interpreter has no segments")?;
+                let at = mm.vm.lock().find_free(hi - lo, MMAP_BASE, super::syscalls::MMAP_TOP).ok_or("out of address space")?;
+                at - lo
+            } else { 0 };
+            Some(map_image(&mm, &f, ie, base).map_err(|e| ExecError { errno: ELIBBAD, msg: e.msg })?)
+        }
+        None => None,
+    };
+    let brk = page_up(main.end);
     {
         let mut vm = mm.vm.lock();
         vm.brk_start = brk;
@@ -48,8 +82,43 @@ pub fn load(file: &FileRef, argv: &[String], envp: &[String]) -> Result<Loaded, 
         drop(vm);
         drop(dead);
     }
-    let rsp = build_stack(&mm, &e, argv, envp)?;
-    Ok(Loaded { mm, entry: e.entry, rsp })
+    let entry = match &interp { Some(i) => i.elf.entry + i.bias, None => main.elf.entry + main.bias };
+    let rsp = build_stack(&mm, &main, interp.as_ref(), path, argv, envp)?;
+    Ok(Loaded { mm, entry, rsp })
+}
+
+/// Read and check the ELF header and program headers of `file`.
+fn read_headers(file: &FileRef) -> Result<elf::Elf, ExecError> {
+    let size = file.inode.size();
+    let mut hdr = alloc::vec![0u8; size.min(PAGE) as usize];
+    read_full(file, &mut hdr, 0).map_err(|_| "cannot read the program")?;
+    // Program headers past the first page (very unusual): read up to their end.
+    let phend = elf::header_end(&hdr).unwrap_or(0);
+    if phend > hdr.len() as u64 && phend <= size && phend <= 64 * 1024 {
+        hdr.resize(phend as usize, 0);
+        read_full(file, &mut hdr, 0).map_err(|_| "cannot read the program")?;
+    }
+    Ok(elf::parse_header(&hdr, size)?)
+}
+
+/// Map the PT_LOAD segments of `e` (the file open on `file`) at `bias` + their addresses.
+fn map_image(mm: &Mm, file: &FileRef, e: elf::Elf, bias: u64) -> Result<Image, ExecError> {
+    let entry = e.entry.checked_add(bias).ok_or("entry point outside user space")?;
+    if !(USER_START..USER_END).contains(&entry) { return Err("entry point outside user space".into()); }
+    let mut top = 0u64;
+    for h in e.loads() {
+        if h.memsz == 0 { continue; }
+        let start = h.vaddr.checked_add(bias).ok_or("segment overflows")?;
+        let end = start.checked_add(h.memsz).ok_or("segment overflows")?;
+        if start < USER_START || end > STACK_TOP - STACK_GAP {
+            return Err("segment outside user space (link at 0x4040_0000 or build PIE)".into());
+        }
+        let mut h = *h;
+        h.vaddr = start;
+        map_segment(mm, file, &h)?;
+        top = top.max(end);
+    }
+    Ok(Image { elf: e, bias, end: top })
 }
 
 fn read_full(f: &File, buf: &mut [u8], off: u64) -> Result<(), i64> {
@@ -80,6 +149,7 @@ fn insert(mm: &Mm, v: Vma) {
 }
 
 fn map_segment(mm: &Mm, file: &FileRef, h: &elf::ProgramHeader) -> Result<(), &'static str> {
+    // h.vaddr is the final (biased) address; h.offset the file offset.
     let flags = vm_flags(h.flags);
     let start = page_down(h.vaddr);
     let file_end = h.vaddr + h.filesz;
@@ -119,10 +189,10 @@ fn map_segment(mm: &Mm, file: &FileRef, h: &elf::ProgramHeader) -> Result<(), &'
 
 /// System V / Linux process entry stack:
 ///   rsp -> argc, argv[], NULL, envp[], NULL, auxv pairs..., AT_NULL
-fn build_stack(mm: &Mm, e: &elf::Elf, argv: &[String], envp: &[String]) -> Result<u64, &'static str> {
-    if argv.len() + envp.len() > 512 { return Err("too many arguments"); }
-    let total: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum();
-    if total as u64 > STACK_INITIAL / 2 { return Err("arguments too large"); }
+fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: &[String], envp: &[String]) -> Result<u64, ExecError> {
+    if argv.len() + envp.len() > 512 { return Err("too many arguments".into()); }
+    let total: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>() + path.len() + 1;
+    if total as u64 > STACK_INITIAL / 2 { return Err(ExecError { errno: E2BIG, msg: "arguments too large" }); }
     let mut sp = STACK_TOP;
     let mut push = |bytes: &[u8]| -> Result<u64, &'static str> {
         sp -= bytes.len() as u64;
@@ -133,6 +203,7 @@ fn build_stack(mm: &Mm, e: &elf::Elf, argv: &[String], envp: &[String]) -> Resul
         push(&[0])?;
         push(s.as_bytes())
     };
+    let execfn = push_str(path, &mut push)?;
     let mut argv_ptrs = Vec::new();
     for a in argv { argv_ptrs.push(push_str(a, &mut push)?); }
     let mut envp_ptrs = Vec::new();
@@ -142,20 +213,29 @@ fn build_stack(mm: &Mm, e: &elf::Elf, argv: &[String], envp: &[String]) -> Resul
     for c in rnd.chunks_mut(8) { c.copy_from_slice(&crate::syscall::rand_u64().to_le_bytes()); }
     let random = push(&rnd)?;
 
+    let e = &main.elf;
+    // CPUID.1:EDX, what Linux reports as AT_HWCAP on x86.
+    let hwcap = core::arch::x86_64::__cpuid(1).edx as u64;
     let mut words: Vec<u64> = alloc::vec![argv.len() as u64];
     words.extend(&argv_ptrs);
     words.push(0);
     words.extend(&envp_ptrs);
     words.push(0);
     words.extend([
-        3, e.phdr_vaddr().unwrap_or(0), // AT_PHDR
+        3, e.phdr_vaddr().map_or(0, |a| a + main.bias), // AT_PHDR
         4, e.phentsize as u64,          // AT_PHENT
         5, e.phnum as u64,              // AT_PHNUM
         6, 4096,                        // AT_PAGESZ
-        9, e.entry,                     // AT_ENTRY
+        7, interp.map_or(0, |i| i.bias), // AT_BASE: where the interpreter is
+        8, 0,                           // AT_FLAGS
+        9, e.entry + main.bias,         // AT_ENTRY: the program's own entry point
+        16, hwcap,                      // AT_HWCAP
+        17, 100,                        // AT_CLKTCK
+        26, 0,                          // AT_HWCAP2
         11, 0, 12, 0, 13, 0, 14, 0,     // AT_UID, AT_EUID, AT_GID, AT_EGID
         23, 0,                          // AT_SECURE
         25, random,                     // AT_RANDOM
+        31, execfn,                     // AT_EXECFN
         15, platform,                   // AT_PLATFORM
         0, 0,                           // AT_NULL
     ]);
