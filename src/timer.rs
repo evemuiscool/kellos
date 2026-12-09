@@ -23,6 +23,16 @@
 //!
 //! Before the LAPIC is set up (and on machines without one) the PIT ticks periodically at
 //! 100 Hz and timers are checked on every tick (10 ms resolution).
+//!
+//! # SMP
+//!
+//! Every CPU has its own clock event (its LAPIC timer) and its own tick (timeslices and
+//! CPU accounting for the task it runs; `PerCpu::{next_event, last_tick}`); an idle CPU
+//! stops its tick. The tick count `TICKS` is global and follows the clock: whichever CPU
+//! ticks moves it up to the current tick index. The timer heap is global and CPU 0 runs
+//! it: only CPU 0's clock event is programmed for timers and only CPU 0 raises the timer
+//! softirq. A timer armed on another CPU that is due before CPU 0's next event sends CPU 0
+//! a `smp::TIMER_VECTOR` IPI to reprogram.
 use crate::interrupts::{IRQ_NONE, IRQ_RESCHEDULE, IRQ_SIGNALS, TICKS, TICKS_PER_SEC_X10000};
 use crate::softirq::{self, Softirq};
 use crate::sync::percpu::{self, this_cpu};
@@ -91,7 +101,10 @@ impl Timer {
             if b.heap.len() > 2 * b.live + 64 { compact(&mut b); }
             was
         };
-        if at_ns < NEXT_EVENT.load(Ordering::Relaxed) { program_next(); }
+        if at_ns < percpu::cpu(0).next_event.load(Ordering::Relaxed) {
+            // CPU 0 runs the timers: it must reprogram its own clock event.
+            if percpu::cpu_id() == 0 { program_next(); } else if percpu::is_online(0) { crate::smp::kick_timer(); }
+        }
         was
     }
 
@@ -121,7 +134,7 @@ impl Timer {
                 // Running on this CPU while we're here: we are inside the callback (a
                 // callback is never interrupted by process context), so it would never end.
                 c if c - 1 == percpu::cpu_id() => panic!("del_timer_sync({}) from its own callback", self.0.name),
-                _ => core::hint::spin_loop(), // running on another CPU: wait for it
+                _ => { crate::sync::cpu_relax(); } // running on another CPU: wait for it
             }
         }
         was
@@ -210,10 +223,6 @@ const MODE_ONESHOT: u8 = 1;
 const MODE_TSC_DEADLINE: u8 = 2;
 static MODE: AtomicU8 = AtomicU8::new(MODE_PERIODIC);
 
-/// When the clock event is programmed to fire next (u64::MAX: not armed).
-// UP-only: one clock event device. With several CPUs each LAPIC has its own; this and
-// the programming below must become per-CPU (and the timer heap per CPU or shared).
-static NEXT_EVENT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Tick n is due at TICK_BASE + n * period (period = 1/TICKS_PER_SEC exactly).
 static TICK_BASE: AtomicU64 = AtomicU64::new(0);
@@ -257,11 +266,28 @@ pub fn init_oneshot() {
             MODE_ONESHOT
         };
         MODE.store(mode, Ordering::SeqCst);
-        NEXT_EVENT.store(u64::MAX, Ordering::Relaxed);
+        this_cpu().last_tick.store(ticks, Ordering::Relaxed);
+        this_cpu().next_event.store(u64::MAX, Ordering::Relaxed);
         program_next();
     });
     crate::serial_println!("[timer] clock event: {}", mode_name());
 }
+
+/// An AP's clock event: the same mode as the boot CPU's, its tick starting now.
+pub fn init_cpu() {
+    let c = this_cpu();
+    c.next_event.store(u64::MAX, Ordering::Relaxed);
+    match MODE.load(Ordering::Relaxed) {
+        MODE_TSC_DEADLINE => crate::lapic::set_tsc_deadline_mode(),
+        MODE_ONESHOT => crate::lapic::set_oneshot_mode(),
+        _ => { crate::lapic::start_periodic(); return; }
+    }
+    c.last_tick.store(tick_index(monotonic_ns()), Ordering::Relaxed);
+    program_next();
+}
+
+/// CPU 0, from the `TIMER_VECTOR` IPI: a timer was armed elsewhere.
+pub fn reprogram() { program_next(); }
 
 /// Program the clock event for `at` (monotonic ns).
 fn program(at: u64) {
@@ -273,20 +299,21 @@ fn program(at: u64) {
         }
         _ => return,
     }
-    NEXT_EVENT.store(at, Ordering::Relaxed);
+    this_cpu().next_event.store(at, Ordering::Relaxed);
 }
 
 /// Program the clock event for the next tick or timer, whichever comes first.
 fn program_next() {
     if MODE.load(Ordering::Relaxed) == MODE_PERIODIC { return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut timer = earliest(&mut BASE.lock()).unwrap_or(u64::MAX);
+        let c = this_cpu();
+        let mut timer = if percpu::cpu_id() == 0 { earliest(&mut BASE.lock()).unwrap_or(u64::MAX) } else { u64::MAX };
         // Already expired and the softirq is on its way: don't re-interrupt for it.
-        if timer <= monotonic_ns() && this_cpu().softirq_pending.load(Ordering::Relaxed) & (1 << Softirq::Timer as u32) != 0 {
+        if timer <= monotonic_ns() && c.softirq_pending.load(Ordering::Relaxed) & (1 << Softirq::Timer as u32) != 0 {
             timer = u64::MAX;
         }
-        let tick = if this_cpu().tick_stopped.load(Ordering::Relaxed) { u64::MAX }
-                   else { tick_time(TICKS.load(Ordering::Relaxed) + 1) };
+        let tick = if c.tick_stopped.load(Ordering::Relaxed) { u64::MAX }
+                   else { tick_time(c.last_tick.load(Ordering::Relaxed) + 1) };
         let mut at = timer.min(tick);
         if at == u64::MAX {
             // Nothing due: still wake up now and then (keeps the counter in range).
@@ -296,12 +323,13 @@ fn program_next() {
     });
 }
 
-/// Everything the tick does, for `n` elapsed ticks (n > 1 after a long interrupt-off
-/// stretch: TICKS catches up, per-tick work runs once).
-fn do_tick(n: u64) -> u8 {
-    let now = TICKS.fetch_add(n, Ordering::Relaxed) + n;
+/// Everything the tick does on this CPU, for `n` elapsed ticks (n > 1 after a long
+/// interrupt-off stretch: per-tick work runs once). `now` is the global tick count.
+fn do_tick(now: u64) -> u8 {
+    this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
     crate::process::tick();
-    let keys = crate::usb::hid::tick(now); // USB key repeat
+    // USB key repeat: once, on CPU 0.
+    let keys = if percpu::cpu_id() == 0 { crate::usb::hid::tick(now) } else { IRQ_NONE };
     // Timeslice: user code is preempted on the way out of this interrupt. Kernel code is
     // never preempted, so it never loses the CPU while holding a lock.
     IRQ_RESCHEDULE | IRQ_SIGNALS | keys
@@ -311,18 +339,24 @@ fn do_tick(n: u64) -> u8 {
 pub fn interrupt() -> u8 {
     let mut action = IRQ_NONE;
     let now = monotonic_ns();
+    let c = this_cpu();
+    let boot_cpu = percpu::cpu_id() == 0;
     if MODE.load(Ordering::Relaxed) == MODE_PERIODIC {
-        action |= do_tick(1);
+        // Only CPU 0 counts the global ticks.
+        let t = if boot_cpu { TICKS.fetch_add(1, Ordering::Relaxed) + 1 } else { TICKS.load(Ordering::Relaxed) };
+        action |= do_tick(t);
     } else {
-        NEXT_EVENT.store(u64::MAX, Ordering::Relaxed);
-        if !this_cpu().tick_stopped.load(Ordering::Relaxed) {
+        c.next_event.store(u64::MAX, Ordering::Relaxed);
+        if !c.tick_stopped.load(Ordering::Relaxed) {
             let due = tick_index(now);
-            let t = TICKS.load(Ordering::Relaxed);
-            if due > t { action |= do_tick(due - t); }
+            if due > c.last_tick.load(Ordering::Relaxed) {
+                c.last_tick.store(due, Ordering::Relaxed);
+                TICKS.fetch_max(due, Ordering::Relaxed);
+                action |= do_tick(due);
+            }
         }
     }
-    let timer_due = earliest(&mut BASE.lock()).is_some_and(|at| at <= now);
-    if timer_due { softirq::raise(Softirq::Timer); }
+    if boot_cpu && earliest(&mut BASE.lock()).is_some_and(|at| at <= now) { softirq::raise(Softirq::Timer); }
     program_next();
     action
 }
@@ -330,7 +364,15 @@ pub fn interrupt() -> u8 {
 /// Idle: stop the tick (nothing to account or preempt) and sleep until the next timer
 /// or device interrupt. Called with interrupts off, right before `sti; hlt`.
 pub fn tick_stop() {
-    if MODE.load(Ordering::Relaxed) == MODE_PERIODIC || crate::usb::hid::repeat_active() { return; }
+    if MODE.load(Ordering::Relaxed) == MODE_PERIODIC {
+        // An idle AP needn't tick at all (CPU 0 keeps time and runs the timers).
+        if percpu::cpu_id() != 0 && crate::lapic::is_enabled() {
+            this_cpu().tick_stopped.store(true, Ordering::Relaxed);
+            crate::lapic::stop_timer();
+        }
+        return;
+    }
+    if percpu::cpu_id() == 0 && crate::usb::hid::repeat_active() { return; }
     this_cpu().tick_stopped.store(true, Ordering::Relaxed);
     program_next();
 }
@@ -342,8 +384,10 @@ pub fn irq_enter_hook() {
     let cpu = this_cpu();
     if !cpu.tick_stopped.load(Ordering::Relaxed) { return; }
     cpu.tick_stopped.store(false, Ordering::Relaxed);
+    if MODE.load(Ordering::Relaxed) == MODE_PERIODIC { crate::lapic::restart_periodic(); return; }
     let due = tick_index(monotonic_ns());
-    let t = TICKS.load(Ordering::Relaxed);
-    if due > t { TICKS.fetch_add(due - t, Ordering::Relaxed); } // idle time: nothing to account
+    // Idle time: nothing to account, just catch up.
+    if due > cpu.last_tick.load(Ordering::Relaxed) { cpu.last_tick.store(due, Ordering::Relaxed); }
+    TICKS.fetch_max(due, Ordering::Relaxed);
     program_next();
 }

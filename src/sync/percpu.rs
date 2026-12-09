@@ -1,7 +1,14 @@
 //! Per-CPU state: interrupt nesting, the preempt/atomic count, and scheduler fields.
 //!
-//! There is one CPU today, but everything that is per-CPU lives here so that bringing up
-//! the APs (step 4e) only has to give each CPU its own slot and teach `cpu_id` which one.
+//! Every CPU has a slot in `PERCPU`, found through `cpu_id`, which reads the CPU number
+//! from the limit of a per-CPU GDT descriptor (`gdt::CPU_SELECTOR`) with `lsl`. That
+//! works in any context without swapgs (the kernel never relies on GS), and before a
+//! CPU has loaded its own GDT the selector is out of range, `lsl` fails, and the answer
+//! is 0: the boot CPU's early code, and an AP's first instructions, which take no locks.
+//!
+//! The syscall entry stub, which has no free register, reaches its slot through
+//! IA32_KERNEL_GS_BASE (`swapgs` twice around the stack switch): `kstack_top` and
+//! `user_rsp` are the first two fields for that reason.
 //!
 //! Counts (all per CPU, never per task: the kernel is not preemptible, so a task that
 //! sleeps always does so with every count at zero, see `might_sleep`):
@@ -15,6 +22,10 @@ pub const MAX_CPUS: usize = 64;
 
 #[repr(C, align(64))]
 pub struct PerCpu {
+    /// Top of the running task's kernel stack (syscall entry: `gs:[0]`).
+    pub kstack_top: AtomicU64,
+    /// The user stack pointer while the syscall entry switches stacks (`gs:[8]`).
+    pub user_rsp: AtomicU64,
     pub irq_depth: AtomicU32,
     pub preempt_count: AtomicU32,
     pub softirq_depth: AtomicU32,
@@ -28,6 +39,20 @@ pub struct PerCpu {
     pub prev: AtomicU64,
     /// The periodic tick is stopped because this CPU is idle (time.rs / clockevent).
     pub tick_stopped: AtomicBool,
+    /// When this CPU's clock event fires next (monotonic ns; u64::MAX: not armed).
+    pub next_event: AtomicU64,
+    /// The last tick index this CPU accounted (timer.rs).
+    pub last_tick: AtomicU64,
+    /// The page table root this CPU has loaded (TLB shootdowns target it).
+    pub cr3: AtomicU64,
+    /// Local APIC ID.
+    pub apic_id: AtomicU32,
+    /// Timer interrupts / IPIs taken (/proc/interrupts-style stats).
+    pub ticks: AtomicU64,
+    pub ipis: AtomicU64,
+    /// Ticks that found a task (not idle) running, and time spent halted in idle.
+    pub busy_ticks: AtomicU64,
+    pub idle_ns: AtomicU64,
 }
 
 impl PerCpu {
@@ -36,22 +61,48 @@ impl PerCpu {
             irq_depth: AtomicU32::new(0), preempt_count: AtomicU32::new(0), softirq_depth: AtomicU32::new(0),
             softirq_pending: AtomicU32::new(0), need_resched: AtomicBool::new(false),
             current: AtomicU64::new(0), prev: AtomicU64::new(0), tick_stopped: AtomicBool::new(false),
+            kstack_top: AtomicU64::new(0), user_rsp: AtomicU64::new(0),
+            next_event: AtomicU64::new(u64::MAX), last_tick: AtomicU64::new(0), cr3: AtomicU64::new(0),
+            apic_id: AtomicU32::new(0), ticks: AtomicU64::new(0), ipis: AtomicU64::new(0),
+            busy_ticks: AtomicU64::new(0), idle_ns: AtomicU64::new(0),
         }
     }
 }
 
 static PERCPU: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 
-/// This CPU's index.
-// UP-only: only the boot CPU runs. Step 4e must derive this from per-CPU hardware state
-// (GS base with swapgs on entry, or IA32_TSC_AUX/RDPID) once the APs are started.
+/// This CPU's index (0 = the boot CPU): the limit of GDT descriptor `CPU_SELECTOR`.
 #[inline]
-pub fn cpu_id() -> usize { 0 }
+pub fn cpu_id() -> usize {
+    let mut id: u32 = 0;
+    // `lsl` leaves `id` alone (and clears ZF) if the selector isn't valid in this GDT.
+    unsafe {
+        core::arch::asm!("lsl {0:e}, {1:e}", inout(reg) id, in(reg) crate::gdt::CPU_SELECTOR as u32,
+            options(nomem, nostack));
+    }
+    (id as usize) & (MAX_CPUS - 1)
+}
 
 #[inline]
 pub fn this_cpu() -> &'static PerCpu { &PERCPU[cpu_id()] }
 
 pub fn cpu(i: usize) -> &'static PerCpu { &PERCPU[i] }
+
+/// Address of CPU `i`'s slot (IA32_KERNEL_GS_BASE).
+pub fn slot_addr(i: usize) -> u64 { &PERCPU[i] as *const PerCpu as u64 }
+
+/// CPUs that are up and take part in scheduling, TLB shootdowns and IPIs (bit per CPU).
+static ONLINE: AtomicU64 = AtomicU64::new(1);
+
+pub fn online_mask() -> u64 { ONLINE.load(Ordering::SeqCst) }
+pub fn is_online(i: usize) -> bool { online_mask() & (1 << i) != 0 }
+pub fn online_count() -> usize { online_mask().count_ones() as usize }
+/// Iterate over the online CPUs.
+pub fn online_cpus() -> impl Iterator<Item = usize> {
+    let m = online_mask();
+    (0..MAX_CPUS).filter(move |i| m & (1 << i) != 0)
+}
+pub(crate) fn set_online(i: usize) { ONLINE.fetch_or(1 << i, Ordering::SeqCst); }
 
 // ---------- context queries ----------
 

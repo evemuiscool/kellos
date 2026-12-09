@@ -6,6 +6,7 @@
 # Environment:
 #   RUSTOS_BOOT=uefi|bios     firmware (default uefi: OVMF; bios: SeaBIOS fallback)
 #   RUSTOS_MACHINE=q35|pc     QEMU machine (default q35; pc = i440fx with PIIX IDE)
+#   RUSTOS_SMP=4              CPUs (default 4; tests named *_up get 1)
 #   RUSTOS_DISPLAY=...        QEMU -display for `cargo run` (default: QEMU's own choice)
 #   RUSTOS_SERIAL=stdio       QEMU -serial target for `cargo run` (e.g. file:serial.log)
 #   RUSTOS_QEMU_EXTRA="..."   extra QEMU arguments
@@ -75,7 +76,9 @@ if $test_mode; then
       PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
   esac
 fi
-q=(qemu-system-x86_64 -m "$mem" -serial "$serial" -no-reboot)
+smp="${RUSTOS_SMP:-4}"
+case "$name" in *_up-*|*_up) smp=1 ;; esac
+q=(qemu-system-x86_64 -m "$mem" -smp "$smp" -serial "$serial" -no-reboot)
 case "$MACHINE" in
   q35) q+=(-machine q35) ;;
   pc)  q+=(-machine pc) ;;

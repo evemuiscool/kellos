@@ -10,7 +10,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::task::keyboard;
 use rust_os::vga::{Color, WRITER};
-use rust_os::{allocator, vfs, println, process, programs, serial_println, statusbar, tty};
+use rust_os::{allocator, vfs, println, process, programs, serial_println, statusbar};
 use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
@@ -63,7 +63,7 @@ fn init_supervisor() -> ! {
         // A login shell (argv[0] "-name" makes it read /etc/profile): GNU bash if it was
         // built into the image, else BusyBox ash.
         let (shell, argv0) = if rust_os::programs::find("bash").is_some() { ("/bin/bash", "-bash") } else { ("/bin/sh", "-sh") };
-        let pid = match process::spawn(shell, &[argv0]) {
+        let pid = match process::spawn_foreground(shell, &[argv0]) {
             Ok(pid) => pid,
             Err(e) => {
                 println!("init: cannot start {} (errno {})", shell, e);
@@ -71,7 +71,6 @@ fn init_supervisor() -> ! {
             }
         };
         process::INIT_PID.store(pid, Ordering::Relaxed);
-        tty::set_foreground(pid);
         loop {
             process::wait_any_child_event(1000);
             process::reap_orphans(pid);

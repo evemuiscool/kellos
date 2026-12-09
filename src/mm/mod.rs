@@ -35,9 +35,13 @@
 //! (dropping its file may do I/O and take an inode lock): removed VMAs are handed back
 //! to the caller, which drops them after unlocking.
 //!
-//! UP-only: one task per address space (no CLONE_VM), so a fault never races with
-//! munmap of the same address space; other address spaces are only touched by
-//! truncate (`unmap_mapping_range`), writeback (`harvest_dirty`) and /proc readers.
+//! One task per address space (no CLONE_VM yet), so even with several CPUs a fault never
+//! races with munmap of the same address space; other address spaces are only touched
+//! by truncate (`unmap_mapping_range`), writeback (`harvest_dirty`) and /proc readers,
+//! possibly while their owner runs on another CPU: those change PTEs atomically and
+//! shoot the old translations down (`tlb`) before freeing anything. Threads (CLONE_VM)
+//! will need a per-`Mm` CPU mask instead of the loaded-CR3 check and faults that
+//! tolerate a racing fault on the same page.
 pub mod exec;
 pub mod fault;
 pub mod pt;
@@ -385,10 +389,7 @@ impl Drop for Mm {
     fn drop(&mut self) {
         let mut dirty = Vec::new();
         memory::with(|m| {
-            if pt::is_active(self.l4) {
-                let (_, flags) = x86_64::registers::control::Cr3::read();
-                unsafe { x86_64::registers::control::Cr3::write(m.kernel_l4, flags) };
-            }
+            if pt::is_active(self.l4) { crate::tlb::load_cr3(m.kernel_l4); }
             pt::zap(m, self.l4, USER_START, USER_END, &mut dirty);
             pt::free_l4(m, self.l4);
         });
@@ -520,7 +521,11 @@ pub fn harvest_dirty(only: Option<&AddressSpace>) {
             if !v.counted || only.is_some_and(|o| !core::ptr::eq(Arc::as_ptr(m), o)) { continue; }
             memory::with(|mem| pt::for_each_mapped(mem, mm.l4, v.start, v.end, |va, e| {
                 if *e & pt::DIRTY != 0 && *e & pt::SPECIAL == 0 {
-                    *e &= !pt::DIRTY;
+                    // Atomically: the address space may be running on another CPU, whose
+                    // MMU sets accessed/dirty bits with locked writes. Writes through its
+                    // stale TLB entry land before the (synchronous) flush returns, so
+                    // the page is dirty in the page cache before writeback can look.
+                    pt::clear_bits(e, pt::DIRTY);
                     pt::flush_page(mm.l4, va);
                     crate::page::get_page(PhysAddr::new(pt::frame_of(*e)));
                     dirty.push(pt::frame_of(*e));
@@ -631,7 +636,7 @@ pub fn fork_mm(parent: &Mm) -> Result<MmRef, i64> {
             }
         }
         // The parent's entries lost WRITABLE.
-        if pt::is_active(parent.l4) { x86_64::instructions::tlb::flush_all(); }
+        crate::tlb::flush_user_all(parent.l4);
         true
     });
     if ok {

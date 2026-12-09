@@ -50,7 +50,7 @@ pub fn enable_msi(dev: &Device, want: u8, h: IrqHandler) -> Result<Msi, &'static
     let vector = interrupts::alloc_vectors(count).ok_or("out of interrupt vectors")?;
     for v in vector..vector + count { interrupts::set_handler(v, h)?; }
     dev.write16(cap + 2, ctrl & !1); // disabled while we program it
-    let (addr, data) = message(lapic::id(), vector);
+    let (addr, data) = message(lapic::irq_target(), vector);
     dev.write(cap + 4, addr as u32);
     if let Some(hi) = layout.addr_hi { dev.write(cap + hi, (addr >> 32) as u32); }
     else if addr >> 32 != 0 { return Err("32-bit MSI can't reach the LAPIC"); }
@@ -116,7 +116,7 @@ pub fn enable_msix(dev: &Device, n: u16, h: IrqHandler) -> Result<MsiX, &'static
     for i in 0..n {
         let v = interrupts::alloc_vector().ok_or("out of interrupt vectors")?;
         interrupts::set_handler(v, h)?;
-        let (addr, data) = message(lapic::id(), v);
+        let (addr, data) = message(lapic::irq_target(), v);
         x.write_entry(i, addr, data);
         x.set_masked(i, false);
         x.vectors.push(v);
@@ -167,3 +167,6 @@ fn msi_register_layouts() {
     assert_eq!(msi_layout(0x0180), MsiLayout { addr_hi: Some(0x08), data: 0x0C, mask: Some(0x10), pending: Some(0x14) });
     assert_eq!(message(3, 0x41), (0xFEE0_3000, 0x41));
 }
+
+/// Are device interrupts delivered to this CPU (so halting until one arrives works)?
+pub fn targets_this_cpu() -> bool { crate::sync::percpu::cpu_id() == 0 }

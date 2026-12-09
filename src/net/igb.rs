@@ -369,7 +369,7 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     loop {
         if f() { return true; }
         if crate::time::tsc_passed(end) { return f(); }
-        core::hint::spin_loop();
+        crate::sync::cpu_relax();
     }
 }
 

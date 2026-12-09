@@ -31,3 +31,12 @@ harness = false
 # Debug info stays on, so addr2line still works.
 [profile.dev]
 opt-level = 2
+
+# The SMP tests again on one CPU (the runner gives tests named *_up a single CPU).
+[[test]]
+name = "smp_up"
+path = "tests/smp.rs"
+
+[[test]]
+name = "smp"
+path = "tests/smp.rs"

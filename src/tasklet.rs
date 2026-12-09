@@ -7,9 +7,12 @@
 //! Tasklet functions are atomic context: they may take spinlocks and wake tasks, not
 //! sleep.
 //!
-//! ksoftirqd is the per-CPU kernel thread that runs softirqs when they keep re-raising
-//! themselves past softirq.rs's round limit, so a flood of interrupts can't starve
-//! tasks forever.
+//! ksoftirqd/N is the per-CPU kernel thread (pinned to CPU N) that runs CPU N's
+//! softirqs when they keep re-raising themselves past softirq.rs's round limit, so a
+//! flood of interrupts can't starve tasks forever.
+//!
+//! The tasklet list is global: a tasklet runs on whichever CPU's softirq gets to it
+//! first (device interrupts all arrive on CPU 0 today), never on two at once.
 use crate::softirq::{self, Softirq};
 use crate::sync::{SpinLock, WaitQueue};
 use alloc::collections::VecDeque;
@@ -62,23 +65,26 @@ fn run_tasklets() {
 
 // ---------------- ksoftirqd ----------------
 
-static KSOFTIRQD_WQ: WaitQueue = WaitQueue::new();
+static KSOFTIRQD_WQ: [WaitQueue; crate::sync::MAX_CPUS] = [const { WaitQueue::new() }; crate::sync::MAX_CPUS];
 /// Times softirq work was handed to ksoftirqd (stats / tests).
 pub static KSOFTIRQD_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// From do_softirq when it hit its round limit. Any context.
-pub fn wake_ksoftirqd() { KSOFTIRQD_WQ.wake_all(); }
+pub fn wake_ksoftirqd() { KSOFTIRQD_WQ[crate::sync::percpu::cpu_id()].wake_all(); }
 
 pub fn init() {
     softirq::open(Softirq::Tasklet, run_tasklets);
 }
 
-/// Start ksoftirqd (once the scheduler is up).
+/// Start ksoftirqd on every online CPU (once the scheduler and the CPUs are up).
 pub fn start_ksoftirqd() {
-    // UP-only: one ksoftirqd, for the only CPU. Step 4e starts one per CPU (bound to it).
-    crate::kthread::spawn("ksoftirqd/0", || {
+    for cpu in crate::sync::percpu::online_cpus() { start_ksoftirqd_on(cpu); }
+}
+
+fn start_ksoftirqd_on(cpu: usize) {
+    crate::kthread::spawn_on(cpu, &alloc::format!("ksoftirqd/{}", cpu), move || {
         while !crate::kthread::kthread_should_stop() {
-            KSOFTIRQD_WQ.wait_event(|| softirq::pending() || crate::kthread::kthread_should_stop());
+            KSOFTIRQD_WQ[cpu].wait_event(|| softirq::pending() || crate::kthread::kthread_should_stop());
             if softirq::pending() {
                 KSOFTIRQD_RUNS.fetch_add(1, Ordering::Relaxed);
                 softirq::run_from_thread();

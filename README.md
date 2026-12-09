@@ -19,10 +19,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Swap ❌
 - Preemptive multitasking (100 Hz) ✅
 - Ring 3 user mode ✅
-- Multi-core (SMP) ❌
+- Multi-core (SMP): every CPU in the MADT started (INIT-SIPI-SIPI, real-mode trampoline), one shared run queue, per-CPU idle tasks, ticks and clock events, reschedule/timer IPIs, synchronous TLB shootdowns, per-CPU ksoftirqd; `/proc/cpuinfo`, `nproc`, `getcpu` ✅
 - Local APIC (timer = 100 Hz tick) + I/O APIC routing with MADT overrides; 8259 masked ✅
 - MSI / MSI-X with an IDT vector allocator ✅
-- SMP (other CPUs not started yet) ❌
 - Threads (`clone(CLONE_VM)`, futex) ❌
 - ELF static executables, mapped from the page cache (shared between processes) ✅
 - Dynamic linking / shared libraries ❌
@@ -146,7 +145,7 @@ QEMU as a USB stick: `RUSTOS_DISK=none RUSTOS_USB=1 RUSTOS_QEMU_EXTRA="-drive if
 
 Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `tools/runner.sh`):
 `RUSTOS_BOOT=bios` (SeaBIOS instead of OVMF), `RUSTOS_MACHINE=pc` (i440fx with PIIX IDE
-instead of q35), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
+instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
 `RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
 `RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard).
 

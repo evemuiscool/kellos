@@ -220,6 +220,7 @@ lazy_static! {
         idt.divide_error.set_handler_fn(divide_error_handler);
         unsafe {
             idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+            idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(gdt::NMI_IST_INDEX);
         }
         for (i, s) in STUBS.iter().enumerate() { idt[32 + i as u8].set_handler_fn(*s); }
         idt
@@ -259,11 +260,13 @@ pub fn init_apic() -> Result<(), &'static str> {
         unsafe { PICS.lock().write_masks(0xFF, 0xFF) };
         stop_pit();
         lapic::init(Some(madt), false)?; // first: the I/O APIC needs our APIC ID
+        crate::sync::percpu::cpu(0).apic_id.store(lapic::id(), Ordering::Relaxed);
         ioapic::init(madt)?;
         for v in PIC_1_OFFSET..PIC_1_OFFSET + 16 {
             for s in &HANDLERS[v as usize] { s.store(0, Ordering::Release); }
         }
         APIC_MODE.store(true, Ordering::SeqCst);
+        crate::smp::init_ipis();
         let lines = *LINES.lock();
         for (src, h) in lines.iter().flatten() { route(*src, *h)?; }
         let hz = lapic::start_timer(TICKS_PER_SEC_X10000)?;
@@ -326,6 +329,10 @@ fn kill_user(frame: &InterruptStackFrame, sig: u8, what: core::fmt::Arguments) -
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     println!("EXCEPTION: BREAKPOINT at {:?} (handled, resuming)", frame.instruction_pointer);
+}
+
+extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+    crate::smp::nmi();
 }
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {

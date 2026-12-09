@@ -191,10 +191,10 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
         "statm" => format!("{} {} 0 0 0 0 0\n", p.vm_kb / 4, p.mem_kb / 4).into_bytes(),
         // Linux reports times in USER_HZ (100) units; our tick is ~100 Hz too.
         "stat" => format!(
-            "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+            "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0\n",
             p.pid, p.name, p.state, p.ppid, p.pgid, p.pgid, crate::tty::foreground(),
             if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
-            p.cpu_ticks, p.start_tick, p.vm_kb * 1024, p.mem_kb / 4,
+            p.cpu_ticks, p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
         ).into_bytes(),
         "status" => format!(
             "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\nKthread:\t{}\n",
@@ -247,12 +247,20 @@ pub fn meminfo() -> Vec<u8> {
 }
 
 fn stat() -> Vec<u8> {
-    // CPU time in USER_HZ (100/s, about our tick rate): user processes vs idle (pid 0).
+    // CPU time in USER_HZ (100/s, our tick rate): ticks that found a task running count
+    // as "user", time halted in idle as "idle".
+    use crate::sync::percpu;
     let infos = process::procs_info();
-    let idle = infos.iter().find(|p| p.pid == 0).map(|p| p.cpu_ticks).unwrap_or(0);
-    let user: u64 = infos.iter().filter(|p| p.pid != 0).map(|p| p.cpu_ticks).sum();
-    format!("cpu  {} 0 0 {} 0 0 0 0 0 0\ncpu0 {} 0 0 {} 0 0 0 0 0 0\nbtime {}\nprocesses {}\nprocs_running 1\n",
-        user, idle, user, idle, crate::time::boot_unix(), infos.len()).into_bytes()
+    let per: Vec<(usize, u64, u64)> = percpu::online_cpus().map(|c| {
+        let p = percpu::cpu(c);
+        (c, p.busy_ticks.load(core::sync::atomic::Ordering::Relaxed), p.idle_ns.load(core::sync::atomic::Ordering::Relaxed) / 10_000_000)
+    }).collect();
+    let (busy, idle) = per.iter().fold((0, 0), |(b, i), &(_, pb, pi)| (b + pb, i + pi));
+    let mut s = format!("cpu  {} 0 0 {} 0 0 0 0 0 0\n", busy, idle);
+    for (c, b, i) in per { s += &format!("cpu{} {} 0 0 {} 0 0 0 0 0 0\n", c, b, i); }
+    let running = infos.iter().filter(|p| p.state == 'R').count();
+    s += &format!("btime {}\nprocesses {}\nprocs_running {}\n", crate::time::boot_unix(), infos.len(), running);
+    s.into_bytes()
 }
 
 fn loadavg() -> Vec<u8> {
@@ -285,7 +293,14 @@ fn filesystems() -> Vec<u8> {
 fn version() -> Vec<u8> { b"rust-os version 0.2.0 (rustc nightly) #1\n".to_vec() }
 
 fn cpuinfo() -> Vec<u8> {
-    format!("processor\t: 0\nvendor_id\t: rust-os\nmodel name\t: x86_64\ncpu MHz\t\t: {}\n\n", crate::time::tsc_mhz()).into_bytes()
+    use crate::sync::percpu;
+    let n = percpu::online_count();
+    let mut s = String::new();
+    for c in percpu::online_cpus() {
+        s += &format!("processor\t: {}\nvendor_id\t: rust-os\nmodel name\t: x86_64\ncpu MHz\t\t: {}\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\napicid\t\t: {}\n\n",
+            c, crate::time::tsc_mhz(), n, c, n, percpu::cpu(c).apic_id.load(core::sync::atomic::Ordering::Relaxed));
+    }
+    s.into_bytes()
 }
 
 fn usb() -> Vec<u8> { crate::usb::describe().into_bytes() }

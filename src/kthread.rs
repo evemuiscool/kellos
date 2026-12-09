@@ -49,11 +49,16 @@ impl Kthread {
 type Body = Box<dyn FnOnce() -> i32 + Send>;
 
 /// Start a kernel thread running `f`; its return value is the exit code.
-pub fn spawn(name: &str, f: impl FnOnce() -> i32 + Send + 'static) -> Kthread {
+pub fn spawn(name: &str, f: impl FnOnce() -> i32 + Send + 'static) -> Kthread { spawn_affine(name, None, f) }
+
+/// Start a kernel thread that only ever runs on CPU `cpu` (per-CPU threads).
+pub fn spawn_on(cpu: usize, name: &str, f: impl FnOnce() -> i32 + Send + 'static) -> Kthread { spawn_affine(name, Some(cpu), f) }
+
+fn spawn_affine(name: &str, cpu: Option<usize>, f: impl FnOnce() -> i32 + Send + 'static) -> Kthread {
     let info = Arc::new(KthreadInfo { should_stop: AtomicBool::new(false), exit_code: AtomicI32::new(0), gone: Completion::new() });
     let body: Box<Body> = Box::new(Box::new(f));
     let arg = Box::into_raw(body) as u64;
-    let pid = process::spawn_kernel(name, kthread_entry as *const () as u64, arg, info.clone());
+    let pid = process::spawn_kernel(name, kthread_entry as *const () as u64, arg, info.clone(), cpu);
     Kthread { pid, name: name.to_string(), info }
 }
 

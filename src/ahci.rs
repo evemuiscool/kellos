@@ -130,7 +130,7 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     loop {
         if f() { return true; }
         if crate::time::tsc_passed(end) { return f(); }
-        core::hint::spin_loop();
+        crate::sync::cpu_relax();
     }
 }
 
@@ -365,7 +365,8 @@ impl AhciDisk {
         // Sleep until the bottom half wakes us if we may (re-checking every 10 ms in case
         // an interrupt is lost); else halt between interrupts if they're on, or poll.
         let block = c.msi && crate::process::can_sleep();
-        let sleep = c.msi && x86_64::instructions::interrupts::are_enabled();
+        // Halting until the completion interrupt only works on the CPU it is sent to.
+        let sleep = c.msi && x86_64::instructions::interrupts::are_enabled() && crate::msi::targets_this_cpu();
         loop {
             if c.pr(p, P_IS) & IS_ERRORS != 0 || c.pr(p, P_TFD) & TFD_ERR != 0 {
                 let (is, tfd, serr) = (c.pr(p, P_IS), c.pr(p, P_TFD), c.pr(p, P_SERR));
@@ -386,7 +387,7 @@ impl AhciDisk {
                 if c.pr(p, P_CI) & 1 != 0 { x86_64::instructions::interrupts::enable_and_hlt(); }
                 else { x86_64::instructions::interrupts::enable(); }
             } else {
-                core::hint::spin_loop();
+                crate::sync::cpu_relax();
             }
         }
     }

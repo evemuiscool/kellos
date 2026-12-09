@@ -49,11 +49,13 @@ pub mod ramdisk;
 pub mod programs;
 pub mod serial;
 pub mod signal;
+pub mod smp;
 pub mod statusbar;
 pub mod sync;
 pub mod syscall;
 pub mod task;
 pub mod time;
+pub mod tlb;
 pub mod tty;
 pub mod usb;
 pub mod vga;
@@ -187,7 +189,7 @@ fn check_vga() {
 /// CR4.OSXSAVE on (then CPUID tells programs AVX state is OS-managed, but context
 /// switches only FXSAVE the SSE state), so it is turned off, like it is after a BIOS
 /// boot; programs then see no AVX and stick to SSE.
-fn enable_sse() {
+pub(crate) fn enable_sse() {
     use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
     unsafe {
         Cr0::update(|f| {
@@ -240,6 +242,7 @@ pub fn test_runner(tests: &[&dyn Testable]) {
 /// cleared (so might_sleep checks don't fire again) and the serial lock broken.
 pub fn panic_prepare() {
     x86_64::instructions::interrupts::disable();
+    smp::stop_others();
     unsafe {
         sync::percpu::reset_for_panic();
         if serial::SERIAL1.is_locked() { serial::SERIAL1.force_unlock(); }
@@ -249,7 +252,7 @@ pub fn panic_prepare() {
 
 pub fn test_panic_handler(info: &PanicInfo) -> ! {
     panic_prepare();
-    serial_println!("[failed]\n\nError: {}\n", info);
+    serial_println!("[failed]\n\nError: {} (cpu {})\n", info, sync::percpu::cpu_id());
     panic_to_screen(info);
     exit_qemu(QemuExitCode::Failed);
     hlt_loop();

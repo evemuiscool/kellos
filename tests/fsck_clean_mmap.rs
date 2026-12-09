@@ -37,8 +37,7 @@ fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 
 fn run(argv: &[&str]) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
-    let pid = process::spawn(argv[0], argv).expect("spawn");
-    tty::set_foreground(pid);
+    let pid = process::spawn_foreground(argv[0], argv).expect("spawn");
     let st = process::wait_blocking(pid);
     let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
     (st, String::from_utf8_lossy(&out).into_owned())

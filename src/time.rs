@@ -91,7 +91,7 @@ pub fn init() {
         let give_up = unsafe { core::arch::x86_64::_rdtsc() } + 4_000_000_000;
         while TICKS.load(Ordering::Relaxed) == t {
             if unsafe { core::arch::x86_64::_rdtsc() } > give_up { return false; }
-            core::hint::spin_loop();
+            crate::sync::cpu_relax();
         }
         true
     };
@@ -195,7 +195,7 @@ pub fn ns_to_tsc(ns: u64) -> u64 {
 pub fn ndelay(ns: u64) {
     let hz = match TSC_HZ.load(Ordering::Relaxed) { 0 => 3_000_000_000, h => h };
     let end = unsafe { core::arch::x86_64::_rdtsc() }.saturating_add((ns as u128 * hz as u128 / 1_000_000_000) as u64);
-    while unsafe { core::arch::x86_64::_rdtsc() } < end { core::hint::spin_loop(); }
+    while unsafe { core::arch::x86_64::_rdtsc() } < end { crate::sync::cpu_relax(); }
 }
 
 /// Busy-wait `us` microseconds on the TSC.
@@ -204,5 +204,5 @@ pub fn udelay(us: u64) { ndelay(us.saturating_mul(1000)) }
 /// Busy-wait `ms` milliseconds.
 pub fn delay_ms(ms: u64) {
     let end = tsc_deadline_ms(ms);
-    while !tsc_passed(end) { core::hint::spin_loop(); }
+    while !tsc_passed(end) { crate::sync::cpu_relax(); }
 }

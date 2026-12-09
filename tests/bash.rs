@@ -44,8 +44,7 @@ fn run(argv: &[&str], script: &str) -> (i32, String) {
         *tty::CAPTURE.lock() = Some(Vec::new());
         tty::SCRIPT.lock().extend(script.bytes());
     });
-    let pid = process::spawn("/bin/bash", argv).unwrap();
-    tty::set_foreground(pid);
+    let pid = process::spawn_foreground("/bin/bash", argv).unwrap();
     let st = process::wait_blocking(pid);
     let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
     (st, String::from_utf8_lossy(&out).into())

@@ -12,8 +12,8 @@
 //! Locking: `IOREMAP` before `VMALLOC` (never both needed today), both before the heap
 //! and the frame allocator (see memory.rs). The VA maps live on the kernel heap.
 //!
-//! TLB: unmapping flushes the local TLB entry (`invlpg`). With SMP this will need a
-//! shootdown before the VA or the frames are reused.
+//! TLB: unmapping shoots the entry down on every CPU (tlb.rs) before the VA or the
+//! frames can be reused.
 use crate::frame;
 use crate::memory::{self, pte, RegionTables, SLOT_SIZE};
 use crate::pat::CacheType;
@@ -263,7 +263,7 @@ fn uncache_physmap_alias(start: u64, end: u64) {
                 crate::serial_println!("[ioremap] physical-map page {:#x} (+{:#x}) holds RAM and MMIO; its WB alias is kept", base, page);
             } else {
                 unsafe { *entry = want };
-                x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(memory::phys_offset() + base));
+                crate::tlb::flush_kernel(memory::phys_offset() + base, 1);
             }
         }
         pa = base + page;

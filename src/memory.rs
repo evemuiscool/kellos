@@ -197,7 +197,7 @@ impl RegionTables {
             let l1 = *e & pte::ADDR;
             if raw_table(l1).iter().any(|&x| x & pte::PRESENT != 0) { return Err("page already mapped"); }
             *e = 0;
-            x86_64::instructions::tlb::flush_all(); // paging-structure caches may hold the old L1
+            crate::tlb::flush_kernel_all(); // paging-structure caches may hold the old L1
             crate::frame::free_frame(x86_64::PhysAddr::new(l1));
         }
         *e = (pa & pte::ADDR & !0x1F_FFFF) | flags | pte::HUGE;
@@ -222,7 +222,7 @@ impl RegionTables {
             *e1 = 0;
             (pa, 4096)
         };
-        x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        crate::tlb::flush_kernel(va, 1); // every CPU: kernel mappings are shared
         Some(r)
     }
 }
@@ -369,7 +369,7 @@ fn check_pml4() {
 pub fn clear_kernel_slot(slot: usize) {
     let l4 = unsafe { &mut *((phys_offset() + Cr3::read().0.start_address().as_u64()) as *mut PageTable) };
     l4[slot].set_unused();
-    x86_64::instructions::tlb::flush_all();
+    crate::tlb::flush_kernel_all();
 }
 
 /// Log which PML4 slots the kernel's page table uses.

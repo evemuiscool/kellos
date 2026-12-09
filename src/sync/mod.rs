@@ -19,7 +19,13 @@
 //! - Spinlocks raise the per-CPU preempt count; `might_sleep()` (called by every sleeping
 //!   primitive) panics if a sleep is attempted while it is non-zero, in a hard IRQ, or in a
 //!   softirq. Taking a spinlock this CPU already holds panics rather than hanging.
-//! - Code that assumes there is a single CPU is marked `// UP-only:` with the reason.
+//! - Several CPUs run kernel code at once (smp.rs). The kernel is not preemptible, so a
+//!   task only changes CPU when it sleeps, and the per-CPU counts below are always zero
+//!   at that point. Device interrupts all go to CPU 0; timer interrupts and IPIs come to
+//!   every CPU.
+//! - Every spin loop calls `tlb::poll()` (spinlocks do it for you): a CPU waiting with
+//!   interrupts off must still answer TLB shootdowns, or two CPUs can wait for each
+//!   other forever.
 //!
 //! # Lock ordering
 //!
@@ -67,7 +73,9 @@
 //!    `net::NET_WQ`, `tty::TTY_WQ`, pipe `readq`/`writeq`, process `child_wq`, futex waiters,
 //!    `workqueue::{WORK_WQ, DONE_WQ}`, `tasklet::KSOFTIRQD_WQ`, `ahci`/`nvme` `COMPLETION_WQ`, ...
 //!    Wait conditions run with no queue lock held, so they may take any lock.
-//! 16. `process::SCHED` (process table, run state). Never wake a `WaitQueue` under it.
+//! 16. `process::SCHED` (process table, run queue shared by all CPUs, run state). Never
+//!     wake a `WaitQueue` under it. Queuing a task sends a reschedule IPI under it (an
+//!     ICR write, no lock).
 //! 17. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
 //!    except `TERMIOS` -> others in `set_termios`), `keyboard::{DECODER, RAW, QUEUE}` (the
 //!    xHCI event work holds its `Xhci` (14) while feeding `RAW`)
@@ -76,6 +84,7 @@
 //! 20. `memory::MEMORY` -> heap `allocator::ALLOCATOR` -> `frame::BUDDY`, `vmm::{VMALLOC, IOREMAP}`
 //!     (MEMORY's users allocate; heap growth takes the frame allocator and vmalloc)
 //! 21. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
+//!     `tlb::LOCK` (one shootdown in flight; taken under any lock, interrupts off),
 //!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `nvme::CONTROLLERS`,
 //!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS, ACK_REGS}`, `hw::SKIPPED`,
 //!     `workqueue::Q` (queue, item state and flush sequence numbers; wakes happen after
@@ -97,6 +106,15 @@
 //! Any lock may be held while calling the heap allocator (`ALLOCATOR` and below are leaves
 //! with respect to everything above them), and `serial_println!` may be used under any
 //! lock except `SERIAL1`/`RING` themselves.
+/// Body of a busy-wait loop: a pause, and an answer to any pending TLB shootdown (a CPU
+/// spinning with interrupts off would otherwise block it forever). Use it in every
+/// spin loop instead of `core::hint::spin_loop()`.
+#[inline]
+pub fn cpu_relax() {
+    core::hint::spin_loop();
+    crate::tlb::poll();
+}
+
 pub mod mutex;
 pub mod percpu;
 pub mod spinlock;

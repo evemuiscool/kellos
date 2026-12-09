@@ -46,8 +46,7 @@ fn take_capture() -> String {
 /// Run a program in the foreground; returns (wait status, output).
 fn run(path: &str, argv: &[&str], stdin: &str) -> (i32, String) {
     start_capture(stdin);
-    let pid = process::spawn(path, argv).expect("spawn failed");
-    tty::set_foreground(pid);
+    let pid = process::spawn_foreground(path, argv).expect("spawn failed");
     let st = process::wait_blocking(pid);
     (st, take_capture())
 }

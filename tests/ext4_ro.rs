@@ -305,8 +305,7 @@ exit 0
         *tty::CAPTURE.lock() = Some(Vec::new());
         tty::SCRIPT.lock().extend(script.bytes());
     });
-    let pid = process::spawn("/bin/sh", &["sh"]).unwrap();
-    tty::set_foreground(pid);
+    let pid = process::spawn_foreground("/bin/sh", &["sh"]).unwrap();
     let st = process::wait_blocking(pid);
     let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
     let out = String::from_utf8_lossy(&out).into_owned();

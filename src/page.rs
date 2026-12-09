@@ -231,7 +231,7 @@ pub fn count_flagged(f: u32) -> u64 {
 // ---------------- page lock ----------------
 
 /// Woken whenever a page is unlocked (one queue for all pages: waiters re-check their
-/// own page). UP-only in spirit: with many CPUs a hashed set of queues scales better.
+/// own page). Fine for a few CPUs; with many, a hashed set of queues scales better.
 pub static PAGE_WQ: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
 
 impl Page {

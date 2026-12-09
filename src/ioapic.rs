@@ -84,7 +84,7 @@ pub fn init(madt: &acpi::Madt) -> Result<(), &'static str> {
     }
     IOAPICS.call_once(|| v);
     // NMI sources: a GSI that delivers NMI to the boot CPU.
-    let dest = crate::lapic::id() << 24;
+    let dest = crate::lapic::irq_target() << 24;
     for n in &madt.nmi_sources {
         if let Some((a, pin)) = for_gsi(n.gsi) {
             let mut low = DELIVERY_NMI;
@@ -133,7 +133,7 @@ pub fn route(src: IrqSource) -> Result<u8, &'static str> {
     if level { low |= LEVEL; }
     if active_low { low |= ACTIVE_LOW; }
     let _g = LOCK.lock();
-    a.set_entry(pin, low, crate::lapic::id() << 24);
+    a.set_entry(pin, low, crate::lapic::irq_target() << 24);
     Ok(vector)
 }
 

@@ -22,6 +22,8 @@ const LVT_TIMER: u32 = 0x320;
 const LVT_LINT0: u32 = 0x350;
 const LVT_LINT1: u32 = 0x360;
 const LVT_ERROR: u32 = 0x370;
+const ICR_LOW: u32 = 0x300;
+const ICR_HIGH: u32 = 0x310;
 const TIMER_INIT: u32 = 0x380;
 const TIMER_CURRENT: u32 = 0x390;
 const TIMER_DIVIDE: u32 = 0x3E0;
@@ -59,6 +61,11 @@ pub fn virt_base() -> u64 { BASE.load(Ordering::Relaxed) }
 
 /// This CPU's APIC ID.
 pub fn id() -> u32 { read(ID) >> 24 }
+
+/// The APIC ID device interrupts are sent to: the boot CPU's. Every I/O APIC route and
+/// MSI goes there (handlers and their bottom halves run on CPU 0), whichever CPU set
+/// the device up.
+pub fn irq_target() -> u32 { crate::sync::percpu::cpu(0).apic_id.load(Ordering::Relaxed) }
 
 pub fn version() -> u32 { read(VERSION) & 0xFF }
 
@@ -116,6 +123,65 @@ pub fn init(madt: Option<&acpi::Madt>, pass_through_8259: bool) -> Result<(), &'
 pub fn mask_lint0() {
     if read(LVT_LINT0) & 0x700 == DELIVERY_EXTINT { write(LVT_LINT0, MASKED); }
 }
+
+// ---------- inter-processor interrupts ----------
+
+const ICR_PENDING: u32 = 1 << 12;
+const ICR_ASSERT: u32 = 1 << 14;
+const ICR_LEVEL: u32 = 1 << 15;
+const ICR_INIT: u32 = 0b101 << 8;
+const ICR_STARTUP: u32 = 0b110 << 8;
+const ICR_NMI: u32 = 0b100 << 8;
+const ICR_ALL_BUT_SELF: u32 = 0b11 << 18;
+
+/// Write the ICR (destination first, then the command, which sends) and wait until the
+/// LAPIC has accepted it. Interrupts are off meanwhile: an interrupt handler sending
+/// its own IPI between the two writes would change our destination.
+fn icr_send(dest: u32, cmd: u32) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut spins = 0u32;
+        while read(ICR_LOW) & ICR_PENDING != 0 && spins < 1_000_000 { spins += 1; crate::sync::cpu_relax(); }
+        write(ICR_HIGH, dest << 24);
+        write(ICR_LOW, cmd);
+        spins = 0;
+        while read(ICR_LOW) & ICR_PENDING != 0 && spins < 1_000_000 { spins += 1; crate::sync::cpu_relax(); }
+    });
+}
+
+/// A fixed interrupt on `vector` to the CPU with APIC ID `apic_id`.
+pub fn send_ipi(apic_id: u32, vector: u8) { icr_send(apic_id, vector as u32) }
+
+/// An NMI to every other CPU (stopping them after a panic: works with interrupts off).
+pub fn send_nmi_all_but_self() { icr_send(0, ICR_NMI | ICR_ALL_BUT_SELF | ICR_ASSERT) }
+
+/// INIT (assert, then the level de-assert old CPUs want) to `apic_id`.
+pub fn send_init(apic_id: u32) {
+    icr_send(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
+    icr_send(apic_id, ICR_INIT | ICR_LEVEL);
+}
+
+/// STARTUP: `apic_id` starts in real mode at `page` << 12.
+pub fn send_startup(apic_id: u32, page: u8) { icr_send(apic_id, ICR_STARTUP | page as u32) }
+
+/// An AP's timer: same input clock as the boot CPU's (they share the bus clock), so
+/// it reuses the calibration instead of measuring against the (shared) PIT again.
+pub fn copy_timer_calibration(from_apic: u32) {
+    let (from, me) = (from_apic as usize % MAX_CPUS, id() as usize % MAX_CPUS);
+    TIMER_HZ[me].store(TIMER_HZ[from].load(Ordering::Relaxed), Ordering::Relaxed);
+    TIMER_COUNT[me].store(TIMER_COUNT[from].load(Ordering::Relaxed), Ordering::Relaxed);
+    write(TIMER_DIVIDE, 0b0011);
+}
+
+/// Periodic mode with the calibrated count (machines without a usable TSC).
+pub fn start_periodic() {
+    write(TIMER_DIVIDE, 0b0011);
+    write(LVT_TIMER, PERIODIC | TIMER_VECTOR as u32);
+    write(TIMER_INIT, timer_count());
+}
+
+/// Stop the timer (idle CPU in periodic mode) / restart it.
+pub fn stop_timer() { write(TIMER_INIT, 0) }
+pub fn restart_periodic() { write(TIMER_INIT, timer_count()) }
 
 /// Read and clear the error status register.
 pub fn error_status() -> u32 { write(ESR, 0); read(ESR) }

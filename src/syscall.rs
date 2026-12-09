@@ -276,15 +276,11 @@ pub struct SyscallFrame {
     pub r11: u64, pub rcx: u64, pub user_rsp: u64,
 }
 
-/// Top of the current process's kernel stack (updated on every context switch).
-// UP-only: the syscall entry stub switches stacks through these two globals before it
-// can touch anything per-CPU. With several CPUs they must live in a per-CPU area
-// reached through GS (swapgs on entry), step 4e.
-static mut KERNEL_STACK_TOP: u64 = 0;
-static mut USER_RSP_SCRATCH: u64 = 0;
+/// Set the stack the syscall entry switches to on this CPU (on every context switch).
+pub fn set_kernel_stack(top: u64) { crate::sync::percpu::this_cpu().kstack_top.store(top, Ordering::Relaxed) }
 
-pub fn set_kernel_stack(top: u64) { unsafe { KERNEL_STACK_TOP = top } }
-
+/// Per CPU: SYSCALL MSRs, and IA32_KERNEL_GS_BASE pointing at this CPU's per-CPU slot
+/// (the entry stub finds its stack there).
 pub fn init() {
     unsafe {
         Efer::update(|f| f.insert(EferFlags::SYSTEM_CALL_EXTENSIONS));
@@ -298,14 +294,23 @@ pub fn init() {
     LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
     // Interrupts stay off in the kernel until a syscall blocks (see process::schedule).
     SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG);
+    let slot = crate::sync::percpu::slot_addr(crate::sync::percpu::cpu_id());
+    x86_64::registers::model_specific::KernelGsBase::write(VirtAddr::new(slot));
 }
 
+/// The kernel never uses GS itself (`percpu::cpu_id` reads the GDT), so user space owns
+/// the GS base. Only here, where no register is free, is the per-CPU slot reached
+/// through IA32_KERNEL_GS_BASE: `swapgs`, save the user rsp in `gs:[8]`, load the
+/// kernel stack from `gs:[0]`, push the user rsp, `swapgs` back. Interrupts are off
+/// (SFMASK), so nothing can see the swapped state.
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
-        "mov [rip + {scratch}], rsp",
-        "mov rsp, [rip + {kstack}]",
-        "push qword ptr [rip + {scratch}]",
+        "swapgs",
+        "mov gs:[8], rsp",
+        "mov rsp, gs:[0]",
+        "push qword ptr gs:[8]",
+        "swapgs",
         "push rcx", "push r11",
         "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
         "push r9", "push r8", "push r10", "push rdx", "push rsi", "push rdi", "push rax",
@@ -317,8 +322,6 @@ unsafe extern "C" fn syscall_entry() {
         "pop r11", "pop rcx",
         "pop rsp",
         "sysretq",
-        scratch = sym USER_RSP_SCRATCH,
-        kstack = sym KERNEL_STACK_TOP,
         dispatch = sym dispatch,
     );
 }
@@ -362,8 +365,13 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::TIME => { let t = crate::time::unix_seconds(); if a0 != 0 { write_user(a0, t)?; } Ok(t) }
         nr::CLOCK_GETRES => { if a1 != 0 { write_user(a1, [0u64, 1])?; } Ok(0) }
         nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(a0, a1, a2),
-        nr::SCHED_GETAFFINITY => { if a1 < 8 { return_err(EINVAL) } else { write_user(a2, 1u64)?; Ok(8) } }
-        nr::GETCPU => { if a0 != 0 { write_user(a0, 0u32)?; } if a1 != 0 { write_user(a1, 0u32)?; } Ok(0) }
+        // Every task may run on every online CPU.
+        nr::SCHED_GETAFFINITY => { if a1 < 8 { return_err(EINVAL) } else { write_user(a2, crate::sync::percpu::online_mask())?; Ok(8) } }
+        nr::GETCPU => {
+            if a0 != 0 { write_user(a0, crate::sync::percpu::cpu_id() as u32)?; }
+            if a1 != 0 { write_user(a1, 0u32)?; }
+            Ok(0)
+        }
         nr::SENDMSG => sys_sendmsg(a0, a1),
         nr::RECVMSG => sys_recvmsg(a0, a1, a2),
         nr::SOCKET => sys_socket(a0, a1, a2),

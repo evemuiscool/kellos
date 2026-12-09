@@ -36,8 +36,7 @@ fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 #[test_case]
 fn stress_then_stop_without_sync() {
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
-    let pid = process::spawn("/usr/bin/fsstress", &["fsstress", "/disk", "64"]).expect("spawn");
-    tty::set_foreground(pid);
+    let pid = process::spawn_foreground("/usr/bin/fsstress", &["fsstress", "/disk", "64"]).expect("spawn");
     let st = process::wait_blocking(pid);
     let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
     let out = String::from_utf8_lossy(&out).into_owned();

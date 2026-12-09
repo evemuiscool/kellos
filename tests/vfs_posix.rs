@@ -33,8 +33,7 @@ fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 
 fn vfstest(test: &str, dir: &str) {
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
-    let pid = process::spawn("/usr/bin/vfstest", &["vfstest", test, dir]).expect("spawn vfstest");
-    tty::set_foreground(pid);
+    let pid = process::spawn_foreground("/usr/bin/vfstest", &["vfstest", test, dir]).expect("spawn vfstest");
     let st = process::wait_blocking(pid);
     let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
     let out = String::from_utf8_lossy(&out).into_owned();

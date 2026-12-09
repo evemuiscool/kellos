@@ -219,13 +219,27 @@ pub unsafe fn init(map: &'static [MemoryRegion], phys_offset: u64) {
     unsafe { core::ptr::write_bytes(state, 0, meta_bytes as usize) };
     unsafe { crate::page::init((phys_offset + meta + state_bytes) as usize, max_pfn) };
     let mut b = Buddy { phys_offset, state, max_pfn, zones: [FreeArea::new(), FreeArea::new()] };
+    // One page below 640 KiB is kept back for the APs' real-mode startup code (smp.rs):
+    // a STARTUP IPI can only point below 1 MiB, and nothing else can be counted on to
+    // leave one free.
+    let mut low = None;
     for (i, (s, e)) in usable(map).enumerate() {
         let e = if i == meta_region { meta } else { e };
+        let mut s = s;
+        if low.is_none() && s + PAGE <= e.min(LOW_LIMIT) { low = Some(s); s += PAGE; }
         b.add_range(s, e);
     }
+    if let Some(l) = low { LOW_PAGE.store(l, Ordering::Relaxed); }
     META_FRAMES.store(meta_bytes / PAGE, Ordering::Relaxed);
     *BUDDY.lock() = Some(b);
 }
+
+const LOW_LIMIT: u64 = 0xA0000;
+static LOW_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The page below 640 KiB reserved at boot for the AP startup trampoline (None if the
+/// memory map had no usable low memory).
+pub fn low_page() -> Option<u64> { match LOW_PAGE.load(Ordering::Relaxed) { 0 => None, p => Some(p) } }
 
 /// Allocate 2^order physically contiguous frames, aligned to their size.
 pub fn alloc_pages(order: usize, zone: Zone) -> Option<PhysAddr> {

@@ -33,7 +33,8 @@ impl Raw {
                     self.owner.store(0, Ordering::Release);
                     panic!("{} taken recursively on cpu {} at {}", name, me - 1, core::panic::Location::caller());
                 }
-                Err(_) => while self.owner.load(Ordering::Relaxed) != 0 { core::hint::spin_loop() },
+                // Answer TLB shootdowns while waiting: the holder may be waiting for us (tlb.rs).
+                Err(_) => while self.owner.load(Ordering::Relaxed) != 0 { crate::sync::cpu_relax(); },
             }
         }
     }

@@ -152,7 +152,8 @@ impl Controller {
         // wakes us (re-checking every 10 ms in case an interrupt is lost). Otherwise halt
         // between interrupts if they're on, or poll.
         let block = self.msix && crate::process::can_sleep();
-        let sleep = self.msix && x86_64::instructions::interrupts::are_enabled();
+        // Halting until the completion interrupt only works on the CPU it is sent to.
+        let sleep = self.msix && x86_64::instructions::interrupts::are_enabled() && crate::msi::targets_this_cpu();
         loop {
             if ready(q) { break; }
             if crate::time::tsc_passed(end) {
@@ -165,7 +166,7 @@ impl Controller {
                 x86_64::instructions::interrupts::disable();
                 if !ready(q) { x86_64::instructions::interrupts::enable_and_hlt(); } else { x86_64::instructions::interrupts::enable(); }
             } else {
-                core::hint::spin_loop();
+                crate::sync::cpu_relax();
             }
         }
         let e = entry(q);
@@ -219,7 +220,7 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     loop {
         if f() { return true; }
         if crate::time::tsc_passed(end) { return f(); }
-        core::hint::spin_loop();
+        crate::sync::cpu_relax();
     }
 }
 

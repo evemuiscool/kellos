@@ -59,6 +59,10 @@ impl<T: ?Sized> Mutex<T> {
     }
 
     pub fn is_locked(&self) -> bool { self.locked.load(Ordering::Relaxed) }
+    /// (locked, holder pid, waiters queued; None if the queue lock is busy). Debug dumps.
+    pub fn debug_state(&self) -> (bool, u64, Option<usize>) {
+        (self.is_locked(), self.owner.load(Ordering::Relaxed), self.wq.try_len())
+    }
     pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
 }
 

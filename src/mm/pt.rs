@@ -28,7 +28,7 @@ use crate::page;
 use alloc::vec::Vec;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::PhysFrame;
-use x86_64::{PhysAddr, VirtAddr};
+use x86_64::PhysAddr;
 
 pub const PRESENT: u64 = 1 << 0;
 pub const WRITABLE: u64 = 1 << 1;
@@ -63,9 +63,16 @@ fn l3_of(l4: PhysFrame) -> u64 {
 
 pub fn is_active(l4: PhysFrame) -> bool { Cr3::read().0 == l4 }
 
+/// Clear `bits` in a PTE atomically (the MMU of another CPU may be updating it).
+#[inline]
+pub fn clear_bits(e: &mut u64, bits: u64) {
+    unsafe { (*(e as *mut u64 as *const core::sync::atomic::AtomicU64)).fetch_and(!bits, core::sync::atomic::Ordering::AcqRel) };
+}
+
 #[inline]
 pub fn flush_page(l4: PhysFrame, va: u64) {
-    if is_active(l4) { x86_64::instructions::tlb::flush(VirtAddr::new(va)); }
+    // Here and on any other CPU that has this address space loaded (tlb.rs).
+    crate::tlb::flush_user(l4, va, 1);
 }
 
 /// A fresh address space: a PML4 copying the kernel's higher half, and an empty PML3
@@ -134,12 +141,15 @@ pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut
 }
 
 /// Unmap `[start, end)`: drop every mapped entry's frame reference (freeing frames
-/// nobody else uses), free page tables left empty, and flush the TLB if `l4` is active.
+/// nobody else uses), free page tables left empty, and flush the TLB on every CPU that
+/// has `l4` loaded. Frames and tables are only released after that flush, so no CPU can
+/// still reach them through a stale translation.
 /// Frames of SHARED entries the CPU marked dirty are pushed to `dirty` with a reference
 /// held (the caller tells the page cache, then drops it). Returns the pages unmapped.
 pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<u64>) -> u64 {
-    let active = is_active(l4);
     let l3 = table(l3_of(l4));
+    let mut release: Vec<u64> = Vec::new();
+    let mut tables: Vec<u64> = Vec::new();
     let mut n = 0;
     let mut freed_tables = false;
     let mut va = start;
@@ -157,8 +167,9 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
             while va < stop {
                 let e = &mut l1[((va >> 12) & 511) as usize];
                 if is_mapped(*e) {
-                    let old = core::mem::replace(e, 0);
-                    if active { x86_64::instructions::tlb::flush(VirtAddr::new(va)); }
+                    // Atomic: another CPU running this address space may be setting the
+                    // dirty bit right now.
+                    let old = unsafe { (*(e as *mut u64 as *const core::sync::atomic::AtomicU64)).swap(0, core::sync::atomic::Ordering::AcqRel) };
                     n += 1;
                     if old & SPECIAL == 0 {
                         let pa = frame_of(old);
@@ -166,14 +177,14 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
                             page::get_page(PhysAddr::new(pa));
                             dirty.push(pa);
                         }
-                        m.release_frame(PhysFrame::containing_address(PhysAddr::new(pa)));
+                        release.push(pa);
                     }
                 }
                 va += 4096;
             }
             if l1.iter().all(|&e| e == 0) {
                 l2[i2] = 0;
-                crate::frame::free_frame(PhysAddr::new(l1pa));
+                tables.push(l1pa);
                 freed_tables = true;
             }
         }
@@ -181,13 +192,16 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
         if va & ((1 << 30) - 1) == 0 || va >= end {
             if l2.iter().all(|&e| e & PRESENT == 0) {
                 l3[i3] = 0;
-                crate::frame::free_frame(PhysAddr::new(l2pa));
+                tables.push(l2pa);
                 freed_tables = true;
             }
         }
     }
-    // Freed page tables may still sit in the paging-structure caches.
-    if active && freed_tables { x86_64::instructions::tlb::flush_all(); }
+    // Freed page tables may still sit in the paging-structure caches: flush everything.
+    if freed_tables { crate::tlb::flush_user_all(l4); }
+    else if n > 0 { crate::tlb::flush_user(l4, start, (end - start).div_ceil(4096)); }
+    for pa in release { m.release_frame(PhysFrame::containing_address(PhysAddr::new(pa))); }
+    for t in tables { crate::frame::free_frame(PhysAddr::new(t)); }
     n
 }
 
@@ -204,7 +218,7 @@ pub fn move_range(m: &mut Memory, l4: PhysFrame, from: u64, to: u64, len: u64) -
     let mut none = Vec::new();
     zap(m, l4, from, from + len, &mut none); // nothing left: just frees empty tables
     debug_assert!(none.is_empty());
-    if is_active(l4) { x86_64::instructions::tlb::flush_all(); }
+    crate::tlb::flush_user_all(l4);
     true
 }
 
