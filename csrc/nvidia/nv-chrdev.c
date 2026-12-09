@@ -50,6 +50,7 @@ static nv_file_t *nv_alloc_file(struct file *f) {
     nvf->file = f;
     spin_lock_init(&nvf->fp_lock);
     init_waitqueue_head(&nvf->waitqueue);
+    init_rwsem(&nvf->va_lock);
     return nvf;
 }
 
@@ -60,6 +61,8 @@ static void nv_free_file(nv_file_t *nvf) {
         kfree(e);
     }
     kfree(nvf->attached_gpus);
+    nv_file_free_mmap(nvf);
+    rwsem_destroy(&nvf->va_lock);
     destroy_waitqueue_head(&nvf->waitqueue);
     kfree(nvf);
 }
@@ -129,8 +132,8 @@ static int nvidia_release(struct file *f) {
     }
     up(&dev->ldata_lock);
 
-    /* (Linux also frees system memory RM allocated through this file: nv_alloc_t's on
-     * its free list, from user mappings, which don't exist yet.) */
+    /* The file's mapping context (and its reference to system memory) goes with it
+     * (nv_free_file). Mappings made from it held the file open, so none are left. */
     f->private_data = NULL;
     nv_free_file(nvf);
     return 0;
@@ -422,6 +425,7 @@ static const struct file_operations nvidia_fops = {
     .open = nvidia_open,
     .release = nvidia_release,
     .unlocked_ioctl = nvidia_ioctl,
+    .mmap = nvidia_mmap,
     .poll = nvidia_poll,
 };
 

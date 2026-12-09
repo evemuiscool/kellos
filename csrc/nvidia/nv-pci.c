@@ -329,6 +329,7 @@ static int nv_pci_probe(struct pci_dev *pci_dev, const struct pci_device_id *id)
     /* Linux's nv_lock_init_locks. */
     sema_init(&d->ldata_lock, 1);
     sema_init(&d->mmap_lock, 1);
+    d->safe_to_mmap = NV_TRUE;
     d->irq = -1;
     atomic64_set(&d->usage_count, 0);
     if (!rm_init_event_locks(sp, nv)) goto err_free;

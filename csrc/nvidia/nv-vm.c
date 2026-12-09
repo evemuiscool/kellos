@@ -20,16 +20,6 @@
 
 /* ---------------- system memory ---------------- */
 
-typedef struct nv_sysmem {
-    NvU64 num_pages;       /* 4 KiB pages */
-    NvU32 cache_type;      /* NV_MEMORY_* */
-    NvU32 chunk_pages;     /* pages per physically contiguous chunk (contig: num_pages) */
-    NvBool contig;
-    NvBool uncached_alias; /* the physical-map alias was switched away from WB */
-    atomic64_t usage_count;
-    NvU64 phys[];          /* each 4 KiB page */
-} nv_sysmem_t;
-
 /* Allocations that must sit below a device's DMA limit. 0: anywhere. Only GPUs have
  * one; RM also allocates for the control device and for no device at all. RM sets
  * nv->force_dma32_alloc around allocations that must be 32-bit addressable
@@ -84,6 +74,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     m->cache_type = cache_type;
     m->chunk_pages = chunk;
     m->contig = contiguous;
+    m->owned = NV_TRUE;
 
     NvU64 limit = nv_dma_limit(nv);
     NvU64 done = 0;
@@ -118,13 +109,106 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     return NV_OK;
 }
 
-NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *nv, NvU32 page_count, NvBool contiguous, NvU32 cache_type, void *priv_data) {
-    nv_sysmem_t *m = priv_data;
-    nv_printf(NV_DBG_MEMINFO, "NVRM: VM: nv_free_pages: 0x%x\n", page_count);
-    /* (Linux defers the free while user mappings remain; there are none yet.) */
-    if (!atomic64_dec_and_test(&m->usage_count)) return NV_OK;
-    nv_sysmem_free_chunks(m, m->num_pages);
+void nv_sysmem_put(nv_sysmem_t *m) {
+    if (!atomic64_dec_and_test(&m->usage_count)) return;
+    if (m->owned) nv_sysmem_free_chunks(m, m->num_pages);
     kvfree(m);
+}
+
+/* RM is done with it. User mappings of it (and files set up to map it) hold their own
+ * references: the pages stay until the last goes, as Linux's nv_alloc_release. */
+NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *nv, NvU32 page_count, NvBool contiguous, NvU32 cache_type, void *priv_data) {
+    nv_printf(NV_DBG_MEMINFO, "NVRM: VM: nv_free_pages: 0x%x\n", page_count);
+    nv_sysmem_put(priv_data);
+    return NV_OK;
+}
+
+/* A record for pages that belong to someone else, with RM's reference. */
+static nv_sysmem_t *nv_sysmem_wrap(NvU64 page_count, NvU32 cache_type) {
+    nv_sysmem_t *m = kvzalloc(sizeof *m + (size_t)page_count * sizeof(NvU64), GFP_KERNEL);
+    if (!m) return NULL;
+    m->num_pages = page_count;
+    m->cache_type = cache_type;
+    m->chunk_pages = 1;
+    atomic64_set(&m->usage_count, 1);
+    return m;
+}
+
+/* Pages RM got from elsewhere (vGPU guest memory, carveouts): Linux's nv_alias_pages. */
+NV_STATUS NV_API_CALL nv_alias_pages(nv_state_t *nv, NvU32 page_cnt, NvU64 page_size, NvU32 contiguous, NvU32 cache_type,
+                                     NvU64 guest_id, NvU64 *pte_array, NvBool carveout, void **priv_data) {
+    nv_sysmem_t *m = nv_sysmem_wrap(page_cnt, cache_type);
+    if (!m) return NV_ERR_NO_MEMORY;
+    m->contig = contiguous != 0;
+    m->physical = NV_TRUE;
+    for (NvU32 i = 0; i < page_cnt; i++)
+        m->phys[i] = contiguous ? pte_array[0] + ((NvU64)i << PAGE_SHIFT) : pte_array[i];
+    (void)page_size;
+    (void)guest_id;
+    (void)carveout;
+    *priv_data = m;
+    return NV_OK;
+}
+
+/* Physical pages RM describes by address only (e.g. from os_lookup_user_io_memory). */
+NV_STATUS NV_API_CALL nv_register_phys_pages(nv_state_t *nv, NvU64 *phys_addr, NvU64 page_count, NvU32 cache_type,
+                                             void **priv_data) {
+    nv_sysmem_t *m = nv_sysmem_wrap(page_count, cache_type);
+    if (!m) return NV_ERR_NO_MEMORY;
+    m->physical = NV_TRUE;
+    for (NvU64 i = 0; i < page_count; i++) m->phys[i] = phys_addr[i];
+    *priv_data = m;
+    return NV_OK;
+}
+
+void NV_API_CALL nv_unregister_phys_pages(nv_state_t *nv, void *priv_data) { nv_sysmem_put(priv_data); }
+
+/* User memory os_lock_user_pages pinned: *priv_data is its page array on entry, the
+ * record on return; unregistering hands the array back for os_unlock_user_pages.
+ * Linux records these as NV_MEMORY_UNCACHED (the CPU side stays write-back). */
+NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, NvU64 *phys_addr, void *import_priv,
+                                             void **priv_data, NvBool unencrypted) {
+    nv_printf(NV_DBG_MEMINFO, "NVRM: VM: nv_register_user_pages: 0x%llx\n", page_count);
+    const NvU64 *pinned = *priv_data;
+    nv_sysmem_t *m = nv_sysmem_wrap(page_count, NV_MEMORY_UNCACHED);
+    if (!m) return NV_ERR_NO_MEMORY;
+    m->user = NV_TRUE;
+    for (NvU64 i = 0; i < page_count; i++) m->phys[i] = phys_addr[i] = pinned[i];
+    m->user_pages = *priv_data;
+    m->import_priv = import_priv;
+    (void)unencrypted;
+    *priv_data = m;
+    return NV_OK;
+}
+
+void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_count, void **import_priv, void **priv_data) {
+    nv_sysmem_t *m = *priv_data;
+    nv_printf(NV_DBG_MEMINFO, "NVRM: VM: nv_unregister_user_pages: 0x%llx\n", page_count);
+    WARN_ON(!m->user);
+    *priv_data = m->user_pages;
+    if (import_priv) *import_priv = m->import_priv;
+    nv_sysmem_put(m);
+}
+
+/* Imported scatter-gather tables come only from dma-buf, which isn't supported
+ * (nv_dma_import_sgt fails first). */
+NV_STATUS NV_API_CALL nv_register_sgt(nv_state_t *nv, NvU64 *phys_addr, NvU64 page_count, NvU32 cache_type, void **priv_data,
+                                      struct sg_table *import_sgt, void *import_priv, NvBool is_peer_mmio) {
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+void NV_API_CALL nv_unregister_sgt(nv_state_t *nv, struct sg_table **import_sgt, void **import_priv, void *priv_data) {
+    WARN_ON(1);
+}
+
+/* Linux hands out struct page pointers; ours are physical addresses (nothing in RM
+ * looks inside them: it passes them back to us). */
+NV_STATUS NV_API_CALL nv_get_phys_pages(void *pAllocPrivate, void *pPages, NvU32 *pNumPages) {
+    nv_sysmem_t *m = pAllocPrivate;
+    if (!pNumPages || !pPages) return NV_ERR_INVALID_ARGUMENT;
+    NvU32 n = *pNumPages < m->num_pages ? *pNumPages : (NvU32)m->num_pages;
+    for (NvU32 i = 0; i < n; i++) ((NvU64 *)pPages)[i] = m->phys[i];
+    *pNumPages = n;
     return NV_OK;
 }
 
@@ -135,6 +219,10 @@ NV_STATUS NV_API_CALL nv_get_num_phys_pages(void *pAllocPrivate, NvU32 *pNumPage
     return NV_OK;
 }
 
+/* What nv_alloc_kernel_mapping's *pPrivate says about the mapping. */
+#define NV_KMAP_VMAP ((void *)1)
+#define NV_KMAP_IOREMAP ((void *)2)
+
 /* A kernel virtual address for `size` bytes at page `pageIndex` + `pageOffset` of an
  * allocation. Within one page that is the physical-map address (its cache type was
  * set at allocation); across pages, a vmap with the allocation's cache type. */
@@ -142,24 +230,38 @@ void *NV_API_CALL nv_alloc_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, N
                                           NvU64 size, void **pPrivate) {
     nv_sysmem_t *m = pAllocPrivate;
     if (pageIndex >= m->num_pages) return NULL;
-    if (size + pageOffset <= PAGE_SIZE) {
+    NvU64 total = size + pageOffset;
+    NvU64 n = (total + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    if (pageIndex + n > m->num_pages) return NULL;
+    if (m->physical && !rk_is_ram(m->phys[pageIndex], PAGE_SIZE)) {
+        /* Device memory: one ioremap, so the pages must be contiguous. */
+        for (NvU64 i = 1; i < n; i++)
+            if (m->phys[pageIndex + i] != m->phys[pageIndex] + i * PAGE_SIZE) return NULL;
+        void *va = rk_ioremap(m->phys[pageIndex], n * PAGE_SIZE, m->cache_type == NV_MEMORY_WRITECOMBINED ? RK_CACHE_WC : RK_CACHE_UC_MINUS);
+        if (!va) return NULL;
+        *pPrivate = NV_KMAP_IOREMAP;
+        return (u8 *)va + pageOffset;
+    }
+    /* RAM. Owned memory's physical-map alias already has the allocation's cache type;
+     * other RAM (user pages) stays write-back there, as the CPU uses it. */
+    if (total <= PAGE_SIZE) {
         *pPrivate = NULL;
         return (u8 *)phys_to_virt(m->phys[pageIndex]) + pageOffset;
     }
-    size += pageOffset;
-    NvU64 n = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
-    if (pageIndex + n > m->num_pages) return NULL;
-    void *va = rk_vmap((const u64 *)&m->phys[pageIndex], n, m->cache_type == NV_MEMORY_CACHED ? RK_CACHE_WB : RK_CACHE_UC);
+    bool wb = m->cache_type == NV_MEMORY_CACHED || !m->owned;
+    void *va = rk_vmap((const u64 *)&m->phys[pageIndex], n, wb ? RK_CACHE_WB : RK_CACHE_UC);
     if (!va) {
         nv_printf(NV_DBG_ERRORS, "NVRM: failed to map pages!\n");
         return NULL;
     }
-    *pPrivate = (void *)(uintptr_t)n;
+    *pPrivate = NV_KMAP_VMAP;
     return (u8 *)va + pageOffset;
 }
 
 void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, void *address, void *pPrivate) {
-    if (pPrivate) vunmap((void *)((uintptr_t)address & PAGE_MASK));
+    void *base = (void *)((uintptr_t)address & PAGE_MASK);
+    if (pPrivate == NV_KMAP_VMAP) vunmap(base);
+    else if (pPrivate == NV_KMAP_IOREMAP) iounmap(base);
 }
 
 /* RM uses these on memory it pinned or allocated itself, to keep pages alive while it

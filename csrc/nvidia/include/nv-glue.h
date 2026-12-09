@@ -79,10 +79,11 @@ typedef struct nv_dev {
     nvq_item_t bh_item, bh_unlocked_item;
     void *isr_bh_unlocked_mutex;
     struct timer_list rc_timer;   /* nv_start_rc_timer: rm_run_rc_callback every second */
-    /* User-mapping revocation state (nv_acquire_mmap_lock and friends). No mappings
-     * of GPU memory exist yet, so this is bookkeeping only. */
+    /* User mappings of the GPU's BARs (nv-mmap.c). RM revokes them around power
+     * transitions under mmap_lock; faults then wait for safe_to_mmap. */
     struct semaphore mmap_lock;
     NvBool all_mappings_revoked, safe_to_mmap;
+    NvBool gpu_wakeup_callback_needed;
 } nv_dev_t;
 
 static inline nv_dev_t *nv_dev_of(nv_state_t *nv) { return (nv_dev_t *)nv->os_state; }
@@ -105,11 +106,46 @@ typedef struct nv_file {
     NvBool dataless_event_pending;
     NvU32 *attached_gpus;                  /* NV_ESC_ATTACH_GPUS_TO_FD */
     size_t num_attached_gpus;
+    /* What mmap() of this file maps (nv-mmap.c): RM sets it in NV_ESC_RM_MAP_MEMORY
+     * (nv_add_mapping_context_to_file), once per file, as on Linux. */
+    struct rw_semaphore va_lock;
+    struct nv_mmap_ctx *mmap_ctx;
 } nv_file_t;
 
 static inline nv_file_t *nv_file_of(nv_file_private_t *nvfp) { return container_of(nvfp, nv_file_t, nvfp); }
 
 int nv_module_state_init(nvidia_stack_t *sp);
+
+/* ---------------- memory RM tracks (nv-vm.c), Linux's nv_alloc_t ---------------- */
+
+/* One allocation's pages, as RM's pAllocPrivate: system memory nv_alloc_pages
+ * allocated (owned), or pages registered with RM (user pages, physical addresses,
+ * aliased guest/carveout pages) that belong to someone else. */
+typedef struct nv_sysmem {
+    NvU64 num_pages;       /* 4 KiB pages */
+    NvU32 cache_type;      /* NV_MEMORY_* */
+    NvU32 chunk_pages;     /* pages per physically contiguous chunk (contig: num_pages) */
+    NvBool contig;
+    NvBool owned;          /* nv_alloc_pages's frames: freed with the allocation */
+    NvBool uncached_alias; /* the physical-map alias was switched away from WB */
+    NvBool user;           /* nv_register_user_pages: user_pages goes back to RM */
+    NvBool physical;       /* nv_register_phys_pages / nv_alias_pages: maybe not RAM */
+    void *user_pages;
+    void *import_priv;
+    atomic64_t usage_count; /* RM's reference + user mappings (+ files set up to map it) */
+    NvU64 phys[];          /* each 4 KiB page */
+} nv_sysmem_t;
+
+/* Drop a reference; the last one frees it (and owned frames). May sleep. */
+void nv_sysmem_put(nv_sysmem_t *m);
+
+/* ---------------- user mappings (nv-mmap.c) ---------------- */
+
+struct file;
+struct vm_area_struct;
+int nvidia_mmap(struct file *f, struct vm_area_struct *vma);
+/* The file is closing: drop its mapping context. */
+void nv_file_free_mmap(nv_file_t *nvf);
 int nv_register_chrdev(void);
 
 /* ---------------- GPUs (nv-pci.c) ---------------- */

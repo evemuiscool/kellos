@@ -20,6 +20,9 @@
 #include "class/cl2080.h"
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrl2080/ctrl2080fb.h"
+#include "class/cl003e.h"
+#include "class/cl0040.h"
+#include "nv-unix-nvos-params-wrappers.h"
 
 #define NV_IOCTL(nr, T) _IOWR_NV(NV_IOCTL_MAGIC, nr, sizeof(T))
 #define _IOWR_NV(type, nr, size) ((3UL << 30) | ((unsigned long)(size) << 16) | ((unsigned long)(type) << 8) | (nr))
@@ -60,6 +63,78 @@ static long rm_alloc(int fd, NvHandle root, NvHandle parent, NvHandle handle, Nv
     long r = ioctl(fd, NV_IOCTL(NV_ESC_RM_ALLOC, NVOS21_PARAMETERS), &a);
     *st = a.status;
     return r;
+}
+
+#define MAP_SHARED 1
+
+/* Map RM memory object `hMemory` into this process as NVIDIA's libraries do: RM
+ * records the mapping on a fresh fd of `dev` (NV_ESC_RM_MAP_MEMORY), then that fd is
+ * mmap()ed at offset 0. Returns the address (or 0); *mapfd and *cookie for unmapping. */
+static volatile NvU32 *rm_map(int ctl, const char *dev, NvHandle client, NvHandle hDevice, NvHandle hMemory,
+                              NvU64 size, int *mapfd, NvP64 *cookie) {
+    *mapfd = open(dev, O_RDWR, 0);
+    if (*mapfd < 0) { fail("open the mapping fd", *mapfd); return 0; }
+    nv_ioctl_nvos33_parameters_with_fd m = { .params = { .hClient = client, .hDevice = hDevice, .hMemory = hMemory,
+                                                         .offset = 0, .length = size }, .fd = *mapfd };
+    long r = ioctl(ctl, NV_IOCTL(NV_ESC_RM_MAP_MEMORY, nv_ioctl_nvos33_parameters_with_fd), &m);
+    if (r != 0 || m.params.status != NV_OK) { fail("RM_MAP_MEMORY", m.params.status); close(*mapfd); return 0; }
+    *cookie = m.params.pLinearAddress;
+    void *p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, *mapfd, 0);
+    if ((long)p < 0 && (long)p > -4096) { fail("mmap", (long)p); close(*mapfd); return 0; }
+    return p;
+}
+
+static void rm_unmap(int ctl, NvHandle client, NvHandle hDevice, NvHandle hMemory, volatile NvU32 *p, NvU64 size,
+                     int mapfd, NvP64 cookie) {
+    munmap((void *)p, size);
+    NVOS34_PARAMETERS u = { .hClient = client, .hDevice = hDevice, .hMemory = hMemory, .pLinearAddress = cookie };
+    long r = ioctl(ctl, NV_IOCTL(NV_ESC_RM_UNMAP_MEMORY, NVOS34_PARAMETERS), &u);
+    CHECK(r == 0 && u.status == NV_OK, u.status);
+    close(mapfd);
+}
+
+/* Allocate `size` bytes of class `cls` (video or system memory), map it, write a
+ * pattern, unmap, map it again (a new fd and VMA) and check the pattern is still
+ * there: the CPU really reaches that memory (for video memory: through BAR1). */
+static void mem_test(int ctl, NvHandle client, NvHandle hDevice, const char *dev, NvU32 cls, NvU32 attr, NvU64 size,
+                     const char *what) {
+    const NvHandle hMem = 0xcaf00010;
+    NvU32 st;
+    NV_MEMORY_ALLOCATION_PARAMS ap = { .owner = client, .type = NVOS32_TYPE_IMAGE, .attr = attr, .size = size };
+    long r = rm_alloc(ctl, client, hDevice, hMem, cls, &ap, &st);
+    if (r != 0 || st != NV_OK) { fail(what, st); return; }
+    size = ap.size;
+
+    int mapfd;
+    NvP64 cookie;
+    volatile NvU32 *p = rm_map(ctl, dev, client, hDevice, hMem, size, &mapfd, &cookie);
+    int bad = -1;
+    if (p) {
+        NvU64 words = size / 4;
+        for (NvU64 i = 0; i < words; i += 61) p[i] = (NvU32)(0x5eed0000u ^ i);
+        bad = 0;
+        for (NvU64 i = 0; i < words; i += 61) bad += p[i] != (NvU32)(0x5eed0000u ^ i);
+        rm_unmap(ctl, client, hDevice, hMem, p, size, mapfd, cookie);
+        p = rm_map(ctl, dev, client, hDevice, hMem, size, &mapfd, &cookie);
+        if (p) {
+            for (NvU64 i = 0; i < words; i += 61) bad += p[i] != (NvU32)(0x5eed0000u ^ i);
+            rm_unmap(ctl, client, hDevice, hMem, p, size, mapfd, cookie);
+        } else {
+            bad = -1;
+        }
+    }
+    CHECK(bad == 0, bad);
+
+    NVOS00_PARAMETERS f = { .hRoot = client, .hObjectParent = hDevice, .hObjectOld = hMem };
+    r = ioctl(ctl, NV_IOCTL(NV_ESC_RM_FREE, NVOS00_PARAMETERS), &f);
+    CHECK(r == 0 && f.status == NV_OK, f.status);
+    if (bad == 0) {
+        print("nvctl: ");
+        print(what);
+        print(": ");
+        print_num((long)(size >> 10));
+        print(" KiB mapped, written and read back\n");
+    }
 }
 
 /* Bring up GPU `minor` and ask it for its name and memory size, as a CUDA or GL
@@ -124,6 +199,15 @@ static void gpu_test(unsigned minor) {
     print(", ");
     print_num((long)(fb.fbInfoList[0].data >> 10)); /* KiB -> MiB */
     print(" MiB video memory\n");
+
+    /* Memory the CPU maps: video memory through BAR1 (/dev/nvidiaN), and system
+     * memory RM allocated (/dev/nvidiactl). */
+    mem_test(fd, client, hDevice, path, NV01_MEMORY_LOCAL_USER,
+             DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS),
+             1 << 20, "video memory");
+    mem_test(fd, client, hDevice, "/dev/nvidiactl", NV01_MEMORY_SYSTEM,
+             DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) | DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED),
+             64 << 10, "system memory");
 
 out:
     close(fd); /* frees the client and its objects */

@@ -234,30 +234,6 @@ void nv_close_gpu(nv_dev_t *d) {
     if (atomic64_dec_and_test(&d->usage_count)) nv_stop_device(d);
 }
 
-/* ---------------- user-mapping revocation ---------------- */
-
-/* RM revokes user mappings of GPU memory around power transitions and resets, under
- * this lock. Nothing maps GPU memory yet, so there is nothing to revoke; the state is
- * kept so RM's checks see what Linux would report. */
-void NV_API_CALL nv_acquire_mmap_lock(nv_state_t *nv) { down(&nv_dev_of(nv)->mmap_lock); }
-void NV_API_CALL nv_release_mmap_lock(nv_state_t *nv) { up(&nv_dev_of(nv)->mmap_lock); }
-
-NvBool NV_API_CALL nv_get_all_mappings_revoked_locked(nv_state_t *nv) { return nv_dev_of(nv)->all_mappings_revoked; }
-
-void NV_API_CALL nv_set_safe_to_mmap_locked(nv_state_t *nv, NvBool safe_to_mmap) {
-    nv_dev_t *d = nv_dev_of(nv);
-    d->safe_to_mmap = safe_to_mmap;
-    if (safe_to_mmap) d->all_mappings_revoked = NV_FALSE;
-}
-
-NV_STATUS NV_API_CALL nv_revoke_gpu_mappings(nv_state_t *nv) {
-    nv_dev_t *d = nv_dev_of(nv);
-    nv_acquire_mmap_lock(nv);
-    d->all_mappings_revoked = NV_TRUE;
-    nv_release_mmap_lock(nv);
-    return NV_OK;
-}
-
 /* Does `os_info` (a struct file RM got from nv_get_file_private) belong to this GPU? */
 NvBool NV_API_CALL nv_match_gpu_os_info(nv_state_t *nv, void *os_info) {
     struct file *f = os_info;
