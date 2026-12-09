@@ -14,6 +14,7 @@ csrc/
                     libgcc helpers, the ABI layout table
   drivers/          C drivers (edu.c: QEMU's edu device, the reference driver)
   tests/            self-tests called from tests/kernel_c*.rs
+  nvidia/           glue for NVIDIA's nv-kernel.o, only with RUSTOS_NVIDIA (nvidia/README.md)
 ```
 
 The Rust half is `src/kc/` (`mod.rs` init/logging/time, `mem.rs`, `sync.rs`, `pci.rs`,
@@ -57,7 +58,7 @@ naturally. Where Linux uses jiffies, the names say the unit: `mod_timer_ns`,
   context), `vmalloc`/`vfree`, `kvmalloc`, `__get_free_pages`/`free_pages` (contiguous,
   `GFP_DMA32` below 4 GiB), `virt_to_phys` (any mapped kernel address), `phys_to_virt`.
 - **Locks**: `spinlock_t` is the kernel's own spinlock word (recursion and
-  sleep-while-held are caught); `struct mutex`, `struct semaphore`, `struct completion`
+  sleep-while-held are caught); `struct mutex`, `struct semaphore`, `struct rw_semaphore` (writer-preferring), `struct completion`
   are C (lib/sync.c) on top of wait queues. Atomics, bit ops and barriers are GCC
   builtins. **Busy-waits must call `cpu_relax()`**: it answers TLB shootdowns.
 - **Sleeping**: `wait_queue_head_t` + `wait_event*` macros (any C condition

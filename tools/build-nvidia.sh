@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Build the OS-independent core of NVIDIA's open GPU kernel driver for rust-os:
+#   tools/build-nvidia.sh  ->  target/nvidia/nv-kernel.o     (link with RUSTOS_NVIDIA=that path)
+#                              target/nvidia/undefined.txt   (symbols our glue must provide)
+#                              target/nvidia/gsp_tu10x.bin   (GSP firmware, Turing; and ucodes)
+# The version is pinned: nv-kernel.o, the GSP firmware and NVIDIA's user-space GL/Vulkan
+# libraries must all be the same release. 610.43.02 is what the development host runs.
+set -euo pipefail
+NV_VERSION=${NV_VERSION:-610.43.02}
+root=$(cd "$(dirname "$0")/.." && pwd)
+tp=$root/third_party
+src=$tp/nvidia-open
+out=$root/target/nvidia
+
+if [ ! -d "$src/.git" ] || [ "$(git -C "$src" describe --tags 2>/dev/null)" != "$NV_VERSION" ]; then
+    rm -rf "$src"
+    git clone -q --depth 1 --branch "$NV_VERSION" \
+        https://github.com/NVIDIA/open-gpu-kernel-modules.git "$src"
+fi
+
+# NVIDIA's own makefile and flags (-mcmodel=kernel, no SSE, retpoline thunks extern).
+make -C "$src/src/nvidia" -j"$(nproc)" >"$src/build.log" 2>&1 || { grep -E "error|\*\*\*" "$src/build.log" | head -30; exit 1; }
+mkdir -p "$out"
+cp "$src/src/nvidia/_out/Linux_x86_64/nv-kernel.o" "$out/nv-kernel.o"
+nm -u "$out/nv-kernel.o" | awk '{print $2}' | sort >"$out/undefined.txt"
+
+# GSP firmware: from the host's driver install if it is the same version, else from
+# NVIDIA's .run package (the firmware is not in the open-source repository).
+fw=/lib/firmware/nvidia/$NV_VERSION
+if [ ! -f "$fw/gsp_tu10x.bin" ]; then
+    mkdir -p "$tp/dl" && cd "$tp/dl"
+    run=NVIDIA-Linux-x86_64-$NV_VERSION.run
+    [ -f "$run" ] || curl -fsSLO "https://download.nvidia.com/XFree86/Linux-x86_64/$NV_VERSION/$run"
+    rm -rf "nv-$NV_VERSION" && sh "$run" --extract-only --target "nv-$NV_VERSION" >/dev/null
+    fw=$tp/dl/nv-$NV_VERSION/firmware
+fi
+cp "$fw/gsp_tu10x.bin" "$fw/ucodes_tu10x.bin" "$out/"
+echo "$NV_VERSION" >"$out/VERSION"
+echo "nv-kernel.o $NV_VERSION: $(wc -l <"$out/undefined.txt") undefined symbols -> $out"
