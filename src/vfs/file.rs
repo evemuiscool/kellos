@@ -54,8 +54,10 @@ pub trait FileOps: Send + Sync + 'static {
     fn poll(&self, f: &File) -> PollState { (true, true, false) }
     /// Where to sleep until `poll` may change.
     fn poll_queues(&self, f: &File) -> Vec<PollWait> { Vec::new() }
-    /// Map the file into memory. A hook for step 4c: nothing implements it yet.
-    fn mmap(&self, f: &File, offset: u64, len: u64, prot: u64) -> Result<()> { Err(ENODEV) }
+    /// mmap(): set up `vma` (already holding the file, its flags and `pgoff`; not yet in
+    /// the address space). Page-cache files point it at their pages
+    /// (`generic_file_mmap`); drivers call `mm::remap_pfn_range` or install `VmOps`.
+    fn mmap(&self, f: &File, vma: &mut crate::mm::Vma) -> Result<()> { Err(ENODEV) }
     fn fsync(&self, f: &File, datasync: bool) -> Result<()> { Ok(()) }
     /// The last reference to the open file is gone.
     fn release(&self, f: &File) {}
@@ -228,12 +230,21 @@ pub fn generic_fsync(f: &File) -> Result<()> {
     f.inode.sb.fs.sync(&f.inode.sb, true)
 }
 
+/// mmap of a file in the page cache: its pages are the mapping's.
+pub fn generic_file_mmap(f: &File, vma: &mut crate::mm::Vma) -> Result<()> {
+    let m = f.inode.mapping.as_ref().ok_or(ENODEV)?;
+    if vma.is_shared() && vma.flags & crate::mm::VM_WRITE != 0 { f.inode.sb.check_writable()?; }
+    vma.mapping = Some(m.clone());
+    Ok(())
+}
+
 /// FileOps of regular files whose data is in the page cache.
 pub struct RegularFile;
 
 impl FileOps for RegularFile {
     fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { generic_file_read(f, buf, pos) }
     fn write(&self, f: &File, buf: &[u8], pos: &mut u64) -> Result<usize> { generic_file_write(f, buf, pos) }
+    fn mmap(&self, f: &File, vma: &mut crate::mm::Vma) -> Result<()> { generic_file_mmap(f, vma) }
     fn fsync(&self, f: &File, _datasync: bool) -> Result<()> { generic_fsync(f) }
 }
 

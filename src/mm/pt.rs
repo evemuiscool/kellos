@@ -1,0 +1,215 @@
+//! User page tables, as raw entries.
+//!
+//! Every function takes `&mut Memory` as proof that `memory::MEMORY` is held: user page
+//! tables (the slot-0 PML3 of an address space and everything below it) belong to that
+//! lock. The tables of an address space that is not active may be changed freely (no
+//! CPU caches them: user pages are never global and every CR3 switch flushes them);
+//! for the active one we invalidate what we change.
+//!
+//! ## Leaf entries
+//!
+//! Hardware bits: PRESENT, WRITABLE, USER, PWT/PCD (cache type, see pat.rs: WB = none,
+//! WC = PWT, UC- = PCD, UC = PCD|PWT), ACCESSED, DIRTY, NX. Software bits:
+//!
+//! | bit | name      | meaning                                                          |
+//! |-----|-----------|------------------------------------------------------------------|
+//! | 9   | `COW`     | private page that is writable in principle but shared (fork,     |
+//! |     |           | page cache): the first write copies it                           |
+//! | 10  | `SPECIAL` | a raw frame (`remap_pfn_range`): no `struct Page` reference      |
+//! | 11  | `SHARED`  | a page of a MAP_SHARED mapping: fork keeps it as it is, and its  |
+//! |     |           | DIRTY bit is reported to the page cache                          |
+//! | 58  | `PROTNONE`| a page of a PROT_NONE range: PRESENT is clear (any access        |
+//! |     |           | faults), the frame and its reference stay                        |
+//!
+//! A *mapped* entry is one with PRESENT or PROTNONE: it holds one reference to its frame
+//! (unless SPECIAL) and counts in the frame's `mapcount`.
+use crate::memory::{self, Memory};
+use crate::page;
+use alloc::vec::Vec;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::PhysFrame;
+use x86_64::{PhysAddr, VirtAddr};
+
+pub const PRESENT: u64 = 1 << 0;
+pub const WRITABLE: u64 = 1 << 1;
+pub const USER: u64 = 1 << 2;
+pub const PWT: u64 = 1 << 3;
+pub const PCD: u64 = 1 << 4;
+pub const ACCESSED: u64 = 1 << 5;
+pub const DIRTY: u64 = 1 << 6;
+pub const COW: u64 = 1 << 9;
+pub const SPECIAL: u64 = 1 << 10;
+pub const SHARED: u64 = 1 << 11;
+pub const PROTNONE: u64 = 1 << 58;
+pub const NX: u64 = 1 << 63;
+pub const ADDR: u64 = memory::pte::ADDR;
+
+const TABLE_FLAGS: u64 = PRESENT | WRITABLE | USER;
+
+/// Present or PROT_NONE: holds a frame.
+#[inline]
+pub fn is_mapped(e: u64) -> bool { e & (PRESENT | PROTNONE) != 0 }
+
+#[inline]
+pub fn frame_of(e: u64) -> u64 { e & ADDR }
+
+fn table(pa: u64) -> &'static mut [u64; 512] { unsafe { &mut *((memory::phys_offset() + pa) as *mut [u64; 512]) } }
+
+fn l3_of(l4: PhysFrame) -> u64 {
+    let e = table(l4.start_address().as_u64())[0];
+    assert!(e & PRESENT != 0, "address space has no user PML3");
+    e & ADDR
+}
+
+pub fn is_active(l4: PhysFrame) -> bool { Cr3::read().0 == l4 }
+
+#[inline]
+pub fn flush_page(l4: PhysFrame, va: u64) {
+    if is_active(l4) { x86_64::instructions::tlb::flush(VirtAddr::new(va)); }
+}
+
+/// A fresh address space: a PML4 copying the kernel's higher half, and an empty PML3
+/// for user space in slot 0.
+pub fn new_l4(m: &mut Memory) -> Option<PhysFrame> {
+    let l4 = m.alloc_zeroed_frame()?;
+    let Some(l3) = m.alloc_zeroed_frame() else {
+        crate::frame::free_frame(l4.start_address());
+        return None;
+    };
+    let k = table(m.kernel_l4.start_address().as_u64());
+    assert!(k[0] & PRESENT == 0, "the kernel maps something in PML4[0] (user space)");
+    let t = table(l4.start_address().as_u64());
+    t[1..].copy_from_slice(&k[1..]);
+    t[0] = l3.start_address().as_u64() | TABLE_FLAGS;
+    Some(l4)
+}
+
+/// Free the (empty) PML3 and the PML4 of an address space. Everything in it must have
+/// been zapped first.
+pub fn free_l4(_m: &mut Memory, l4: PhysFrame) {
+    let l3 = l3_of(l4);
+    debug_assert!(table(l3).iter().all(|&e| e & PRESENT == 0), "freeing an address space that still maps something");
+    crate::frame::free_frame(PhysAddr::new(l3));
+    crate::frame::free_frame(l4.start_address());
+}
+
+/// The leaf entry for `va`, allocating page tables on the way if `alloc` (None if out
+/// of memory, or if not allocating and a table is missing).
+pub fn entry(_m: &mut Memory, l4: PhysFrame, va: u64, alloc: bool) -> Option<&'static mut u64> {
+    let mut t = l3_of(l4);
+    for level in [3u32, 2] {
+        let e = &mut table(t)[((va >> (12 + 9 * (level - 1))) & 511) as usize];
+        if *e & PRESENT == 0 {
+            if !alloc { return None; }
+            let f = crate::frame::alloc_frame()?.as_u64();
+            table(f).fill(0);
+            *e = f | TABLE_FLAGS;
+        }
+        t = *e & ADDR;
+    }
+    Some(&mut table(t)[((va >> 12) & 511) as usize])
+}
+
+/// The leaf entry for `va` (0 if nothing there).
+pub fn get(m: &mut Memory, l4: PhysFrame, va: u64) -> u64 { entry(m, l4, va, false).map(|e| *e).unwrap_or(0) }
+
+/// Call `f(va, entry)` for every mapped entry in `[start, end)` (page aligned).
+pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut f: impl FnMut(u64, &mut u64)) {
+    let l3 = table(l3_of(l4));
+    let mut va = start;
+    while va < end {
+        let e3 = l3[((va >> 30) & 511) as usize];
+        if e3 & PRESENT == 0 { va = ((va >> 30) + 1) << 30; continue; }
+        let next2 = ((va >> 21) + 1) << 21;
+        let e2 = table(e3 & ADDR)[((va >> 21) & 511) as usize];
+        if e2 & PRESENT == 0 { va = next2; continue; }
+        let l1 = table(e2 & ADDR);
+        let stop = end.min(next2);
+        while va < stop {
+            let e = &mut l1[((va >> 12) & 511) as usize];
+            if is_mapped(*e) { f(va, e); }
+            va += 4096;
+        }
+    }
+}
+
+/// Unmap `[start, end)`: drop every mapped entry's frame reference (freeing frames
+/// nobody else uses), free page tables left empty, and flush the TLB if `l4` is active.
+/// Frames of SHARED entries the CPU marked dirty are pushed to `dirty` with a reference
+/// held (the caller tells the page cache, then drops it). Returns the pages unmapped.
+pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<u64>) -> u64 {
+    let active = is_active(l4);
+    let l3 = table(l3_of(l4));
+    let mut n = 0;
+    let mut freed_tables = false;
+    let mut va = start;
+    while va < end {
+        let i3 = ((va >> 30) & 511) as usize;
+        if l3[i3] & PRESENT == 0 { va = ((va >> 30) + 1) << 30; continue; }
+        let l2pa = l3[i3] & ADDR;
+        let l2 = table(l2pa);
+        let i2 = ((va >> 21) & 511) as usize;
+        let next2 = ((va >> 21) + 1) << 21;
+        if l2[i2] & PRESENT != 0 {
+            let l1pa = l2[i2] & ADDR;
+            let l1 = table(l1pa);
+            let stop = end.min(next2);
+            while va < stop {
+                let e = &mut l1[((va >> 12) & 511) as usize];
+                if is_mapped(*e) {
+                    let old = core::mem::replace(e, 0);
+                    if active { x86_64::instructions::tlb::flush(VirtAddr::new(va)); }
+                    n += 1;
+                    if old & SPECIAL == 0 {
+                        let pa = frame_of(old);
+                        if old & SHARED != 0 && old & DIRTY != 0 {
+                            page::get_page(PhysAddr::new(pa));
+                            dirty.push(pa);
+                        }
+                        m.release_frame(PhysFrame::containing_address(PhysAddr::new(pa)));
+                    }
+                }
+                va += 4096;
+            }
+            if l1.iter().all(|&e| e == 0) {
+                l2[i2] = 0;
+                crate::frame::free_frame(PhysAddr::new(l1pa));
+                freed_tables = true;
+            }
+        }
+        va = va.max(next2);
+        if va & ((1 << 30) - 1) == 0 || va >= end {
+            if l2.iter().all(|&e| e & PRESENT == 0) {
+                l3[i3] = 0;
+                crate::frame::free_frame(PhysAddr::new(l2pa));
+                freed_tables = true;
+            }
+        }
+    }
+    // Freed page tables may still sit in the paging-structure caches.
+    if active && freed_tables { x86_64::instructions::tlb::flush_all(); }
+    n
+}
+
+/// Move the mapped entries of `[from, from+len)` to `[to, to+len)` (mremap). The target
+/// range must be empty. Returns false if page tables ran out (some entries moved).
+pub fn move_range(m: &mut Memory, l4: PhysFrame, from: u64, to: u64, len: u64) -> bool {
+    let mut moves: Vec<(u64, u64)> = Vec::new();
+    for_each_mapped(m, l4, from, from + len, |va, e| moves.push((va, *e)));
+    for (va, e) in moves {
+        let Some(dst) = entry(m, l4, to + (va - from), true) else { return false };
+        *dst = e;
+        if let Some(src) = entry(m, l4, va, false) { *src = 0; }
+    }
+    let mut none = Vec::new();
+    zap(m, l4, from, from + len, &mut none); // nothing left: just frees empty tables
+    debug_assert!(none.is_empty());
+    if is_active(l4) { x86_64::instructions::tlb::flush_all(); }
+    true
+}
+
+/// Physical address behind user address `va` of `l4`, if mapped present.
+pub fn translate(m: &mut Memory, l4: PhysFrame, va: u64) -> Option<u64> {
+    let e = get(m, l4, va & !0xFFF);
+    (e & PRESENT != 0).then(|| frame_of(e) + (va & 0xFFF))
+}

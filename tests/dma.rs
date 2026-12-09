@@ -117,16 +117,17 @@ fn scatter_gather_limits() {
 
 #[test_case]
 fn scatter_gather_of_user_buffer() {
-    use rust_os::process::{self, USER_START};
-    use x86_64::structures::paging::PageTableFlags as F;
-    rust_os::vfs::rootfs::init(rust_os::programs::PROGRAMS);
-    let image = rust_os::programs::find("hello").expect("hello");
-    let (l4, entry) = memory::with(|m| {
-        let l = process::load_image(m, image, &[String::from("hello")], &[]).unwrap();
-        process::map_user_range(m, l.l4, 0x20_0000_0000, 0x20_0000_0000 + 64 * 1024,
-            F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE | F::NO_EXECUTE).unwrap();
-        (l.l4, l.entry)
-    });
+    use rust_os::mm::{self, fault, VM_READ, VM_WRITE};
+    use rust_os::process::USER_START;
+    use rust_os::vfs;
+    vfs::rootfs::init(rust_os::programs::PROGRAMS);
+    let root = vfs::mount::root_path();
+    let f = vfs::namei::open(&root, &root, "/usr/bin/hello", vfs::O_RDONLY, 0).expect("open hello");
+    let l = mm::exec::load(&f, &[String::from("hello")], &[]).unwrap();
+    let (mm, l4, entry) = (l.mm.clone(), l.mm.l4, l.entry);
+    mm::map_anon(&mm, 0x20_0000_0000, 64 * 1024, VM_READ | VM_WRITE).unwrap();
+    fault::populate(&mm, 0x20_0000_0000, 0x20_0000_0000 + 64 * 1024, true);
+    fault::populate(&mm, entry, entry + 16, false);
     let sg = dma::dma_map_user_sg(&DEV, l4, 0x20_0000_0000 + 10, 60 * 1024, Direction::FromDevice).unwrap();
     assert_eq!(sg.total, 60 * 1024);
     for e in &sg.entries { assert!(e.len as u64 <= 64 * 1024); }
@@ -135,7 +136,9 @@ fn scatter_gather_of_user_buffer() {
     assert!(dma::dma_map_user_sg(&DEV, l4, entry, 16, Direction::ToDevice).is_ok());
     assert_eq!(dma::dma_map_user_sg(&DEV, l4, entry, 16, Direction::FromDevice).unwrap_err(), DmaError::ReadOnly);
     assert_eq!(dma::dma_map_user_sg(&DEV, l4, 0x30_0000_0000, 16, Direction::ToDevice).unwrap_err(), DmaError::NotMapped);
-    memory::with(|m| process::destroy_address_space(m, l4));
+    drop(l);
+    drop(mm);
+    assert_eq!(mm::mm_count(), 0, "address space freed");
 }
 
 #[test_case]

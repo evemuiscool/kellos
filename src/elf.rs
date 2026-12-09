@@ -34,8 +34,23 @@ fn u64_at(d: &[u8], o: usize) -> Result<u64, &'static str> {
     d.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or("truncated ELF")
 }
 
-pub fn parse(d: &[u8]) -> Result<Elf, &'static str> {
+/// Parse a whole ELF image.
+pub fn parse(d: &[u8]) -> Result<Elf, &'static str> { parse_header(d, d.len() as u64) }
+
+/// Where the program header table ends (to know how much of the file `parse_header`
+/// needs), if `d` starts with an ELF header.
+pub fn header_end(d: &[u8]) -> Option<u64> {
+    if d.get(0..4) != Some(b"\x7fELF") { return None; }
+    let phoff = u64_at(d, 0x20).ok()?;
+    let n = u16_at(d, 0x38).ok()? as u64;
+    phoff.checked_add(n * 56)
+}
+
+/// Parse the ELF header and program headers in `d` (the start of a file of
+/// `file_size` bytes: segments are checked against that).
+pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
     if d.get(0..4) != Some(b"\x7fELF") { return Err("not an ELF file"); }
+    if d.len() < 64 { return Err("truncated ELF"); }
     if d[4] != 2 { return Err("not a 64-bit ELF"); }
     if d[5] != 1 { return Err("not little-endian"); }
     if u16_at(d, 0x10)? != 2 { return Err("not a static executable (ET_EXEC); PIE/shared not supported"); }
@@ -60,7 +75,7 @@ pub fn parse(d: &[u8]) -> Result<Elf, &'static str> {
         };
         if h.kind == PT_LOAD {
             if h.filesz > h.memsz { return Err("segment filesz > memsz"); }
-            if h.offset.checked_add(h.filesz).is_none_or(|end| end > d.len() as u64) {
+            if h.offset.checked_add(h.filesz).is_none_or(|end| end > file_size) {
                 return Err("segment data outside file");
             }
         }

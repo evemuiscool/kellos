@@ -33,6 +33,10 @@
 //! 4. `Inode::lock` (directory operations on that directory: parent before child,
 //!    and for rename the two parents in address order; a regular file's writes and
 //!    truncate, which makes O_APPEND atomic)
+//! 4a. `mm::Mm::vm` (the mmap lock: one address space's VMAs and page tables; page
+//!    faults take it, so no user memory is touched while holding it. Other processes'
+//!    `vm` are taken under `AddressSpace` truncation and writeback: `try_lock` only
+//!    when harvesting dirty bits)
 //! 5. `AddressSpace::wb_lock` (one writeback of a mapping at a time)
 //! 6. page locks (`PG_LOCKED` in `page::Page`, sleeping on `page::PAGE_WQ`): file
 //!    pages, held while a page is read in, written to, written back or truncated.

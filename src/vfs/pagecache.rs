@@ -89,6 +89,12 @@ pub fn dirty_pages() -> u64 { DIRTY_PAGES.load(Ordering::Relaxed) }
 pub struct PageRef(&'static Page);
 
 impl PageRef {
+    /// Wrap a reference the caller already holds on the frame at `pa` (it is dropped
+    /// with the `PageRef`).
+    ///
+    /// # Safety
+    /// The caller must own one reference to that frame.
+    pub unsafe fn from_raw(pa: PhysAddr) -> PageRef { PageRef(page::page(pa)) }
     pub fn page(&self) -> &'static Page { self.0 }
     pub fn phys(&self) -> PhysAddr { self.0.phys() }
     pub fn bytes(&self) -> &'static mut [u8] { unsafe { core::slice::from_raw_parts_mut(self.0.data(), PAGE) } }
@@ -120,6 +126,9 @@ impl AddressSpace {
     }
 
     fn id(&self) -> usize { self as *const AddressSpace as usize }
+
+    /// Is `p` (still) a page of this mapping? (False once truncated or reclaimed.)
+    pub fn owns(&self, p: &PageRef) -> bool { p.page().mapping.load(Ordering::Acquire) == self.id() }
 
     pub fn nrpages(&self) -> usize { self.pages.lock().len() }
     pub fn ndirty(&self) -> usize { self.dirty.lock().len() }
@@ -318,9 +327,17 @@ impl AddressSpace {
         n
     }
 
-    /// Write back dirty pages (all of them; `wait` is implied: this is synchronous).
-    /// Consecutive dirty pages go to `writepages` together, up to 64 at a time.
+    /// Write back dirty pages (all of them; `wait` is implied: this is synchronous),
+    /// including those dirtied through shared mappings (`mm::harvest_dirty`).
     pub fn writeback(&self) -> Result<()> {
+        if !self.ops.backed() { return Ok(()); }
+        crate::mm::harvest_dirty(Some(self));
+        self.writeback_cached()
+    }
+
+    /// Write back the pages the cache knows are dirty. Consecutive dirty pages go to
+    /// `writepages` together, up to 64 at a time.
+    pub fn writeback_cached(&self) -> Result<()> {
         if !self.ops.backed() { return Ok(()); }
         let _w = self.wb_lock.lock();
         let mut res = Ok(());
@@ -421,6 +438,9 @@ pub fn truncate_pages(inode: &InodeRef, size: u64) {
     let Some(m) = &inode.mapping else { return };
     let first_gone = size.div_ceil(PAGE as u64);
     m.truncate_from(first_gone);
+    // Mapped pages past the end go from every address space; so does the partial last
+    // page, so its next write fault allocates storage again (`page_mkwrite`).
+    crate::mm::unmap_mapping_range(m, size / PAGE as u64);
     let off = (size % PAGE as u64) as usize;
     if off != 0 && size < inode.size() {
         if let Ok(p) = m.read_page(size / PAGE as u64, false) {
@@ -596,8 +616,9 @@ fn dirty_mappings(filter: impl Fn(&AddressSpace) -> bool) -> Vec<Arc<AddressSpac
 
 /// Write back every dirty page (sync, the flusher).
 pub fn writeback_all() -> Result<()> {
+    crate::mm::harvest_dirty(None);
     let mut res = Ok(());
-    for m in dirty_mappings(|_| true) { if let Err(e) = m.writeback() { res = Err(e); } }
+    for m in dirty_mappings(|_| true) { if let Err(e) = m.writeback_cached() { res = Err(e); } }
     res
 }
 
@@ -605,9 +626,10 @@ pub fn writeback_all() -> Result<()> {
 /// (metadata) pages, so metadata never points at data that isn't there yet.
 pub fn writeback_sb(sb: &SuperBlock, _wait: bool) -> Result<()> {
     super::mount::run_deferred();
+    crate::mm::harvest_dirty(None);
     let id = sb as *const SuperBlock as usize;
     let mut res = Ok(());
-    for m in dirty_mappings(|m| m.sb == id) { if let Err(e) = m.writeback() { res = Err(e); } }
+    for m in dirty_mappings(|m| m.sb == id) { if let Err(e) = m.writeback_cached() { res = Err(e); } }
     res
 }
 
@@ -617,13 +639,15 @@ fn writeback_some(n: usize) {
     for m in dirty_mappings(|_| true) {
         if done >= n { break; }
         done += m.ndirty();
-        let _ = m.writeback();
+        // Not `writeback`: reclaim may run inside a page fault, under that address
+        // space's VMA lock, which harvesting would take.
+        let _ = m.writeback_cached();
     }
 }
 
 /// A writer just dirtied pages of `m`: past the dirty limit it writes back itself.
 pub fn balance_dirty(m: &AddressSpace) {
-    if dirty_pages() > dirty_limit() { let _ = m.writeback(); }
+    if dirty_pages() > dirty_limit() { let _ = m.writeback_cached(); }
 }
 
 static FLUSH_WQ: WaitQueue = WaitQueue::new();

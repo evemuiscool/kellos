@@ -17,10 +17,13 @@
 //!   A COW fault copies when `refcount > 1`, and simply makes the PTE writable when the
 //!   faulting address space is the only user left.
 //! - Page-cache pages: the cache itself holds one reference; every lookup returns the
-//!   frame with one more (`PageRef`, dropped when done). Mappings into user space (step
-//!   4c) will hold one each, exactly like anonymous pages. Reclaim only frees a cached
-//!   page whose count is exactly 1 (only the cache) and that is clean, unlocked and not
-//!   pinned.
+//!   frame with one more (`PageRef`, dropped when done). Every user PTE mapping a cached
+//!   page (file mmap, program text) holds one reference and one `mapcount`, exactly like
+//!   anonymous pages. Reclaim only frees a cached page whose count is exactly 1 (only
+//!   the cache), with no mappings, and that is clean, unlocked and not pinned: mapped
+//!   pages are not reclaimed (no reverse map yet).
+//! - Device memory mapped into user space (`/dev/mem`, `/dev/fb0`, DMA buffers via
+//!   `remap_pfn_range`) is mapped by SPECIAL PTEs that hold no reference at all.
 //! - Pins (`pincount`) are for memory a device or the kernel must not lose even if the
 //!   page is otherwise idle (DMA to a user buffer, a page mapped by a driver). A pin also
 //!   holds a reference.

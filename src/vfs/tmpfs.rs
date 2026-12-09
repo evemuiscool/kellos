@@ -9,7 +9,7 @@
 //!
 //! Directory positions for getdents64: 0 is ".", 1 is "..", every entry gets a cookie
 //! (2, 3, ...) when it is added and keeps it; deleting entries never moves the others.
-use super::file::{generic_file_read, generic_file_write, DirFile, File, FileOps, SnapshotFile};
+use super::file::{generic_file_mmap, generic_file_read, generic_file_write, DirFile, File, FileOps, SnapshotFile};
 use super::inode::{InodeMeta, InodeOps};
 use super::pagecache::{AddressSpace, AddressSpaceOps, PAGE};
 use super::{FileSystem, FileSystemType, Inode, InodeRef, Result, StatFs, SuperBlock, Timespec};
@@ -156,6 +156,11 @@ impl FileOps for TmpFile {
     fn write(&self, f: &File, buf: &[u8], pos: &mut u64) -> Result<usize> {
         materialize(&f.inode)?;
         generic_file_write(f, buf, pos)
+    }
+    fn mmap(&self, f: &File, vma: &mut crate::mm::Vma) -> Result<()> {
+        // Writes through a shared mapping change the file: it can't stay an image.
+        if vma.is_shared() && vma.flags & crate::mm::VM_MAYWRITE != 0 { materialize(&f.inode)?; }
+        generic_file_mmap(f, vma)
     }
 }
 

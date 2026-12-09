@@ -349,23 +349,40 @@ extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, code: u64) {
 
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: PageFaultErrorCode) {
     use x86_64::registers::control::Cr2;
-    let write_to_present = code.contains(PageFaultErrorCode::CAUSED_BY_WRITE)
-        && code.contains(PageFaultErrorCode::PROTECTION_VIOLATION);
+    let addr = Cr2::read_raw();
+    let write = code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
+    let exec = code.contains(PageFaultErrorCode::INSTRUCTION_FETCH);
     if from_user(&frame) {
-        if write_to_present && process::handle_cow_fault(Cr2::read_raw()) { return; }
-        kill_user(&frame, process::SIGSEGV, format_args!("segfault {} {:#x}",
-            if code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) { "writing" } else { "reading" }, Cr2::read_raw()));
-    }
-    // Kernel writing to user memory without going through check_user (which breaks COW
-    // first). Fine as long as the memory lock isn't held by the faulting code.
-    if write_to_present && Cr2::read_raw() < process::USER_END {
-        if let Some(mut g) = crate::memory::MEMORY.try_lock() {
-            if let Some(m) = g.as_mut() {
-                if process::resolve_cow(m, x86_64::registers::control::Cr3::read().0, Cr2::read_raw()) { return; }
+        // Like a system call: the task's own kernel stack, nothing held, may sleep.
+        x86_64::instructions::interrupts::enable();
+        match crate::mm::fault::user_fault(addr, write, exec) {
+            Ok(()) => {
+                if crate::sync::percpu::need_resched() { process::schedule(); }
+                if process::signal_pending() { process::check_signals(); }
+                x86_64::instructions::interrupts::disable();
+                return;
+            }
+            Err(e) => {
+                use crate::mm::FaultError;
+                let (sig, what) = match e {
+                    FaultError::Segv(c) => (process::SIGSEGV, if c == crate::mm::SEGV_ACCERR { "segfault (access)" } else { "segfault" }),
+                    FaultError::Bus(c) => (process::SIGBUS, if c == crate::mm::BUS_ADRERR { "bus error (past end of file)" } else { "bus error (I/O)" }),
+                    FaultError::Oom => (process::SIGKILL, "out of memory"),
+                };
+                kill_user(&frame, sig, format_args!("{} {} {:#x}", what, if write { "writing" } else if exec { "executing" } else { "reading" }, addr));
             }
         }
     }
-    serial_println!("EXCEPTION: PAGE FAULT at {:#x} accessing {:#x} ({:?})", frame.instruction_pointer.as_u64(), Cr2::read_raw(), code);
+    // The kernel touching user memory that isn't present (normally `check_user` faults
+    // it in first). Only from a context that may sleep.
+    let irqs_were_on = frame.cpu_flags.bits() & 0x200 != 0;
+    if addr < process::USER_END && irqs_were_on && !crate::sync::percpu::in_atomic() {
+        x86_64::instructions::interrupts::enable();
+        let r = crate::mm::fault::user_fault(addr, write, false);
+        x86_64::instructions::interrupts::disable();
+        if r.is_ok() { return; }
+    }
+    serial_println!("EXCEPTION: PAGE FAULT at {:#x} accessing {:#x} ({:?})", frame.instruction_pointer.as_u64(), addr, code);
     println!("EXCEPTION: PAGE FAULT");
     println!("Accessed address: {:?}", Cr2::read());
     println!("Error code: {:?}", code);

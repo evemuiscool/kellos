@@ -34,6 +34,7 @@ pub mod workqueue;
 pub mod ioapic;
 pub mod lapic;
 pub mod memory;
+pub mod mm;
 pub mod msi;
 pub mod net;
 pub mod nvme;

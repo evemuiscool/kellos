@@ -186,8 +186,9 @@ pub fn default_setattr(inode: &InodeRef, attr: &SetAttr) -> Result<()> {
         if inode.is_dir() { return Err(EISDIR); }
         super::pagecache::truncate_pages(inode, size);
         inode.ops.truncate(inode, size)?;
-        let mut m = inode.meta.lock();
-        m.size = size;
+        inode.meta.lock().size = size;
+        // A fault may have mapped a page past the new end while storage was freed.
+        if let Some(m) = &inode.mapping { crate::mm::unmap_mapping_range(m, size / super::pagecache::PAGE as u64); }
     }
     {
         let mut m = inode.meta.lock();

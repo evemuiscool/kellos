@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::{Cr3, Cr4, Cr4Flags};
 use x86_64::registers::model_specific::{Efer, EferFlags, FsBase, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
-use x86_64::structures::paging::{mapper::TranslateResult, PageTableFlags as F, Translate};
+use x86_64::structures::paging::{mapper::TranslateResult, Translate};
 use x86_64::VirtAddr;
 
 /// Linux syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl).
@@ -97,6 +97,12 @@ pub mod nr {
     pub const FACCESSAT2: u64 = 439;
     pub const UTIME: u64 = 132;
     pub const MLOCK: u64 = 149;
+    pub const MUNLOCK: u64 = 150;
+    pub const MLOCKALL: u64 = 151;
+    pub const MUNLOCKALL: u64 = 152;
+    pub const MSYNC: u64 = 26;
+    pub const MINCORE: u64 = 27;
+    pub const MLOCK2: u64 = 325;
     pub const GETCPU: u64 = 309;
     pub const WAITID: u64 = 247;
     pub const MEMBARRIER: u64 = 324;
@@ -324,12 +330,18 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     let r: SysResult = (|| -> SysResult {
         if let Some(r) = crate::vfs::syscalls::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
         Ok(match f.rax {
-        nr::MADVISE | nr::MLOCK => Ok(0),
+        nr::MADVISE => crate::mm::syscalls::sys_madvise(a0, a1, a2),
+        nr::MLOCK | nr::MLOCK2 => crate::mm::syscalls::sys_mlock(a0, a1),
+        nr::MUNLOCK => crate::mm::syscalls::sys_munlock(a0, a1),
+        nr::MLOCKALL | nr::MUNLOCKALL => Ok(0),
+        nr::MSYNC => crate::mm::syscalls::sys_msync(a0, a1, a2),
+        nr::MINCORE => crate::mm::syscalls::sys_mincore(a0, a1, a2),
+        nr::MREMAP => crate::mm::syscalls::sys_mremap(a0, a1, a2, a3, a4),
         nr::REBOOT => sys_reboot(a0, a1, a2),
         nr::SETUID | nr::SETGID | nr::SETREUID | nr::SETREGID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS => Ok(0),
         nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER | nr::SET_ROBUST_LIST => Ok(0),
         nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
-        nr::RSEQ | nr::MREMAP | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
+        nr::RSEQ | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
         nr::GETPRIORITY => Ok(20), // nice 0
         nr::GETRESUID | nr::GETRESGID => { write_user(a0, 0u32)?; write_user(a1, 0u32)?; write_user(a2, 0u32)?; Ok(0) }
         nr::GETGROUPS => Ok(0),
@@ -365,10 +377,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::GETSOCKNAME => sys_getsockname(a0, a1, a2, false),
         nr::GETPEERNAME => sys_getsockname(a0, a1, a2, true),
         nr::SHUTDOWN => socket_of(a0).map(|_| 0),
-        nr::MMAP => sys_mmap(a0, a1, a2, a3, a4 as i64, a5),
-        nr::MUNMAP => sys_munmap(a0, a1),
-        nr::MPROTECT => Ok(0), // accepted but not enforced yet
-        nr::BRK => sys_brk(a0),
+        nr::MMAP => crate::mm::syscalls::sys_mmap(a0, a1, a2, a3, a4 as i64, a5),
+        nr::MUNMAP => crate::mm::syscalls::sys_munmap(a0, a1),
+        nr::MPROTECT => crate::mm::syscalls::sys_mprotect(a0, a1, a2),
+        nr::BRK => crate::mm::syscalls::sys_brk(a0),
         nr::RT_SIGACTION => signal::sys_rt_sigaction(a0, a1, a2, a3),
         nr::RT_SIGPROCMASK => signal::sys_rt_sigprocmask(a0, a1, a2, a3),
         nr::RT_SIGRETURN => signal::sigreturn(f),
@@ -428,28 +440,27 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
 
 // ---------------- user memory access ----------------
 
-/// Check that `[ptr, ptr+len)` is user memory, mapped, and (if `write`) writable.
+/// Check that `[ptr, ptr+len)` is user memory the current process may read (or
+/// write), and make it present: pages not touched yet are faulted in and copy-on-write
+/// pages are copied before the kernel writes to them, so the kernel can then access
+/// the range directly. Must not be called holding a spinlock (faulting may sleep).
 pub fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
     if len == 0 { return Ok(()); }
     let end = ptr.checked_add(len).ok_or(EFAULT)?;
     if ptr < USER_START || end > USER_END { return Err(EFAULT); }
-    memory::with(|m| {
-        let l4 = Cr3::read().0;
+    use crate::mm::pt;
+    let l4 = Cr3::read().0;
+    let present = memory::with(|m| {
         let mut page = ptr & !0xFFF;
         while page < end {
-            let mapper = unsafe { memory::mapper_for(l4, m.phys_offset) };
-            match mapper.translate(VirtAddr::new(page)) {
-                TranslateResult::Mapped { flags, .. }
-                    if flags.contains(F::USER_ACCESSIBLE) && (!write || flags.contains(F::WRITABLE)) => {}
-                // The kernel is about to write into a copy-on-write page: copy it now.
-                TranslateResult::Mapped { flags, .. }
-                    if write && flags.contains(process::COW) && process::resolve_cow(m, l4, page) => {}
-                _ => return Err(EFAULT),
-            }
+            let e = pt::get(m, l4, page);
+            if e & pt::PRESENT == 0 || e & pt::USER == 0 || (write && e & pt::WRITABLE == 0) { return false; }
             page += 4096;
         }
-        Ok(())
-    })
+        true
+    });
+    if present { return Ok(()); }
+    crate::mm::fault::fault_in(ptr, end, write)
 }
 
 /// Physical address behind a mapped user address of the current process.
@@ -599,76 +610,6 @@ fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
 
 
 
-
-// ---------------- memory ----------------
-
-fn sys_brk(addr: u64) -> SysResult {
-    process::with_current(|p| {
-        let sp = p.space.as_mut().ok_or(EINVAL)?;
-        // Linux semantics: on failure (or a query with 0) return the current break.
-        if addr == 0 || addr < sp.brk_start || addr >= sp.mmap_next.min(USER_END) { return Ok(sp.brk); }
-        let old_top = (sp.brk + 0xFFF) & !0xFFF;
-        let new_top = (addr + 0xFFF) & !0xFFF;
-        let l4 = sp.l4;
-        let ok = memory::with(|m| {
-            if new_top > old_top {
-                process::map_user_range(m, l4, old_top, new_top,
-                    F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE | F::NO_EXECUTE).is_ok()
-            } else {
-                if new_top < old_top { process::unmap_user_range(m, l4, new_top, old_top); }
-                true
-            }
-        });
-        if ok { sp.brk = addr; }
-        Ok(sp.brk)
-    })
-}
-
-const PROT_WRITE: u64 = 2;
-const PROT_EXEC: u64 = 4;
-const MAP_PRIVATE: u64 = 0x02;
-const MAP_FIXED: u64 = 0x10;
-const MAP_ANONYMOUS: u64 = 0x20;
-
-fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> SysResult {
-    if len == 0 { return Err(EINVAL); }
-    if flags & MAP_ANONYMOUS == 0 {
-        // File mappings go to the file's mmap hook (none implements one yet: ENODEV).
-        let f = crate::vfs::syscalls::get_file(fd as u64)?;
-        f.fops.mmap(&f, off, len, prot)?;
-        return Err(ENODEV);
-    }
-    if flags & MAP_PRIVATE == 0 { return Err(EINVAL); }
-    let len = (len + 0xFFF) & !0xFFF;
-    process::with_current(|p| {
-        let sp = p.space.as_mut().ok_or(EINVAL)?;
-        let start = if flags & MAP_FIXED != 0 {
-            if addr & 0xFFF != 0 { return Err(EINVAL); }
-            addr
-        } else {
-            let s = sp.mmap_next;
-            sp.mmap_next += len;
-            s
-        };
-        let end = start.checked_add(len).ok_or(ENOMEM)?;
-        if start < USER_START || end > process::STACK_TOP - process::STACK_SIZE { return Err(ENOMEM); }
-        let mut fl = F::PRESENT | F::USER_ACCESSIBLE;
-        if prot & PROT_WRITE != 0 { fl |= F::WRITABLE; }
-        if prot & PROT_EXEC == 0 { fl |= F::NO_EXECUTE; }
-        let l4 = sp.l4;
-        memory::with(|m| process::map_user_range(m, l4, start, end, fl)).map_err(|_| ENOMEM)?;
-        Ok(start)
-    })
-}
-
-fn sys_munmap(addr: u64, len: u64) -> SysResult {
-    if addr & 0xFFF != 0 || len == 0 { return Err(EINVAL); }
-    let end = addr.checked_add((len + 0xFFF) & !0xFFF).ok_or(EINVAL)?;
-    if addr < USER_START || end > USER_END { return Err(EINVAL); }
-    let l4 = process::with_current(|p| p.space.as_ref().map(|s| s.l4)).ok_or(EINVAL)?;
-    memory::with(|m| process::unmap_user_range(m, l4, addr, end));
-    Ok(0)
-}
 
 // ---------------- misc ----------------
 

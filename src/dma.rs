@@ -202,8 +202,9 @@ pub fn dma_map_sg(dev: &DmaDevice, virt: u64, len: usize, dir: Direction) -> Res
 }
 
 /// Scatter-gather list for a buffer in the user address space `l4`. Every page must be
-/// mapped; if the device will write it, copy-on-write pages are broken first (so the
-/// device writes the process's private copy) and read-only pages are refused.
+/// mapped (in the current address space, missing pages are faulted in first); if the
+/// device will write it, copy-on-write pages are broken first (so the device writes the
+/// process's private copy) and read-only pages are refused.
 ///
 /// No pinning yet: the caller must keep the process and the mapping alive until
 /// `dma_unmap_sg` (nothing pages out, but munmap/exit would free the frames).
@@ -213,6 +214,10 @@ pub fn dma_map_user_sg(dev: &DmaDevice, l4: PhysFrame, uaddr: u64, len: usize, d
     let end = uaddr.checked_add(len as u64).ok_or(DmaError::NotMapped)?;
     if uaddr < USER_START || end > USER_END { return Err(DmaError::NotMapped); }
     let device_writes = dir != Direction::ToDevice;
+    // Pages not touched yet (or still copy-on-write) are faulted in first.
+    if x86_64::registers::control::Cr3::read().0 == l4 && crate::process::can_sleep() {
+        let _ = crate::syscall::check_user(uaddr, len as u64, device_writes);
+    }
     let sg = memory::with(|m| build_sg(dev, uaddr, len, |va| {
         let (_, e) = memory::walk(l4, va).ok_or(DmaError::NotMapped)?;
         let flags = F::from_bits_truncate(e);

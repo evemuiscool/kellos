@@ -111,12 +111,15 @@ static int t_append(const char *d) {
 static int t_unlinkopen(const char *d) {
     char *f = P(0, d, "unlinkme");
     struct statfs s0, s1, s2;
+    /* tmpfs counts free RAM: fault in our own buffers (bss is allocated on first touch)
+     * before taking the first count. */
+    static char big[256 * 1024], back[256 * 1024];
+    for (unsigned i = 0; i < sizeof big; i++) big[i] = (char)(i * 7);
+    for (unsigned i = 0; i < sizeof back; i += 4096) back[i] = 0;
     syscall3(SYS_sync, 0, 0, 0);
     CHECK(statfs(d, &s0) == 0, "statfs", 0);
     int fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0644);
     CHECK(fd >= 0, "open", fd);
-    static char big[256 * 1024];
-    for (unsigned i = 0; i < sizeof big; i++) big[i] = (char)(i * 7);
     CHECK(write(fd, big, sizeof big) == sizeof big, "write", 0);
     fsync(fd);
     CHECK(unlink(f) == 0, "unlink", 0);
@@ -124,7 +127,6 @@ static int t_unlinkopen(const char *d) {
     CHECK(stat(f, &st) == -ENOENT, "name still there", 0);
     CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0, "nlink after unlink", st.st_nlink);
     statfs(d, &s1);
-    static char back[256 * 1024];
     CHECK(pread(fd, back, sizeof back, 0) == sizeof back && memeq(back, big, sizeof big), "data after unlink", 0);
     CHECK(write(fd, "more", 4) == 4, "write after unlink", 0);
     close(fd);

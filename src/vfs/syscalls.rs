@@ -718,32 +718,17 @@ fn sys_select(nfds: u64, rset: u64, wset: u64, eset: u64, timeout_ms: Option<u64
 
 // ---------------- exec ----------------
 
-/// A program's bytes for exec.
-pub enum Exec { Static(&'static [u8]), Owned(Vec<u8>) }
-
-impl Exec {
-    pub fn bytes(&self) -> &[u8] { match self { Exec::Static(s) => s, Exec::Owned(v) => v } }
-}
-
-/// Open `path` (relative to the cwd) for exec: (contents, where it is). Programs built
-/// into the kernel image are used in place; others are read through the page cache.
-pub fn read_executable(path: &str) -> Result<(Exec, Path)> {
+/// Open `path` (relative to the cwd) for exec: (the file, where it is). exec maps the
+/// program from the file's page cache (mm/exec.rs).
+pub fn open_executable(path: &str) -> Result<(FileRef, Path)> {
     let p = namei::lookup_path(&root(), &super::current_cwd(), path, FOLLOW)?;
     let i = p.inode();
     if i.is_dir() || !i.is_reg() { return Err(EACCES); }
     super::permission(&i, super::MAY_EXEC)?;
-    if let Some(s) = i.ops.static_data() { return Ok((Exec::Static(s), p)); }
+    if p.mnt.flags.load(core::sync::atomic::Ordering::Relaxed) & mount::MS_NOEXEC != 0 { return Err(EACCES); }
+    if i.mapping.is_none() { return Err(EACCES); }
     let f = namei::open_path(p.clone(), O_RDONLY)?;
-    let size = i.size() as usize;
-    let mut v = alloc::vec![0u8; size];
-    let mut done = 0;
-    while done < size {
-        let n = f.pread(&mut v[done..], done as u64)?;
-        if n == 0 { break; }
-        done += n;
-    }
-    v.truncate(done);
-    Ok((Exec::Owned(v), p))
+    Ok((f, p))
 }
 
 /// The console, opened read-write (stdin/stdout/stderr of processes the kernel starts).

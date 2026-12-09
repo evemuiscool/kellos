@@ -1,0 +1,659 @@
+//! User address spaces: VMAs, demand paging, file and device mappings.
+//!
+//! A process's memory is an `Mm`: its page tables (`l4`) plus a list of virtual memory
+//! areas (`Vma`s) saying what *should* be at each address. Page tables are only a cache
+//! of that: pages are filled in when first touched (`fault.rs`), from
+//!
+//! - nothing (anonymous memory: a zeroed frame, private to the process),
+//! - the page cache (file mappings, and MAP_SHARED|MAP_ANONYMOUS memory, which is an
+//!   unnamed page-cache object so fork children see the same pages),
+//! - a driver (`VmOps::fault`), or a fixed physical range (`remap_pfn_range`: device
+//!   memory such as a framebuffer, or DMA buffers).
+//!
+//! ## Private and shared
+//!
+//! A MAP_PRIVATE file page is mapped read-only (with the `COW` bit if the VMA is
+//! writable); the first write copies it into an anonymous frame. fork() shares private
+//! pages copy-on-write. A MAP_SHARED page is the page-cache page itself, in every
+//! process that maps it: the first write to it goes through `page_mkwrite` (storage is
+//! allocated, so ENOSPC is a SIGBUS at the write and not data lost later, and the page is
+//! marked dirty); after that the CPU's DIRTY bit in the entry records further writes,
+//! and `harvest_dirty` moves those bits to the page cache before writeback (msync,
+//! fsync, sync, the flusher) and when the entry is unmapped.
+//!
+//! Mapped page-cache pages hold a reference and count in `mapcount`, so reclaim leaves
+//! them alone (see pagecache.rs). Truncating a file unmaps the pages past the new end
+//! from every address space (`unmap_mapping_range`): touching them afterwards is SIGBUS.
+//!
+//! ## Locking
+//!
+//! `Mm::vm` (a sleeping lock, Linux's mmap_lock) protects the VMA list and is held across
+//! a whole fault, including the I/O to read the page in. It comes after `Inode::lock` and
+//! before `AddressSpace::wb_lock` and page locks (sync/mod.rs). The page tables are
+//! changed under `memory::MEMORY` (a spinlock, taken inside `vm`). Code holding `vm` never
+//! touches user memory (that could fault and take `vm` again) and never drops a `Vma`
+//! (dropping its file may do I/O and take an inode lock): removed VMAs are handed back
+//! to the caller, which drops them after unlocking.
+//!
+//! UP-only: one task per address space (no CLONE_VM), so a fault never races with
+//! munmap of the same address space; other address spaces are only touched by
+//! truncate (`unmap_mapping_range`), writeback (`harvest_dirty`) and /proc readers.
+pub mod exec;
+pub mod fault;
+pub mod pt;
+pub mod syscalls;
+
+use crate::memory;
+use crate::pat::CacheType;
+use crate::process::{self, USER_END, USER_START};
+use crate::sync::Mutex;
+use crate::syscall::errno::*;
+use crate::vfs::pagecache::{self, AddressSpace, AddressSpaceOps};
+use crate::vfs::FileRef;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use x86_64::structures::paging::PhysFrame;
+use x86_64::PhysAddr;
+
+pub const PAGE: u64 = 4096;
+
+/// Rounded up to a page; saturates (to the last page boundary) instead of overflowing,
+/// so a huge user-supplied length fails the range checks instead of panicking.
+pub const fn page_up(x: u64) -> u64 { x.saturating_add(PAGE - 1) & !(PAGE - 1) }
+pub const fn page_down(x: u64) -> u64 { x & !(PAGE - 1) }
+
+// VMA flags (Linux's values).
+pub const VM_READ: u32 = 0x1;
+pub const VM_WRITE: u32 = 0x2;
+pub const VM_EXEC: u32 = 0x4;
+pub const VM_SHARED: u32 = 0x8;
+pub const VM_MAYREAD: u32 = 0x10;
+pub const VM_MAYWRITE: u32 = 0x20;
+pub const VM_MAYEXEC: u32 = 0x40;
+pub const VM_MAYSHARE: u32 = 0x80;
+pub const VM_GROWSDOWN: u32 = 0x100;
+pub const VM_PFNMAP: u32 = 0x400;
+pub const VM_LOCKED: u32 = 0x2000;
+pub const VM_IO: u32 = 0x4000;
+pub const VM_DONTCOPY: u32 = 0x20000;
+pub const VM_DONTEXPAND: u32 = 0x40000;
+// Our own: what /proc/<pid>/maps calls the area.
+pub const VM_HEAP: u32 = 0x1000_0000;
+pub const VM_STACK: u32 = 0x2000_0000;
+
+pub const VM_ACCESS: u32 = VM_READ | VM_WRITE | VM_EXEC;
+pub const VM_MAYALL: u32 = VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
+
+/// Where mmap() looks for free space first (bottom up), and the stack.
+pub const MMAP_BASE: u64 = process::MMAP_BASE;
+pub const STACK_TOP: u64 = process::STACK_TOP;
+/// Initial stack VMA, and how far the stack may grow (RLIMIT_STACK).
+pub const STACK_INITIAL: u64 = 128 * 1024;
+pub const STACK_LIMIT: u64 = 8 << 20;
+/// Kept free below the stack's growth limit (mmap won't go there).
+pub const STACK_GAP: u64 = STACK_LIMIT + (1 << 20);
+
+/// A page a driver's `VmOps::fault` provides.
+pub enum FaultPage {
+    /// A frame with a `struct Page` (RAM): the mapping takes its own reference.
+    Page(PhysAddr),
+    /// A raw frame number (device memory): mapped SPECIAL, no reference.
+    Pfn(u64),
+}
+
+/// Why a fault couldn't be resolved, as the signal the process gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultError {
+    /// SIGSEGV with si_code SEGV_MAPERR (1: nothing there) or SEGV_ACCERR (2: not allowed).
+    Segv(i32),
+    /// SIGBUS with si_code BUS_ADRERR (2: past the end of the file) or BUS_OBJERR (3: I/O
+    /// error, no space).
+    Bus(i32),
+    /// Out of memory.
+    Oom,
+}
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+pub const BUS_ADRERR: i32 = 2;
+pub const BUS_OBJERR: i32 = 3;
+
+/// A driver's hooks for its mappings (Linux's vm_operations_struct).
+#[allow(unused_variables)]
+pub trait VmOps: Send + Sync {
+    /// Page `addr` of `vma` was touched and isn't mapped: provide it.
+    fn fault(&self, vma: &Vma, addr: u64, write: bool) -> Result<FaultPage, FaultError> { Err(FaultError::Bus(BUS_ADRERR)) }
+    /// A copy of the VMA was made (fork, or a split by munmap/mprotect).
+    fn open(&self, vma: &Vma) {}
+    /// A VMA (or a piece of one) went away.
+    fn close(&self, vma: &Vma) {}
+    /// What /proc/<pid>/maps shows instead of the file name.
+    fn name(&self) -> Option<String> { None }
+}
+
+/// MAP_SHARED VMAs that may dirty page-cache pages behind the page cache's back (their
+/// entries' DIRTY bits): while there are none, writeback needn't look at page tables.
+static SHARED_WRITABLE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn shared_writable_vmas() -> usize { SHARED_WRITABLE.load(Ordering::Relaxed) }
+
+/// One virtual memory area: `[start, end)`, page aligned, with one kind of contents.
+pub struct Vma {
+    pub start: u64,
+    pub end: u64,
+    pub flags: u32,
+    /// Page offset in `mapping` of `start`.
+    pub pgoff: u64,
+    /// The file, for file mappings (also /proc/<pid>/maps and msync's fsync).
+    pub file: Option<FileRef>,
+    /// The page-cache object pages come from: the file's, or an anonymous shared one.
+    pub mapping: Option<Arc<AddressSpace>>,
+    /// Driver hooks.
+    pub ops: Option<Arc<dyn VmOps>>,
+    /// remap_pfn_range: the frame number mapped at `start` (linear after that).
+    pub pfn: Option<u64>,
+    /// Cache type of PFN mappings.
+    pub cache: CacheType,
+    counted: bool,
+}
+
+impl Vma {
+    pub fn new(start: u64, end: u64, flags: u32) -> Vma {
+        Vma { start, end, flags, pgoff: 0, file: None, mapping: None, ops: None, pfn: None, cache: CacheType::WriteBack, counted: false }
+    }
+
+    pub fn len(&self) -> u64 { self.end - self.start }
+    pub fn contains(&self, addr: u64) -> bool { self.start <= addr && addr < self.end }
+    pub fn is_shared(&self) -> bool { self.flags & VM_SHARED != 0 }
+    pub fn is_anon(&self) -> bool { self.mapping.is_none() && self.pfn.is_none() && self.ops.is_none() }
+    /// Page index in `mapping` of address `addr`.
+    pub fn index_of(&self, addr: u64) -> u64 { self.pgoff + (addr - self.start) / PAGE }
+
+    fn should_count(&self) -> bool {
+        self.flags & (VM_SHARED | VM_WRITE) == VM_SHARED | VM_WRITE && self.pfn.is_none()
+            && self.mapping.as_ref().is_some_and(|m| m.ops.backed())
+    }
+
+    /// Re-evaluate the SHARED_WRITABLE count after flags or the mapping changed.
+    pub fn recount(&mut self) {
+        let c = self.should_count();
+        if c && !self.counted { SHARED_WRITABLE.fetch_add(1, Ordering::Relaxed); }
+        if !c && self.counted { SHARED_WRITABLE.fetch_sub(1, Ordering::Relaxed); }
+        self.counted = c;
+    }
+
+    /// Bits of the page-table entry for this VMA's pages, minus WRITABLE (decided per
+    /// page) and the frame.
+    pub fn pte_flags(&self) -> u64 {
+        let mut f = pt::USER;
+        f |= if self.flags & VM_ACCESS == 0 { pt::PROTNONE } else { pt::PRESENT };
+        if self.flags & VM_EXEC == 0 { f |= pt::NX; }
+        if self.is_shared() { f |= pt::SHARED; }
+        if self.pfn.is_some() { f |= pt::SPECIAL | cache_bits(self.cache); }
+        f
+    }
+
+    /// Can `self` (below) and `next` (right above it) become one VMA?
+    fn mergeable(&self, next: &Vma) -> bool {
+        self.end == next.start && self.flags == next.flags && self.ops.is_none() && next.ops.is_none()
+            && self.pfn.is_none() && next.pfn.is_none()
+            && match (&self.mapping, &next.mapping) {
+                (None, None) => self.file.is_none() && next.file.is_none(),
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) && self.index_of(self.end) == next.pgoff
+                    && self.file.as_ref().map(Arc::as_ptr) == next.file.as_ref().map(Arc::as_ptr),
+                _ => false,
+            }
+    }
+
+    /// The piece `[at, end)` (this becomes `[start, at)`).
+    fn split_off(&mut self, at: u64) -> Vma {
+        debug_assert!(self.start < at && at < self.end);
+        let mut hi = self.clone();
+        hi.start = at;
+        hi.pgoff = self.index_of(at);
+        hi.pfn = self.pfn.map(|p| p + (at - self.start) / PAGE);
+        self.end = at;
+        hi
+    }
+}
+
+/// PWT/PCD bits of a cache type (PAT index 0..3; see pat.rs for the table).
+pub fn cache_bits(c: CacheType) -> u64 {
+    match c {
+        CacheType::WriteBack => 0,
+        CacheType::WriteCombining => pt::PWT,
+        CacheType::UncachedMinus => pt::PCD,
+        _ => pt::PCD | pt::PWT,
+    }
+}
+
+impl Clone for Vma {
+    fn clone(&self) -> Vma {
+        let v = Vma {
+            start: self.start, end: self.end, flags: self.flags, pgoff: self.pgoff, file: self.file.clone(),
+            mapping: self.mapping.clone(), ops: self.ops.clone(), pfn: self.pfn, cache: self.cache, counted: self.counted,
+        };
+        if v.counted { SHARED_WRITABLE.fetch_add(1, Ordering::Relaxed); }
+        if let Some(o) = &v.ops { o.open(&v); }
+        v
+    }
+}
+
+impl Drop for Vma {
+    fn drop(&mut self) {
+        if self.counted { SHARED_WRITABLE.fetch_sub(1, Ordering::Relaxed); }
+        if let Some(o) = self.ops.take() { o.close(self); }
+    }
+}
+
+/// The VMA list and heap bounds, under `Mm::vm`.
+pub struct VmState {
+    /// By start address; never overlapping.
+    pub vmas: BTreeMap<u64, Vma>,
+    pub brk_start: u64,
+    pub brk: u64,
+}
+
+impl VmState {
+    pub fn new() -> VmState { VmState { vmas: BTreeMap::new(), brk_start: 0, brk: 0 } }
+
+    /// The VMA containing `addr`.
+    pub fn find(&self, addr: u64) -> Option<&Vma> {
+        self.vmas.range(..=addr).next_back().map(|(_, v)| v).filter(|v| v.contains(addr))
+    }
+    pub fn find_mut(&mut self, addr: u64) -> Option<&mut Vma> {
+        self.vmas.range_mut(..=addr).next_back().map(|(_, v)| v).filter(|v| v.contains(addr))
+    }
+
+    /// VMAs intersecting `[start, end)`, in order.
+    pub fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma> {
+        let first = self.vmas.range(..=start).next_back().filter(|(_, v)| v.end > start).map(|(&k, _)| k).unwrap_or(start);
+        self.vmas.range(first..end).map(|(_, v)| v).filter(move |v| v.end > start)
+    }
+
+    pub fn is_free(&self, start: u64, end: u64) -> bool { self.overlapping(start, end).next().is_none() }
+
+    /// Is `[start, end)` covered by VMAs with no holes?
+    pub fn covered(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        for v in self.overlapping(start, end) {
+            if v.start > at { return false; }
+            at = v.end;
+        }
+        at >= end
+    }
+
+    /// Make `addr` a VMA boundary (split the VMA containing it).
+    pub fn split(&mut self, addr: u64) {
+        let Some(&k) = self.vmas.range(..addr).next_back().map(|(k, _)| k) else { return };
+        let v = self.vmas.get_mut(&k).unwrap();
+        if v.end <= addr { return; }
+        let hi = v.split_off(addr);
+        self.vmas.insert(addr, hi);
+    }
+
+    /// Take the VMAs in `[start, end)` out (splitting at the edges). The caller zaps their
+    /// pages and drops them once `vm` is unlocked.
+    pub fn remove_range(&mut self, start: u64, end: u64) -> Vec<Vma> {
+        self.split(start);
+        self.split(end);
+        let keys: Vec<u64> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
+        keys.into_iter().map(|k| self.vmas.remove(&k).unwrap()).collect()
+    }
+
+    pub fn insert(&mut self, mut v: Vma) {
+        if !self.is_free(v.start, v.end) {
+            for o in self.vmas.values() { crate::serial_println!("[mm]   vma {:#x}..{:#x} flags {:#x}", o.start, o.end, o.flags); }
+            panic!("overlapping VMA {:#x}..{:#x} flags {:#x}", v.start, v.end, v.flags);
+        }
+        v.recount();
+        self.vmas.insert(v.start, v);
+    }
+
+    /// Merge the VMAs around `addr` with their neighbours where possible. Returns the
+    /// merged-away VMAs (to drop after unlocking).
+    pub fn merge_around(&mut self, addr: u64, dead: &mut Vec<Vma>) {
+        for probe in [addr, addr.saturating_sub(1)] {
+            let Some(&k) = self.vmas.range(..=probe).next_back().map(|(k, _)| k) else { continue };
+            loop {
+                let Some((&nk, next)) = self.vmas.range(k + 1..).next() else { break };
+                if !self.vmas[&k].mergeable(next) { break; }
+                let end = next.end;
+                dead.push(self.vmas.remove(&nk).unwrap());
+                self.vmas.get_mut(&k).unwrap().end = end;
+            }
+        }
+    }
+
+    /// Lowest free range of `len` bytes in `[lo, hi)`.
+    pub fn find_free(&self, len: u64, lo: u64, hi: u64) -> Option<u64> {
+        let mut at = lo;
+        for v in self.overlapping(lo, hi) {
+            // Leave room for a stack below its VMA to grow.
+            let limit = if v.flags & VM_GROWSDOWN != 0 { v.end.saturating_sub(STACK_GAP).max(lo) } else { v.start };
+            if limit >= at && limit - at >= len { return Some(at); }
+            at = at.max(v.end);
+        }
+        (hi >= at && hi - at >= len).then_some(at)
+    }
+
+    /// Pages in all VMAs.
+    pub fn total_pages(&self) -> u64 { self.vmas.values().map(|v| v.len() / PAGE).sum() }
+}
+
+/// A user address space.
+pub struct Mm {
+    pub l4: PhysFrame,
+    pub vm: Mutex<VmState>,
+    /// Pages mapped (resident).
+    pub rss: AtomicU64,
+    /// Pages in VMAs (updated by every VMA change).
+    pub total_vm: AtomicU64,
+}
+
+pub type MmRef = Arc<Mm>;
+
+static MMS: AtomicUsize = AtomicUsize::new(0);
+
+/// Address spaces alive (leak checks).
+pub fn mm_count() -> usize { MMS.load(Ordering::Relaxed) }
+
+impl Mm {
+    /// An empty address space.
+    pub fn new() -> Result<MmRef, i64> {
+        let l4 = memory::with(|m| pt::new_l4(m)).ok_or(ENOMEM)?;
+        MMS.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(Mm { l4, vm: Mutex::new(VmState::new()), rss: AtomicU64::new(0), total_vm: AtomicU64::new(0) }))
+    }
+
+    pub fn update_total(&self, vm: &VmState) { self.total_vm.store(vm.total_pages(), Ordering::Relaxed); }
+
+    /// Unmap `[start, end)` from the page tables (the VMAs are the caller's business).
+    /// Dirty shared pages are passed to the page cache.
+    pub fn zap(&self, start: u64, end: u64) {
+        let mut dirty = Vec::new();
+        let n = memory::with(|m| pt::zap(m, self.l4, start, end, &mut dirty));
+        self.rss.fetch_sub(n, Ordering::Relaxed);
+        mark_dirty_pages(dirty);
+    }
+}
+
+impl Drop for Mm {
+    fn drop(&mut self) {
+        let mut dirty = Vec::new();
+        memory::with(|m| {
+            if pt::is_active(self.l4) {
+                let (_, flags) = x86_64::registers::control::Cr3::read();
+                unsafe { x86_64::registers::control::Cr3::write(m.kernel_l4, flags) };
+            }
+            pt::zap(m, self.l4, USER_START, USER_END, &mut dirty);
+            pt::free_l4(m, self.l4);
+        });
+        mark_dirty_pages(dirty);
+        MMS.fetch_sub(1, Ordering::Relaxed);
+        // The VMAs (files, driver objects) go with the fields.
+    }
+}
+
+/// Tell the page cache about pages the CPU dirtied through shared mappings. Each comes
+/// with a reference (dropped here). Pages no longer in the cache (truncated) are
+/// skipped.
+pub fn mark_dirty_pages(pages: Vec<u64>) {
+    for pa in pages {
+        let p = crate::page::page(PhysAddr::new(pa));
+        let r = unsafe { pagecache::PageRef::from_raw(PhysAddr::new(pa)) };
+        let mp = p.mapping.load(Ordering::Acquire);
+        if mp == 0 { continue; }
+        // The mapping is alive: the page is in it, and leaving it needs the page lock.
+        let sleep_ok = crate::process::can_sleep();
+        if sleep_ok { p.lock(); } else if !p.trylock() { continue; }
+        if p.mapping.load(Ordering::Acquire) == mp {
+            let m = unsafe { &*(mp as *const AddressSpace) };
+            m.set_dirty(&r, 0xFF);
+        }
+        p.unlock();
+        drop(r);
+    }
+}
+
+// ---------------- anonymous shared memory ----------------
+
+/// Pages of MAP_SHARED|MAP_ANONYMOUS memory: an unnamed page-cache object that reads as
+/// zeros and is never written back (Linux's shmem).
+struct ZeroAops;
+
+impl AddressSpaceOps for ZeroAops {
+    fn readpages(&self, _start: u64, bufs: &mut [&mut [u8]]) -> crate::vfs::Result<()> {
+        for b in bufs.iter_mut() { b.fill(0); }
+        Ok(())
+    }
+    fn backed(&self) -> bool { false }
+}
+
+pub fn shmem_object() -> Arc<AddressSpace> { AddressSpace::new_raw(0, Box::new(ZeroAops)) }
+
+/// Make `vma` anonymous shared memory (MAP_SHARED of /dev/zero or MAP_ANONYMOUS).
+pub fn make_shmem(vma: &mut Vma) {
+    vma.file = None;
+    vma.mapping = Some(shmem_object());
+    vma.pgoff = 0;
+}
+
+// ---------------- device mappings ----------------
+
+/// Map the physical range at `phys` linearly into the whole of `vma` (Linux's
+/// remap_pfn_range for a driver's mmap hook). The entries are SPECIAL: no frame
+/// references, nothing is copied on write; fork shares them. `size` must cover the VMA.
+pub fn remap_pfn_range(vma: &mut Vma, phys: u64, size: u64, cache: CacheType) -> Result<(), i64> {
+    if phys % PAGE != 0 { return Err(EINVAL); }
+    if size < vma.len() { return Err(EINVAL); }
+    vma.pfn = Some(phys / PAGE);
+    vma.cache = cache;
+    vma.mapping = None;
+    vma.flags |= VM_PFNMAP | VM_IO | VM_DONTEXPAND;
+    Ok(())
+}
+
+/// Fill in every page of a PFN-mapped VMA now (mmap does this right after the driver's
+/// hook, like Linux: device mappings never fault).
+pub fn populate_pfn(mm: &Mm, vma: &Vma) -> Result<(), i64> {
+    let Some(pfn) = vma.pfn else { return Ok(()) };
+    let flags = vma.pte_flags() | if vma.flags & VM_WRITE != 0 { pt::WRITABLE } else { 0 };
+    memory::with(|m| {
+        let mut va = vma.start;
+        while va < vma.end {
+            let e = pt::entry(m, mm.l4, va, true).ok_or(ENOMEM)?;
+            if !pt::is_mapped(*e) { mm.rss.fetch_add(1, Ordering::Relaxed); }
+            *e = ((pfn + (va - vma.start) / PAGE) * PAGE) | flags;
+            pt::flush_page(mm.l4, va);
+            va += PAGE;
+        }
+        Ok(())
+    })
+}
+
+// ---------------- other address spaces ----------------
+
+/// Every user address space (with an extra reference each: drop them outside locks).
+fn all_mms() -> Vec<MmRef> {
+    process::with_sched(|s| s.procs.values().filter_map(|p| p.space.clone()).collect())
+}
+
+/// The address space of process `pid`.
+pub fn mm_of(pid: process::Pid) -> Option<MmRef> {
+    process::with_sched(|s| s.procs.get(&pid).and_then(|p| p.space.clone()))
+}
+
+/// The current process's address space.
+pub fn current_mm() -> Option<MmRef> { process::with_current(|p| p.space.clone()) }
+
+/// Unmap pages from index `from` on of `mapping` in every address space (truncate).
+/// Private copies made from those pages go too: past the end of a file, every
+/// mapping of it is SIGBUS.
+pub fn unmap_mapping_range(mapping: &AddressSpace, from: u64) {
+    let mms = if process::sched_running() { all_mms() } else { Vec::new() };
+    for mm in mms {
+        let vm = mm.vm.lock();
+        let ranges: Vec<(u64, u64)> = vm.vmas.values()
+            .filter(|v| v.mapping.as_ref().is_some_and(|m| core::ptr::eq(Arc::as_ptr(m), mapping)))
+            .filter(|v| v.index_of(v.end) > from)
+            .map(|v| (v.start + from.saturating_sub(v.pgoff) * PAGE, v.end))
+            .collect();
+        for (s, e) in ranges { mm.zap(s, e); }
+        drop(vm);
+    }
+}
+
+/// Move the CPU's DIRTY bits of shared mappings (of `only`, or of every mapping) to the
+/// page cache, so writeback sees those pages. Address spaces whose VMA lock is busy
+/// are skipped (their pages are caught next time, or when they're unmapped).
+pub fn harvest_dirty(only: Option<&AddressSpace>) {
+    if shared_writable_vmas() == 0 || !process::can_sleep() { return; }
+    let mut dirty = Vec::new();
+    for mm in all_mms() {
+        let Some(vm) = mm.vm.try_lock() else { continue };
+        for v in vm.vmas.values() {
+            let Some(m) = &v.mapping else { continue };
+            if !v.counted || only.is_some_and(|o| !core::ptr::eq(Arc::as_ptr(m), o)) { continue; }
+            memory::with(|mem| pt::for_each_mapped(mem, mm.l4, v.start, v.end, |va, e| {
+                if *e & pt::DIRTY != 0 && *e & pt::SPECIAL == 0 {
+                    *e &= !pt::DIRTY;
+                    pt::flush_page(mm.l4, va);
+                    crate::page::get_page(PhysAddr::new(pt::frame_of(*e)));
+                    dirty.push(pt::frame_of(*e));
+                }
+            }));
+        }
+        drop(vm);
+    }
+    mark_dirty_pages(dirty);
+}
+
+/// Page-cache pages mapped into some address space (/proc/meminfo "Mapped").
+pub fn mapped_file_pages() -> u64 {
+    use crate::page::*;
+    (1..=max_pfn()).filter_map(pfn_to_page)
+        .filter(|p| p.count() != 0 && p.test(PG_PAGECACHE) && p.mapcount.load(Ordering::Relaxed) != 0).count() as u64
+}
+
+// ---------------- /proc/<pid>/maps ----------------
+
+fn vma_name(v: &Vma, root: &crate::vfs::Path) -> String {
+    if let Some(n) = v.ops.as_ref().and_then(|o| o.name()) { return n; }
+    if let Some(f) = &v.file { return crate::vfs::mount::d_path(&f.path, root); }
+    if v.flags & VM_HEAP != 0 { return String::from("[heap]"); }
+    if v.flags & VM_STACK != 0 { return String::from("[stack]"); }
+    if v.mapping.is_some() { return String::from("/dev/zero (deleted)"); }
+    String::new()
+}
+
+/// /proc/<pid>/maps (and smaps with `detail`).
+pub fn proc_maps(pid: process::Pid, detail: bool) -> Option<Vec<u8>> {
+    use core::fmt::Write;
+    let mm = mm_of(pid)?;
+    let root = crate::vfs::current_root();
+    let mut out = String::new();
+    let vm = mm.vm.lock();
+    for v in vm.vmas.values() {
+        let (dev, ino) = v.file.as_ref().map(|f| (f.inode.sb.dev, f.inode.ino)).unwrap_or((0, 0));
+        let perms = [
+            if v.flags & VM_READ != 0 { 'r' } else { '-' },
+            if v.flags & VM_WRITE != 0 { 'w' } else { '-' },
+            if v.flags & VM_EXEC != 0 { 'x' } else { '-' },
+            if v.is_shared() { 's' } else { 'p' },
+        ];
+        let line = alloc::format!("{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {}",
+            v.start, v.end, perms[0], perms[1], perms[2], perms[3],
+            if v.file.is_some() || v.pfn.is_some() { v.pgoff * PAGE } else { 0 },
+            crate::vfs::major(dev), crate::vfs::minor(dev), ino);
+        let name = vma_name(v, &root);
+        if name.is_empty() { let _ = writeln!(out, "{}", line); } else { let _ = writeln!(out, "{:<72} {}", line, name); }
+        if detail {
+            let (mut rss, mut shared, mut dirty, mut anon) = (0u64, 0u64, 0u64, 0u64);
+            memory::with(|m| pt::for_each_mapped(m, mm.l4, v.start, v.end, |_, e| {
+                rss += 1;
+                if *e & pt::DIRTY != 0 { dirty += 1; }
+                if *e & pt::SPECIAL == 0 {
+                    let p = crate::page::page(PhysAddr::new(pt::frame_of(*e)));
+                    if p.mapcount.load(Ordering::Relaxed) > 1 { shared += 1; }
+                    if p.test(crate::page::PG_ANON) { anon += 1; }
+                }
+            }));
+            let _ = write!(out, "Size:           {:>8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {:>8} kB\nPss:            {:>8} kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:         0 kB\nReferenced:     {:>8} kB\nAnonymous:      {:>8} kB\nSwap:                  0 kB\nShared:         {:>8} kB\nDirty:          {:>8} kB\nLocked:                0 kB\nVmFlags: {}\n",
+                v.len() / 1024, rss * 4, rss * 4, rss * 4, anon * 4, shared * 4, dirty * 4, vm_flags_str(v.flags));
+        }
+    }
+    drop(vm);
+    Some(out.into_bytes())
+}
+
+fn vm_flags_str(f: u32) -> String {
+    let mut s = String::new();
+    for (bit, name) in [(VM_READ, "rd"), (VM_WRITE, "wr"), (VM_EXEC, "ex"), (VM_SHARED, "sh"), (VM_MAYREAD, "mr"),
+                        (VM_MAYWRITE, "mw"), (VM_MAYEXEC, "me"), (VM_MAYSHARE, "ms"), (VM_GROWSDOWN, "gd"),
+                        (VM_PFNMAP, "pf"), (VM_LOCKED, "lo"), (VM_IO, "io"), (VM_DONTCOPY, "dc"), (VM_DONTEXPAND, "de")] {
+        if f & bit != 0 { s += name; s.push(' '); }
+    }
+    s
+}
+
+// ---------------- fork ----------------
+
+/// fork(): copy an address space. Private pages are shared copy-on-write (writable
+/// entries become read-only + COW on both sides); MAP_SHARED and PFN mappings are
+/// shared as they are; VM_DONTCOPY areas (MADV_DONTFORK) are left out.
+pub fn fork_mm(parent: &Mm) -> Result<MmRef, i64> {
+    let child = Mm::new()?;
+    pagecache::ensure_free(parent.rss.load(Ordering::Relaxed) / 256 + 16);
+    let vm = parent.vm.lock();
+    let mut cvm = child.vm.lock();
+    cvm.brk_start = vm.brk_start;
+    cvm.brk = vm.brk;
+    let ok = memory::with(|m| {
+        let mut copies: Vec<(u64, u64)> = Vec::new();
+        for v in vm.vmas.values() {
+            if v.flags & VM_DONTCOPY != 0 { continue; }
+            copies.clear();
+            pt::for_each_mapped(m, parent.l4, v.start, v.end, |va, e| {
+                if *e & (pt::SHARED | pt::SPECIAL) == 0 && *e & pt::WRITABLE != 0 {
+                    *e = (*e & !pt::WRITABLE) | pt::COW;
+                }
+                copies.push((va, *e));
+            });
+            for &(va, e) in &copies {
+                let Some(ce) = pt::entry(m, child.l4, va, true) else { return false };
+                *ce = e;
+                if e & pt::SPECIAL == 0 { m.share_frame(PhysFrame::containing_address(PhysAddr::new(pt::frame_of(e)))); }
+                child.rss.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // The parent's entries lost WRITABLE.
+        if pt::is_active(parent.l4) { x86_64::instructions::tlb::flush_all(); }
+        true
+    });
+    if ok {
+        for v in vm.vmas.values().filter(|v| v.flags & VM_DONTCOPY == 0) { cvm.vmas.insert(v.start, v.clone()); }
+        child.update_total(&cvm);
+    }
+    drop(cvm);
+    drop(vm);
+    if ok { Ok(child) } else { Err(ENOMEM) }
+}
+
+/// Make `addr` of `mm` an anonymous private mapping of `len` bytes (kernel users and
+/// tests). Replaces whatever was there.
+pub fn map_anon(mm: &Mm, addr: u64, len: u64, flags: u32) -> Result<(), i64> {
+    let (start, end) = (page_down(addr), page_up(addr + len));
+    if start < USER_START || end > USER_END { return Err(EINVAL); }
+    let mut vm = mm.vm.lock();
+    let dead = vm.remove_range(start, end);
+    mm.zap(start, end);
+    vm.insert(Vma::new(start, end, flags | VM_MAYALL));
+    mm.update_total(&vm);
+    drop(vm);
+    drop(dead);
+    Ok(())
+}

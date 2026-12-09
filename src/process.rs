@@ -20,13 +20,15 @@
 //!   0x0000_0000..0x4000_0000      first GiB: unmapped (null-pointer guard)
 //!   0x4000_0000..0x80_0000_0000   user space, private to the process (~511 GiB)
 //!     0x4040_0000                 programs are linked here (< 2 GiB for the small code model)
-//!     0x10_0000_0000              mmap() region
-//!     0x7F_FFFF_F000              top of the user stack (guard page above)
+//!     after the program           brk heap ([heap] VMA)
+//!     0x10_0000_0000              mmap() region (gaps found first-fit above it)
+//!     0x7F_FFFF_F000              top of the user stack (guard page above): a VMA of
+//!                                 128 KiB that grows down on faults, up to 8 MiB
+//!   Everything is described by VMAs (`crate::mm`) and faulted in on demand.
 //!   higher half                   physical memory map, heap, kernel stacks (shared)
 //!
 //! Each process has its own PML4 and its own PML3 for slot 0 (entries 1..512 belong to the
 //! process; entry 0 stays empty). The kernel lives entirely in the higher half.
-use crate::elf::{self, PF_W, PF_X};
 use crate::vfs::{self, FileRef, FsContext};
 use crate::memory::{self, Memory};
 use crate::sync::percpu::{self, this_cpu};
@@ -45,8 +47,7 @@ use x86_64::instructions::interrupts;
 use x86_64::registers::control::Cr3;
 use x86_64::registers::model_specific::FsBase;
 use x86_64::structures::paging::{
-    mapper::TranslateResult, FrameAllocator, FrameDeallocator, Mapper, Page, PageTable,
-    PageTableFlags as F, PhysFrame, Size4KiB, Translate,
+    PageTableFlags as F, PhysFrame,
 };
 use x86_64::VirtAddr;
 
@@ -59,6 +60,7 @@ pub const KSTACK_SIZE: usize = 64 * 1024;
 
 pub const SIGINT: u8 = 2;
 pub const SIGILL: u8 = 4;
+pub const SIGBUS: u8 = 7;
 pub const SIGFPE: u8 = 8;
 pub const SIGKILL: u8 = 9;
 pub const SIGSEGV: u8 = 11;
@@ -153,7 +155,6 @@ impl Drop for KStack {
     fn drop(&mut self) { KSTACK_BYTES.fetch_sub(KSTACK_SIZE as u64, Ordering::Relaxed); }
 }
 
-pub struct AddressSpace { pub l4: PhysFrame, pub brk_start: u64, pub brk: u64, pub mmap_next: u64 }
 
 #[derive(Clone)]
 pub struct Fd { pub file: FileRef, pub cloexec: bool }
@@ -171,7 +172,9 @@ pub struct Process {
     on_cpu: bool,
     kernel_rsp: u64,
     kstack: Option<KStack>,
-    pub space: Option<AddressSpace>,
+    /// The address space (user processes). Taken out (never dropped) under SCHED:
+    /// dropping the last reference unmaps everything, which may do I/O.
+    pub space: Option<crate::mm::MmRef>,
     fs_base: u64,
     fx: Box<FxArea>,
     pub fds: Vec<Option<Fd>>,
@@ -249,7 +252,9 @@ pub fn fs_context(pid: Pid) -> Option<FsContext> { with_sched(|s| s.procs.get(&p
 /// What /proc shows about a process.
 pub struct ProcInfo {
     pub pid: Pid, pub ppid: Pid, pub pgid: Pid, pub state: char, pub name: String,
-    pub cmdline: Vec<u8>, pub exe: String, pub cpu_ticks: u64, pub start_tick: u64, pub mem_kb: u64,
+    pub cmdline: Vec<u8>, pub exe: String, pub cpu_ticks: u64, pub start_tick: u64,
+    /// Resident and total virtual memory.
+    pub mem_kb: u64, pub vm_kb: u64,
     pub kernel_thread: bool,
 }
 
@@ -262,7 +267,8 @@ pub fn procs_info() -> Vec<ProcInfo> {
             pid: p.pid, ppid: p.ppid, pgid: p.pgid, state: state_char(p),
             name: p.name.clone(), cmdline: p.cmdline.clone(), exe: p.exe.clone(),
             cpu_ticks: p.cpu_ticks, start_tick: p.start_tick,
-            mem_kb: p.space.as_ref().map(|sp| (sp.brk - sp.brk_start + (sp.mmap_next - MMAP_BASE)) / 1024).unwrap_or(0),
+            mem_kb: p.space.as_ref().map(|sp| sp.rss.load(Ordering::Relaxed) * 4).unwrap_or(0),
+            vm_kb: p.space.as_ref().map(|sp| sp.total_vm.load(Ordering::Relaxed) * 4).unwrap_or(0),
             kernel_thread: p.kind != Kind::User,
         }).collect()
     })
@@ -665,6 +671,15 @@ pub fn check_signals() -> bool {
 
 /// Turn the current process into a zombie and never return.
 pub fn exit_current(wstatus: i32) -> ! {
+    // The address space first, while this is still an ordinary task: unmapping may
+    // sleep (dirty shared pages, closing mapped files).
+    if let Some(mm) = with_current(|p| p.space.take()) {
+        memory::with(|m| {
+            let (_, flags) = Cr3::read();
+            unsafe { Cr3::write(m.kernel_l4, flags) };
+        });
+        drop(mm);
+    }
     interrupts::disable();
     let (pid, space, fds) = with_sched(|s| {
         let cur = current_pid();
@@ -691,16 +706,11 @@ pub fn exit_current(wstatus: i32) -> ! {
         s.send_signal(parent, crate::signal::SIGCHLD);
         (cur, space, fds)
     });
+    // (The address space went above; `space` is None unless something raced.)
     // Closing files and dropping dentries may wake tasks or do I/O: not under the
     // scheduler lock.
     drop(fds);
-    if let Some(space) = space {
-        memory::with(|m| {
-            let (_, flags) = Cr3::read();
-            unsafe { Cr3::write(m.kernel_l4, flags) };
-            destroy_address_space(m, space.l4);
-        });
-    }
+    drop(space);
     serial_println!("[proc] pid {} exited, wstatus {:#x}", pid, wstatus);
     schedule(); // the parent is told in finish_task_switch, once we're off the CPU
     unreachable!("a zombie was scheduled");
@@ -799,14 +809,15 @@ fn basename(path: &str) -> String { path.rsplit('/').next().unwrap_or(path).to_s
 
 /// Start `path` as a new process (child of the caller), with stdin/out/err on the tty.
 pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
-    let (exe, exe_path) = vfs::syscalls::read_executable(path)?;
+    let (exe, exe_path) = vfs::syscalls::open_executable(path)?;
     let tty = vfs::syscalls::open_console()?;
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     let envp: Vec<String> = DEFAULT_ENV.iter().map(|s| s.to_string()).collect();
-    let loaded = memory::with(|m| load_image(m, exe.bytes(), &argv, &envp)).map_err(|e| {
+    let loaded = crate::mm::exec::load(&exe, &argv, &envp).map_err(|e| {
         serial_println!("[proc] spawn {}: {}", path, e);
         ENOEXEC
     })?;
+    drop(exe);
     let mut frame = SyscallFrame::default();
     frame.rcx = loaded.entry;
     frame.r11 = 0x202; // RFLAGS: interrupts enabled
@@ -820,7 +831,7 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
         let mut p = Process::new(pid, current_pid(), basename(path), Kind::User, s.fx_init.clone());
         p.kernel_rsp = kernel_rsp;
         p.kstack = Some(kstack);
-        p.space = Some(AddressSpace { l4: loaded.l4, brk_start: loaded.brk, brk: loaded.brk, mmap_next: MMAP_BASE });
+        p.space = Some(loaded.mm);
         p.fds = vec![stdio.clone(), stdio.clone(), stdio];
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();
@@ -835,9 +846,9 @@ pub fn spawn(path: &str, argv: &[&str]) -> Result<Pid, i64> {
 
 /// fork(): duplicate the current process. The child returns 0 from the syscall.
 pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
-    let (ppid, l4, brk_start, brk, mmap_next, fds, fsc, pgid, mut sig, name, cmdline, exe, exe_path, umask) = with_current(|p| {
-        let sp = p.space.as_ref().expect("fork from kernel thread");
-        (p.pid, sp.l4, sp.brk_start, sp.brk, sp.mmap_next, p.fds.clone(), p.fs.clone(), p.pgid, p.sig.clone(),
+    let (ppid, parent_mm, fds, fsc, pgid, mut sig, name, cmdline, exe, exe_path, umask) = with_current(|p| {
+        let sp = p.space.clone().expect("fork from kernel thread");
+        (p.pid, sp, p.fds.clone(), p.fs.clone(), p.pgid, p.sig.clone(),
          p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(), p.umask)
     });
     sig.pending = 0;
@@ -846,7 +857,8 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
     sig.stop_report = None;
     sig.cont_report = false;
     // On failure the clones above are dropped here, outside the scheduler lock.
-    let child_l4 = memory::with(|m| clone_address_space(m, l4)).map_err(|_| ENOMEM)?;
+    let child_mm = crate::mm::fork_mm(&parent_mm)?;
+    drop(parent_mm);
     let mut fx = Box::new(FxArea([0; 512]));
     fxsave(&mut fx);
     let mut child_frame = *frame;
@@ -858,7 +870,7 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
     p.pgid = pgid;
     p.kernel_rsp = kernel_rsp;
     p.kstack = Some(kstack);
-    p.space = Some(AddressSpace { l4: child_l4, brk_start, brk, mmap_next });
+    p.space = Some(child_mm);
     p.fs_base = FsBase::read().as_u64();
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     with_sched(|s| { s.procs.insert(pid, Box::new(p)); s.enqueue(pid); });
@@ -872,11 +884,13 @@ pub fn execve(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: Vec
 }
 
 fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: Vec<String>, depth: u32) -> Result<(), i64> {
-    let (exe, exe_path) = vfs::syscalls::read_executable(path)?;
+    let (exe, exe_path) = vfs::syscalls::open_executable(path)?;
+    let mut head = [0u8; 258];
+    let n = exe.pread(&mut head, 0)?;
     // "#!interpreter [arg]" scripts: run the interpreter with the script's path.
-    if exe.bytes().starts_with(b"#!") {
+    if head[..n].starts_with(b"#!") {
         if depth > 3 { return Err(ELOOP); }
-        let b = exe.bytes();
+        let b = &head[..n];
         let line = &b[2..b.iter().position(|&c| c == b'\n').unwrap_or(b.len()).min(256)];
         let line = core::str::from_utf8(line).map_err(|_| ENOEXEC)?.trim();
         let mut it = line.splitn(2, |c: char| c == ' ' || c == '\t');
@@ -887,10 +901,12 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         new_argv.extend(argv.into_iter().skip(1));
         return execve_depth(frame, &interp, new_argv, envp, depth + 1);
     }
-    let loaded = memory::with(|m| load_image(m, exe.bytes(), &argv, &envp)).map_err(|e| {
+    let loaded = crate::mm::exec::load(&exe, &argv, &envp).map_err(|e| {
         serial_println!("[proc] execve {}: {}", path, e);
         ENOEXEC
     })?;
+    drop(exe);
+    let new_l4 = loaded.mm.l4;
     // Point of no return: the old program is gone.
     let (old, fx_init, _closed, _old_exe) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
@@ -905,14 +921,14 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         for fd in p.fds.iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) { closed.push(fd.take()); }
         }
-        let old = p.space.replace(AddressSpace { l4: loaded.l4, brk_start: loaded.brk, brk: loaded.brk, mmap_next: MMAP_BASE });
+        let old = p.space.replace(loaded.mm);
         (old, fx_init, closed, old_exe)
     });
-    memory::with(|m| {
+    {
         let (_, flags) = Cr3::read();
-        unsafe { Cr3::write(loaded.l4, flags) };
-        if let Some(o) = old { destroy_address_space(m, o.l4); }
-    });
+        unsafe { Cr3::write(new_l4, flags) };
+    }
+    drop(old); // the old program's memory
     FsBase::write(VirtAddr::new(0));
     fxrstor(&fx_init);
     *frame = SyscallFrame::default();
@@ -932,289 +948,16 @@ pub fn process_count() -> usize { with_sched(|s| s.procs.values().filter(|p| p.i
 
 pub fn frames_in_use() -> u64 { memory::with(|m| m.frames.in_use()) }
 
-// ---------------- address spaces ----------------
+// ---------------- address spaces (see mm/) ----------------
 
-fn page_flags(elf_flags: u32) -> F {
-    let mut f = F::PRESENT | F::USER_ACCESSIBLE;
-    if elf_flags & PF_W != 0 { f |= F::WRITABLE; }
-    if elf_flags & PF_X == 0 { f |= F::NO_EXECUTE; }
-    f
-}
-
-const USER_TABLE_FLAGS: F = F::PRESENT.union(F::WRITABLE).union(F::USER_ACCESSIBLE);
-
-/// Map `[start, end)` with zeroed frames. Already-mapped pages get the union of permissions.
-pub fn map_user_range(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, flags: F) -> Result<(), &'static str> {
-    if start < USER_START || end > USER_END || start >= end { return Err("range outside user space"); }
-    let mut mapper = unsafe { memory::mapper_for(l4, m.phys_offset) };
-    let first = Page::<Size4KiB>::containing_address(VirtAddr::new(start));
-    let last = Page::<Size4KiB>::containing_address(VirtAddr::new(end - 1));
-    for page in Page::range_inclusive(first, last) {
-        match mapper.translate(page.start_address()) {
-            TranslateResult::Mapped { flags: old, .. } => {
-                let mut merged = old | flags;
-                // A copy-on-write page stays read-only; the first write fault copies it.
-                if old.contains(COW) { merged.remove(F::WRITABLE); }
-                if !(old.contains(F::NO_EXECUTE) && flags.contains(F::NO_EXECUTE)) { merged.remove(F::NO_EXECUTE); }
-                unsafe { mapper.update_flags(page, merged).map_err(|_| "update_flags failed")?.flush() };
-            }
-            _ => {
-                let frame = m.alloc_anon_frame().ok_or("out of physical memory")?;
-                unsafe {
-                    mapper.map_to_with_table_flags(page, frame, flags, USER_TABLE_FLAGS, &mut m.frames)
-                        .map_err(|_| "map_to failed")?.flush()
-                };
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Unmap `[start, end)` (page aligned), dropping a reference to every frame (freed when
-/// it was the last one, see `Memory::release_frame`). Page tables left empty are freed
-/// too, so a long-lived process that maps and unmaps at ever new addresses doesn't
-/// accumulate them. (The process's PML3 itself lives until the address space dies.)
-pub fn unmap_user_range(m: &mut Memory, l4: PhysFrame, start: u64, end: u64) {
-    let start = start.max(USER_START) & !0xFFF;
-    let end = end.min(USER_END);
-    let active = Cr3::read().0 == l4;
-    let l3 = table(m, table(m, l4)[0].frame().expect("process PML4 has no slot 0"));
-    let mut va = start;
-    while va < end {
-        let (i3, i2) = ((va >> 30) as usize & 511, (va >> 21) as usize & 511);
-        let next_2m = ((va >> 21) + 1) << 21;
-        let Ok(l2f) = l3[i3].frame() else { va = ((va >> 30) + 1) << 30; continue };
-        let l2 = table(m, l2f);
-        if let Ok(l1f) = l2[i2].frame() {
-            let l1 = table(m, l1f);
-            let stop = end.min(next_2m);
-            let mut p = va;
-            while p < stop {
-                let e = &mut l1[(p >> 12) as usize & 511];
-                if let Ok(f) = e.frame() {
-                    e.set_unused();
-                    if active { x86_64::instructions::tlb::flush(VirtAddr::new(p)); }
-                    m.release_frame(f);
-                }
-                p += 4096;
-            }
-            if l1.iter().all(|e| e.is_unused()) {
-                l2[i2].set_unused();
-                unsafe { m.frames.deallocate_frame(l1f) };
-            }
-        }
-        if l2.iter().all(|e| e.is_unused()) {
-            l3[i3].set_unused();
-            unsafe { m.frames.deallocate_frame(l2f) };
-        }
-        va = next_2m;
-    }
-    // Freed page tables may still sit in the paging-structure caches.
-    if active { x86_64::instructions::tlb::flush_all(); }
-}
-
-fn copy_into(m: &Memory, mapper: &impl Translate, mut vaddr: u64, mut data: &[u8]) -> Result<(), &'static str> {
-    while !data.is_empty() {
-        let phys = mapper.translate_addr(VirtAddr::new(vaddr)).ok_or("copy to unmapped page")?;
-        let n = ((4096 - (vaddr % 4096)) as usize).min(data.len());
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), m.phys_to_virt(phys).as_mut_ptr::<u8>(), n) };
-        vaddr += n as u64;
-        data = &data[n..];
-    }
-    Ok(())
-}
-
-fn table<'a>(m: &Memory, f: PhysFrame) -> &'a mut PageTable {
-    unsafe { &mut *m.phys_to_virt(f.start_address()).as_mut_ptr::<PageTable>() }
-}
-
-fn new_address_space(m: &mut Memory) -> Result<PhysFrame, &'static str> {
-    let l4 = m.alloc_zeroed_frame().ok_or("out of physical memory")?;
-    let Some(l3) = m.alloc_zeroed_frame() else {
-        unsafe { m.frames.deallocate_frame(l4) };
-        return Err("out of physical memory");
-    };
-    let kernel_l4 = table(m, m.kernel_l4);
-    assert!(kernel_l4[0].is_unused(), "the kernel maps something in PML4[0] (user space)");
-    let new_l4 = table(m, l4);
-    for i in 1..512 { new_l4[i] = kernel_l4[i].clone(); }
-    new_l4[0].set_frame(l3, USER_TABLE_FLAGS);
-    Ok(l4)
-}
-
-pub fn destroy_address_space(m: &mut Memory, l4: PhysFrame) {
-    let l3f = table(m, l4)[0].frame().expect("process PML4 has no slot 0");
-    for e3 in table(m, l3f).iter().skip(1) {
-        let Ok(l2f) = e3.frame() else { continue };
-        for e2 in table(m, l2f).iter() {
-            let Ok(l1f) = e2.frame() else { continue };
-            for e1 in table(m, l1f).iter() {
-                if let Ok(f) = e1.frame() { m.release_frame(f); }
-            }
-            unsafe { m.frames.deallocate_frame(l1f) };
-        }
-        unsafe { m.frames.deallocate_frame(l2f) };
-    }
-    unsafe {
-        m.frames.deallocate_frame(l3f);
-        m.frames.deallocate_frame(l4);
-    }
-}
-
-/// PTE bit (one of the bits the CPU ignores) marking a page that is writable in
-/// principle but currently shared read-only with another address space.
+/// PTE bit marking a private page shared copy-on-write (`mm::pt::COW`).
 pub const COW: F = F::BIT_9;
 
-/// fork's address-space copy, copy-on-write: the child gets new page tables pointing at
-/// the parent's frames. Writable pages become read-only + `COW` in *both* spaces; the
-/// first write by either side faults and `resolve_cow` gives the writer a private copy.
-/// Read-only pages (code, rodata) are simply shared.
-fn clone_address_space(m: &mut Memory, src: PhysFrame) -> Result<PhysFrame, &'static str> {
-    let dst = new_address_space(m)?;
-    let mut mapper = unsafe { memory::mapper_for(dst, m.phys_offset) };
-    let src_l3 = table(m, table(m, src)[0].frame().unwrap());
-    let keep = F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE | F::NO_EXECUTE | COW;
-    for (i3, e3) in src_l3.iter().enumerate().skip(1) {
-        let Ok(l2f) = e3.frame() else { continue };
-        for (i2, e2) in table(m, l2f).iter().enumerate() {
-            let Ok(l1f) = e2.frame() else { continue };
-            for (i1, e1) in table(m, l1f).iter_mut().enumerate() {
-                let Ok(frame) = e1.frame() else { continue };
-                let mut flags = e1.flags() & keep;
-                if flags.contains(F::WRITABLE) {
-                    flags.remove(F::WRITABLE);
-                    flags.insert(COW);
-                    e1.set_flags(e1.flags() - F::WRITABLE | COW);
-                }
-                let vaddr = ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
-                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
-                let mapped = unsafe { mapper.map_to_with_table_flags(page, frame, flags, USER_TABLE_FLAGS, &mut m.frames) };
-                match mapped {
-                    Ok(f) => { f.ignore(); m.share_frame(frame); }
-                    Err(_) => { destroy_address_space(m, dst); return Err("out of physical memory"); }
-                }
-            }
-        }
-    }
-    // The source's PTEs lost WRITABLE: drop stale TLB entries if it's the active space.
-    if Cr3::read().0 == src { x86_64::instructions::tlb::flush_all(); }
-    Ok(dst)
-}
-
-/// Handle a write to a copy-on-write page of the address space `l4`. Returns false if
-/// `addr` isn't a COW page (a genuine protection fault).
+/// Handle a write to a copy-on-write page of the address space `l4` (DMA into a user
+/// buffer). Returns false if `addr` isn't a COW page.
 pub fn resolve_cow(m: &mut Memory, l4: PhysFrame, addr: u64) -> bool {
     if !(USER_START..USER_END).contains(&addr) { return false; }
-    let mut mapper = unsafe { memory::mapper_for(l4, m.phys_offset) };
-    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-    let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(page.start_address()) else { return false };
-    if !flags.contains(COW) { return false; }
-    let old = PhysFrame::<Size4KiB>::containing_address(frame.start_address());
-    let new_flags = (flags - COW) | F::WRITABLE;
-    if m.is_shared(old) {
-        let Some(new) = m.frames.allocate_frame() else { return false };
-        let np = crate::page::page(new.start_address());
-        np.set(crate::page::PG_ANON);
-        np.mapcount.store(1, core::sync::atomic::Ordering::Relaxed);
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                m.phys_to_virt(old.start_address()).as_ptr::<u8>(),
-                m.phys_to_virt(new.start_address()).as_mut_ptr::<u8>(), 4096);
-            let Ok((_, f)) = mapper.unmap(page) else { return false };
-            f.ignore();
-            mapper.map_to_with_table_flags(page, new, new_flags, USER_TABLE_FLAGS, &mut m.frames)
-                .expect("remap after unmap").ignore();
-        }
-        m.release_frame(old);
-    } else {
-        // Every other sharer already copied or exited: the frame is ours alone.
-        crate::page::page(old.start_address()).clear(crate::page::PG_COW);
-        unsafe { mapper.update_flags(page, new_flags).expect("update_flags").ignore() };
-    }
-    if Cr3::read().0 == l4 { x86_64::instructions::tlb::flush(page.start_address()); }
-    true
-}
-
-/// Resolve a COW write fault at `addr` in the current process.
-pub fn handle_cow_fault(addr: u64) -> bool {
-    let l4 = Cr3::read().0;
-    memory::with(|m| resolve_cow(m, l4, addr))
-}
-
-pub struct Loaded { pub l4: PhysFrame, pub brk: u64, pub entry: u64, pub rsp: u64 }
-
-/// Build a fresh address space containing the ELF image and an initial stack.
-pub fn load_image(m: &mut Memory, image: &[u8], argv: &[String], envp: &[String]) -> Result<Loaded, &'static str> {
-    let e = elf::parse(image)?;
-    let l4 = new_address_space(m)?;
-    let result = (|| {
-        let mut top = 0u64;
-        for h in e.loads() {
-            let end = h.vaddr.checked_add(h.memsz).ok_or("segment overflows")?;
-            if h.vaddr < USER_START || end > USER_END { return Err("segment outside user space (link at 0x4040_0000)"); }
-            if h.memsz == 0 { continue; }
-            map_user_range(m, l4, h.vaddr, end, page_flags(h.flags))?;
-            let mapper = unsafe { memory::mapper_for(l4, m.phys_offset) };
-            copy_into(m, &mapper, h.vaddr, &image[h.offset as usize..(h.offset + h.filesz) as usize])?;
-            top = top.max(end);
-        }
-        if !(USER_START..USER_END).contains(&e.entry) { return Err("entry point outside user space"); }
-        map_user_range(m, l4, STACK_TOP - STACK_SIZE, STACK_TOP, F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE | F::NO_EXECUTE)?;
-        let rsp = build_stack(m, l4, &e, argv, envp)?;
-        Ok(((top + 0xFFF) & !0xFFF, rsp))
-    })();
-    match result {
-        Ok((brk, rsp)) => Ok(Loaded { l4, brk, entry: e.entry, rsp }),
-        Err(err) => { destroy_address_space(m, l4); Err(err) }
-    }
-}
-
-/// System V / Linux process entry stack:
-///   rsp -> argc, argv[], NULL, envp[], NULL, auxv pairs..., AT_NULL
-fn build_stack(m: &Memory, l4: PhysFrame, e: &elf::Elf, argv: &[String], envp: &[String]) -> Result<u64, &'static str> {
-    if argv.len() + envp.len() > 512 { return Err("too many arguments"); }
-    let mapper = unsafe { memory::mapper_for(l4, m.phys_offset) };
-    let mut sp = STACK_TOP;
-    let mut push = |bytes: &[u8]| -> Result<u64, &'static str> {
-        if STACK_TOP - sp + bytes.len() as u64 > STACK_SIZE / 2 { return Err("arguments too large"); }
-        sp -= bytes.len() as u64;
-        copy_into(m, &mapper, sp, bytes)?;
-        Ok(sp)
-    };
-    let push_str = |s: &str, push: &mut dyn FnMut(&[u8]) -> Result<u64, &'static str>| {
-        push(&[0])?;
-        push(s.as_bytes())
-    };
-    let mut argv_ptrs = Vec::new();
-    for a in argv { argv_ptrs.push(push_str(a, &mut push)?); }
-    let mut envp_ptrs = Vec::new();
-    for v in envp { envp_ptrs.push(push_str(v, &mut push)?); }
-    let platform = push_str("x86_64", &mut push)?;
-    let mut rnd = [0u8; 16];
-    for c in rnd.chunks_mut(8) { c.copy_from_slice(&syscall::rand_u64().to_le_bytes()); }
-    let random = push(&rnd)?;
-
-    let mut words: Vec<u64> = vec![argv.len() as u64];
-    words.extend(&argv_ptrs);
-    words.push(0);
-    words.extend(&envp_ptrs);
-    words.push(0);
-    words.extend([
-        3, e.phdr_vaddr().unwrap_or(0), // AT_PHDR
-        4, e.phentsize as u64,          // AT_PHENT
-        5, e.phnum as u64,              // AT_PHNUM
-        6, 4096,                        // AT_PAGESZ
-        9, e.entry,                     // AT_ENTRY
-        11, 0, 12, 0, 13, 0, 14, 0,     // AT_UID, AT_EUID, AT_GID, AT_EGID
-        23, 0,                          // AT_SECURE
-        25, random,                     // AT_RANDOM
-        15, platform,                   // AT_PLATFORM
-        0, 0,                           // AT_NULL
-    ]);
-    sp &= !0xF;
-    if words.len() % 2 == 1 { sp -= 8; }
-    sp -= words.len() as u64 * 8;
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    copy_into(m, &mapper, sp, &bytes)?;
-    Ok(sp)
+    let page = addr & !0xFFF;
+    if crate::mm::pt::get(m, l4, page) & crate::mm::pt::COW == 0 { return false; }
+    crate::mm::fault::wp_private(m, l4, page)
 }

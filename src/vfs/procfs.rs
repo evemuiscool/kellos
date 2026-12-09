@@ -31,7 +31,7 @@ const STATIC: &[(&str, Gen)] = &[
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
 
-const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "mounts", "root", "stat", "status"];
+const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "root", "smaps", "stat", "statm", "status"];
 
 #[derive(Clone, Copy)]
 enum Node {
@@ -185,17 +185,21 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
         "cmdline" => p.cmdline,
         "comm" => format!("{}\n", p.name).into_bytes(),
         "mounts" => mounts(),
+        "maps" => crate::mm::proc_maps(pid, false).unwrap_or_default(),
+        "smaps" => crate::mm::proc_maps(pid, true).unwrap_or_default(),
+        // size resident shared text lib data dt (pages)
+        "statm" => format!("{} {} 0 0 0 0 0\n", p.vm_kb / 4, p.mem_kb / 4).into_bytes(),
         // Linux reports times in USER_HZ (100) units; our tick is ~100 Hz too.
         "stat" => format!(
             "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
             p.pid, p.name, p.state, p.ppid, p.pgid, p.pgid, crate::tty::foreground(),
             if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
-            p.cpu_ticks, p.start_tick, p.mem_kb * 1024, p.mem_kb / 4,
+            p.cpu_ticks, p.start_tick, p.vm_kb * 1024, p.mem_kb / 4,
         ).into_bytes(),
         "status" => format!(
             "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\nKthread:\t{}\n",
             p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
-            p.pid, p.pid, p.ppid, p.mem_kb, p.mem_kb, p.kernel_thread as u8,
+            p.pid, p.pid, p.ppid, p.vm_kb, p.mem_kb, p.kernel_thread as u8,
         ).into_bytes(),
         _ => return Err(ENOENT),
     })
@@ -233,9 +237,10 @@ pub fn meminfo() -> Vec<u8> {
     let (total, free) = (f.total_frames * 4, f.free_frames * 4);
     let cached = super::pagecache::cached_pages() * 4;
     let dirty = super::pagecache::dirty_pages() * 4;
+    let mapped = crate::mm::mapped_file_pages() * 4;
     format!(
-        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:         {:>8} kB\nDirty:          {:>8} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\nDMA32Total:     {:>8} kB\nDMA32Free:      {:>8} kB\n",
-        total, free, free + cached.saturating_sub(dirty), cached, dirty,
+        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:         {:>8} kB\nDirty:          {:>8} kB\nMapped:         {:>8} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\nDMA32Total:     {:>8} kB\nDMA32Free:      {:>8} kB\n",
+        total, free, free + cached.saturating_sub(dirty).saturating_sub(mapped), cached, dirty, mapped,
         crate::allocator::heap_size() / 1024, crate::allocator::heap_free_bytes() / 1024, shared,
         f.dma32_total * 4, f.dma32_free * 4,
     ).into_bytes()
