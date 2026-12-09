@@ -281,7 +281,7 @@ int nvidia_mmap(struct file *f, struct vm_area_struct *vma) {
         goto done;
     }
     if (vma->vm_pgoff != 0) goto done;
-    if (nv_check_gpu_state(nv) != NV_OK) goto done;
+    if (!NV_IS_CTL_DEVICE(nv) && nv_check_gpu_state(nv) != NV_OK) goto done;
 
     ret = NV_IS_CTL_DEVICE(nv) ? nv_mmap_sysmem(vma, &ctx->c) : nv_mmap_gpu(nvf, vma, &ctx->c);
     if (ret == 0 && !(ctx->c.prot & NV_PROTECT_WRITEABLE)) vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);

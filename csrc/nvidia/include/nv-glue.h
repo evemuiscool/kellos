@@ -164,8 +164,10 @@ nv_dev_t *nv_find_gpu_id(NvU32 gpu_id);   /* RM's GPU ID (nv_state_t.gpu_id) */
 int nv_open_gpu(nv_dev_t *d);
 void nv_close_gpu(nv_dev_t *d);
 
-/* Linux's nv_check_gpu_state: BOOT_0 reads all-ones once the GPU fell off the bus. */
+/* Linux's nv_check_gpu_state: BOOT_0 reads all-ones once the GPU fell off the bus.
+ * The control device has no BAR0 (nv->regs is NULL): always OK. */
 static inline NV_STATUS nv_check_gpu_state(nv_state_t *nv) {
+    if (!nv->regs) return NV_OK;
     volatile NvU32 *regs = (volatile NvU32 *)nv->regs->map;
     if (regs && *regs == 0xffffffffu) return NV_ERR_GPU_IS_LOST;
     return NV_OK;
