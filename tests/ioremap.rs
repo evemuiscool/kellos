@@ -214,3 +214,14 @@ fn ioremap_huge_pages_and_va_reuse() {
     assert_eq!(after.allocations, before.allocations);
     assert_eq!(after.free_va, before.free_va, "VA space not returned");
 }
+
+/// Firmware-owned memory is not System RAM: drivers may map it, as on Linux (NVIDIA's
+/// RM maps the ACPI RSDP; on bare metal it sits in a UEFI ACPI-reclaim region).
+#[test_case]
+fn ioremap_maps_acpi_tables() {
+    let rsdp = rust_os::boot::handover().and_then(|h| h.rsdp).expect("bootloader gave an RSDP");
+    let v = vmm::ioremap(rsdp, 36, CacheType::WriteBack).expect("ioremap of the RSDP");
+    let sig = unsafe { core::slice::from_raw_parts(v as *const u8, 8) };
+    assert_eq!(sig, b"RSD PTR ");
+    vmm::iounmap(v);
+}

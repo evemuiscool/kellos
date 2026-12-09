@@ -198,6 +198,24 @@ pub fn overlaps_ram(start: u64, end: u64) -> bool {
     map.iter().any(|r| is_ram(r.kind) && r.start < end && start < r.end)
 }
 
+/// Whether [start, end) overlaps memory the kernel owns or may hand out: Linux's
+/// "System RAM". Unlike [`overlaps_ram`], firmware-owned memory (ACPI tables and NVS,
+/// UEFI runtime code/data, persistent memory) does not count, so drivers can ioremap
+/// it as on Linux (NVIDIA's RM maps the ACPI RSDP).
+pub fn overlaps_system_ram(start: u64, end: u64) -> bool {
+    let Some(map) = MAP.get() else { return false };
+    map.iter().any(|r| {
+        let sys = match r.kind {
+            MemoryRegionKind::Usable | MemoryRegionKind::Bootloader => true,
+            // UEFI 1-4 loader/boot-services code+data, 7 conventional.
+            MemoryRegionKind::UnknownUefi(t) => matches!(t, 1..=4 | 7),
+            MemoryRegionKind::UnknownBios(t) => t == 1,
+            _ => false,
+        };
+        sys && r.start < end && start < r.end
+    })
+}
+
 /// The boot memory map (empty before `init`).
 pub fn memory_map() -> &'static [MemoryRegion] { MAP.get().copied().unwrap_or(&[]) }
 /// Frames reserved for the allocator's own state array.

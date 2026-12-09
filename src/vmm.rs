@@ -215,7 +215,7 @@ pub fn ioremap(phys: u64, size: u64, cache: CacheType) -> Result<u64, &'static s
     let start = phys & !(PAGE - 1);
     let end = phys.checked_add(size).ok_or("range overflows")?.next_multiple_of(PAGE);
     if end > max_phys() { return Err("physical address beyond the CPU's address width"); }
-    if frame::overlaps_ram(start, end) { return Err("ioremap of RAM"); }
+    if frame::overlaps_system_ram(start, end) { return Err("ioremap of RAM"); }
     let mut cache = cache.effective();
     with_region(&IOREMAP, memory::IOREMAP_SLOT, |r| {
         for (_, (len, a)) in r.va.used.iter() {
@@ -245,7 +245,8 @@ pub fn ioremap(phys: u64, size: u64, cache: CacheType) -> Result<u64, &'static s
             }
         }
         r.va.used.insert(va, (len, Alloc::Io { phys: start, cache, page: step }));
-        uncache_physmap_alias(start, end);
+        // Firmware memory (ACPI tables, NVS) is memory, not a device: its WB alias stays.
+        if !frame::overlaps_ram(start, end) { uncache_physmap_alias(start, end); }
         Ok(va + (phys - start))
     })
 }
