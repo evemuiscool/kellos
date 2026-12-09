@@ -15,7 +15,7 @@
 #   RUSTOS_DISK=file          data disk for `cargo run` (default disk.img; "none" = no disk)
 #   RUSTOS_SNAPSHOT=1         don't write the data disk (QEMU snapshot)
 #   RUSTOS_NIC=e1000|igb|none network card for `cargo run` (default e1000)
-#   RUSTOS_USB=1              `cargo run` with an xHCI controller and a USB keyboard
+#   RUSTOS_USB=1              `cargo run` with an xHCI controller, a USB keyboard and mouse
 #
 # Test kernels (anything under target/*/deps/) get isa-debug-exit, no display, the
 # test disk as a snapshot, and the per-test devices below; the runner turns QEMU's
@@ -29,7 +29,9 @@
 # only saves the report to target/fsck_crash.log), usbstick* (an xHCI controller with
 # a USB stick, target/test-usbstick.img, writable; afterwards the runner reads its log
 # partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
-# it holds "usbstick: marker", usbstick_panic* unless the last boot panicked).
+# it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
+# (two USB mice, one behind a hub, besides the PS/2 mouse; the test moves them through
+# tools/qmp-mouse.py, writing its commands to the debugcon port 0xE9).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -99,6 +101,7 @@ fi
 q+=(-drive "format=raw,file=$img,if=ide,index=0")
 
 qmp=""
+qmp_tool=() # what drives QEMU over $qmp during the test (default: tools/qmp-keys.py)
 if $test_mode; then
   if [ -n "$fsck_img" ]; then data="file=$fsck_img,format=raw,if=ide,index=1"
   else data="file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"; fi
@@ -141,6 +144,23 @@ if $test_mode; then
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-usbstick.img,if=none,id=stick,format=raw"
           -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
+    mouse*)
+      # A USB mouse on root port 1 and one behind a (full-speed) hub, besides q35's PS/2
+      # mouse. tools/qmp-mouse.py moves them when the test writes commands to port 0xE9
+      # (isa-debugcon -> the ctl socket; wait=on: QEMU starts the guest only once the
+      # script is connected, so no command is lost).
+      qmp="$OUT/$name.qmp"
+      ctl="$OUT/$name.ctl"
+      rm -f "$ctl"
+      qmp_tool=(python3 "$ROOT/tools/qmp-mouse.py" "$qmp" "$ctl")
+      q+=(-monitor none -parallel none
+          -device qemu-xhci,id=xhci
+          -device usb-mouse,id=mouse0,bus=xhci.0,port=1
+          -device usb-hub,id=hub0,bus=xhci.0,port=2
+          -device usb-mouse,id=mouse1,bus=xhci.0,port=2.1
+          -chardev "socket,id=ctl,path=$ctl,server=on,wait=on"
+          -device isa-debugcon,iobase=0xe9,chardev=ctl
+          -qmp "unix:$qmp,server=on,wait=off") ;;
     nohw*)
       # No 8042, PIT or HPET (q35 options), no VGA, no NIC: boot must carry on. Under
       # SeaBIOS the VGA stays: bootloader 0.11's BIOS stage needs VBE to set a video mode
@@ -161,7 +181,7 @@ else
     none)  q+=(-nic none) ;;
     *) echo "runner: unknown RUSTOS_NIC=${RUSTOS_NIC}" >&2; exit 1 ;;
   esac
-  [ "${RUSTOS_USB:-0}" = 1 ] && q+=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0)
+  [ "${RUSTOS_USB:-0}" = 1 ] && q+=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
   [ -n "${RUSTOS_DISPLAY:-}" ] && q+=(-display "$RUSTOS_DISPLAY")
 fi
 # shellcheck disable=SC2206
@@ -177,7 +197,8 @@ set +e
 keys_pid=""
 if [ -n "$qmp" ]; then
   rm -f "$qmp"
-  python3 "$ROOT/tools/qmp-keys.py" "$qmp" &
+  [ ${#qmp_tool[@]} -eq 0 ] && qmp_tool=(python3 "$ROOT/tools/qmp-keys.py" "$qmp")
+  "${qmp_tool[@]}" &
   keys_pid=$!
 fi
 timeout --foreground "${RUSTOS_TEST_TIMEOUT:-300}" "${q[@]}"

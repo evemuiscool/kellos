@@ -1,5 +1,6 @@
-//! USB: xHCI host controllers (xhci.rs), HID boot keyboards (hid.rs) and mass storage
-//! (xhci/storage.rs: USB sticks become block devices "usb0", "usb1", ...).
+//! USB: xHCI host controllers (xhci.rs), HID boot keyboards and mice (hid.rs; mice
+//! become /dev/input/eventN) and mass storage (xhci/storage.rs: USB sticks become block
+//! devices "usb0", "usb1", ...).
 //!
 //! - `handoff_all` (platform init, before the PS/2 probe): take every xHCI controller
 //!   from the firmware.
@@ -155,21 +156,28 @@ pub fn init() -> String {
 
 pub fn summary() -> String {
     let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
-    let (mut devs, mut kbds, mut disks) = (0, 0, 0);
+    let (mut devs, mut kbds, mut mice, mut disks) = (0, 0, 0, 0);
     for c in &list {
         let x = c.lock();
         let d = x.devices();
         devs += d.len();
         kbds += x.keyboards();
+        mice += x.mice();
         disks += d.iter().filter(|i| x.disk_info(i.slot).is_some()).count();
     }
-    alloc::format!("{} xHCI controller(s), {} device(s), {} keyboard(s), {} disk(s)", list.len(), devs, kbds, disks)
+    alloc::format!("{} xHCI controller(s), {} device(s), {} keyboard(s), {} mouse(s), {} disk(s)", list.len(), devs, kbds, mice, disks)
 }
 
 /// Keyboards currently attached (all controllers).
 pub fn keyboards() -> usize {
     let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
     list.iter().map(|c| c.lock().keyboards()).sum()
+}
+
+/// Mice currently attached (all controllers).
+pub fn mice() -> usize {
+    let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
+    list.iter().map(|c| c.lock().mice()).sum()
 }
 
 /// /proc/usb

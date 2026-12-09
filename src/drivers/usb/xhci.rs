@@ -1,5 +1,5 @@
 //! xHCI (USB 3.x host controller, PCI class 0C:03:30) driver: enough to find USB
-//! keyboards, directly on a root port or behind one level of USB 2 hub.
+//! keyboards, mice and sticks, directly on a root port or behind one level of USB 2 hub.
 //!
 //! Bring-up (xHCI 1.2 section 4.2):
 //! 1. BIOS/OS handoff through the USB Legacy Support extended capability (7.1): set
@@ -16,9 +16,12 @@
 //! Enumeration of a device: Enable Slot, Address Device (input context: slot + EP0),
 //! GET_DESCRIPTOR(device) (the first 8 bytes on full speed to learn EP0's max packet,
 //! fixed with Evaluate Context), GET_DESCRIPTOR(configuration), SET_CONFIGURATION.
-//! - HID boot keyboards (class 3/1/1): SET_PROTOCOL(boot), SET_IDLE(0), Configure
-//!   Endpoint for the interrupt-IN endpoint, then one 8-byte Normal TRB at a time on it;
-//!   each completed report goes to hid.rs.
+//! - HID boot keyboards (class 3/1/1) and mice (3/1/2), every such interface of a
+//!   device (a wireless receiver often has both): SET_PROTOCOL(boot), SET_IDLE(0),
+//!   Configure Endpoint for its interrupt-IN endpoint, then one Normal TRB at a time on
+//!   it; each completed report goes to hid.rs (keyboards: scancodes; mice: the input
+//!   layer, /dev/input/eventN, registered as the mouse is configured and unregistered
+//!   when it goes away).
 //! - Mass storage (class 8, SCSI over bulk-only transport): Configure Endpoint for the
 //!   bulk IN and OUT endpoints, then SCSI INQUIRY / TEST UNIT READY / READ CAPACITY
 //!   (storage.rs). The disk is registered with the block layer by usb/mod.rs once the
@@ -224,8 +227,25 @@ impl Ring {
 
 // ---------- devices ----------
 
-/// A HID boot keyboard's interrupt endpoint.
-struct Kbd { dci: u8, ring: Ring, buf: (u64, BusAddr), len: u16, prev: [u8; 8] }
+/// What a HID boot interface is.
+enum HidKind {
+    /// The previous report (key changes are found by comparing).
+    Keyboard { prev: [u8; 8] },
+    /// None if the input layer had no room for it.
+    Mouse { input: Option<crate::drivers::input::Handle> },
+}
+
+/// A HID boot interface's interrupt-IN endpoint.
+struct HidIn { dci: u8, ring: Ring, buf: (u64, BusAddr), len: u16, kind: HidKind }
+
+impl HidIn {
+    fn is_keyboard(&self) -> bool { matches!(self.kind, HidKind::Keyboard { .. }) }
+    fn is_mouse(&self) -> bool { matches!(self.kind, HidKind::Mouse { .. }) }
+}
+
+/// A HID boot interface found in the configuration descriptor.
+#[derive(Clone, Copy)]
+struct HidDesc { iface: u8, protocol: u8, ep: u8, mps: u16, interval: u8 }
 
 struct UsbDev {
     slot: u8,
@@ -236,7 +256,8 @@ struct UsbDev {
     input: (u64, BusAddr),
     output: (u64, BusAddr),
     ep0: Ring,
-    kbd: Option<Kbd>,
+    /// HID boot keyboards and mice (interfaces of this device).
+    hid: Vec<HidIn>,
     msc: Option<storage::Msc>,
     hub_ports: u8,
     desc: String,
@@ -285,7 +306,7 @@ impl Event {
     }
 }
 
-pub struct UsbInfo { pub slot: u8, pub speed: &'static str, pub port: u8, pub route: u32, pub keyboard: bool, pub hub_ports: u8, pub desc: String }
+pub struct UsbInfo { pub slot: u8, pub speed: &'static str, pub port: u8, pub route: u32, pub keyboard: bool, pub mouse: bool, pub hub_ports: u8, pub desc: String }
 
 impl Xhci {
     /// (IMAN of interrupter 0, USBSTS): what the interrupt handler acknowledges.
@@ -305,7 +326,8 @@ impl Xhci {
     pub fn devices(&self) -> Vec<UsbInfo> {
         self.devices.iter().map(|d| UsbInfo {
             slot: d.slot, speed: speed_name(d.speed), port: d.root_port, route: d.route,
-            keyboard: d.kbd.is_some(), hub_ports: d.hub_ports, desc: d.desc.clone(),
+            keyboard: d.hid.iter().any(|h| h.is_keyboard()), mouse: d.hid.iter().any(|h| h.is_mouse()),
+            hub_ports: d.hub_ports, desc: d.desc.clone(),
         }).collect()
     }
 
@@ -410,14 +432,14 @@ impl Xhci {
         wr(self.rt + ERDP + 4, (p >> 32) as u32);
     }
 
-    /// Handle an event nobody is waiting for: keyboard reports, port changes.
+    /// Handle an event nobody is waiting for: keyboard and mouse reports, port changes.
     fn dispatch(&mut self, e: Event) -> u8 {
         match e.ty {
             EV_TRANSFER => {
                 let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
                 let Some(d) = self.devices.iter_mut().find(|d| d.slot == e.slot) else { return 0 };
-                let Some(k) = d.kbd.as_mut() else { return 0 };
-                if e.ep != k.dci { return 0; }
+                let slot = d.slot;
+                let Some(k) = d.hid.iter_mut().find(|h| h.dci == e.ep) else { return 0 };
                 let mut action = 0;
                 if e.code == CC_SUCCESS || e.code == CC_SHORT_PACKET {
                     let n = (k.len as u32).saturating_sub(e.len) as usize;
@@ -425,12 +447,18 @@ impl Xhci {
                     let n = n.min(8);
                     unsafe { core::ptr::copy_nonoverlapping(k.buf.0 as *const u8, rep.as_mut_ptr(), n) };
                     REPORTS.fetch_add(1, Ordering::Relaxed);
-                    action = hid::process_report(&mut k.prev, &rep[..n], now, &mut crate::task::keyboard::feed_scancode);
+                    match &mut k.kind {
+                        HidKind::Keyboard { prev } =>
+                            action = hid::process_report(prev, &rep[..n], now, &mut crate::task::keyboard::feed_scancode),
+                        HidKind::Mouse { input } => {
+                            if let (Some(h), Some(r)) = (input, hid::mouse_report(&rep[..n])) { h.report_mouse(r); }
+                        }
+                    }
                 } else {
-                    serial_println!("[xhci] keyboard slot {}: transfer error {}", e.slot, e.code);
+                    serial_println!("[xhci] HID slot {} endpoint {}: transfer error {}", slot, e.ep, e.code);
                 }
                 // Next report.
-                let (slot, dci) = (d.slot, k.dci);
+                let dci = k.dci;
                 k.ring.push([k.buf.1 as u32, (k.buf.1 >> 32) as u32, k.len as u32, TRB_NORMAL << 10 | 1 << 5 | 1 << 2]);
                 self.ring_doorbell(slot, dci as u32);
                 action
@@ -610,9 +638,21 @@ impl Xhci {
         for slot in gone {
             let _ = self.command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24]);
             unsafe { write_volatile((self.dcbaa.0 + 8 * slot as u64) as *mut u64, 0) };
-            if self.devices.iter().any(|d| d.slot == slot && d.kbd.is_some()) { hid::cancel_repeat(); }
+            if let Some(di) = self.device_index(slot) { self.release_hid(di); }
             self.new_disks.retain(|&s| s != slot);
             self.devices.retain(|d| d.slot != slot);
+        }
+    }
+
+    /// The device's keyboards stop repeating, its mice leave the input layer (their
+    /// readers get ENODEV).
+    fn release_hid(&mut self, di: usize) {
+        for h in core::mem::take(&mut self.devices[di].hid) {
+            match h.kind {
+                HidKind::Keyboard { .. } => hid::cancel_repeat(),
+                HidKind::Mouse { input: Some(i) } => crate::drivers::input::unregister(i),
+                HidKind::Mouse { input: None } => {}
+            }
         }
     }
 
@@ -628,7 +668,7 @@ impl Xhci {
         };
         let d = UsbDev {
             slot, speed, root_port, route, input: alloc(&self.dev)?, output: alloc(&self.dev)?, ep0: Ring::new(&self.dev)?,
-            kbd: None, msc: None, hub_ports: 0, desc: String::new(),
+            hid: Vec::new(), msc: None, hub_ports: 0, desc: String::new(),
         };
         unsafe { write_volatile((self.dcbaa.0 + 8 * slot as u64) as *mut u64, d.output.1) };
         let mps0: u32 = match speed { SPEED_LOW | SPEED_FULL => 8, SPEED_HIGH => 64, _ => 512 };
@@ -663,6 +703,7 @@ impl Xhci {
         let slot = self.devices[di].slot;
         let _ = self.command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24]);
         unsafe { write_volatile((self.dcbaa.0 + 8 * slot as u64) as *mut u64, 0) };
+        self.release_hid(di);
         self.devices.remove(di);
     }
 
@@ -696,10 +737,12 @@ impl Xhci {
         let got = self.get_descriptor(di, 2, 0, &mut cfg)?;
         cfg.truncate(got);
         let cfg_value = cfg[5];
-        // Walk interfaces/endpoints: a boot keyboard, or a hub.
-        let mut kbd: Option<(u8, u8, u16, u8)> = None; // (interface, endpoint address, max packet, interval)
+        let bcd_device = u16::from_le_bytes([dd[12], dd[13]]);
+        // Walk interfaces/endpoints: boot keyboards and mice, mass storage, or a hub.
+        let mut hids: Vec<HidDesc> = Vec::new();
         let mut hub = class == 9;
-        let (mut cur_if, mut cur_kbd, mut cur_msc) = (0u8, false, false);
+        // The current interface's boot protocol (1 keyboard, 2 mouse), if it's one.
+        let (mut cur_if, mut cur_hid, mut cur_msc) = (0u8, None::<u8>, false);
         let mut msc = storage::MscDesc::default();
         let mut i = 0;
         while i + 2 <= cfg.len() {
@@ -709,14 +752,18 @@ impl Xhci {
             match ty {
                 4 if len >= 9 => {
                     cur_if = b[2];
-                    cur_kbd = b[3] == 0 && b[5] == 3 && b[6] == 1 && b[7] == 1;
+                    // HID (3), boot subclass (1), keyboard or mouse; alternate setting 0.
+                    cur_hid = (b[3] == 0 && b[5] == 3 && b[6] == 1 && matches!(b[7], 1 | 2)).then_some(b[7]);
                     // SCSI transparent command set (6) over bulk-only transport (0x50).
                     cur_msc = b[3] == 0 && b[5] == 8 && b[6] == 6 && b[7] == 0x50 && msc.iface.is_none();
                     if cur_msc { msc.iface = Some(cur_if); }
                     if b[5] == 9 { hub = true; }
                 }
-                5 if len >= 7 && cur_kbd && kbd.is_none() && b[2] & 0x80 != 0 && b[3] & 3 == 3 => {
-                    kbd = Some((cur_if, b[2], u16::from_le_bytes([b[4], b[5]]) & 0x7FF, b[6]));
+                // The interface's first interrupt-IN endpoint.
+                5 if len >= 7 && b[2] & 0x80 != 0 && b[3] & 3 == 3 && cur_hid.is_some()
+                    && !hids.iter().any(|h| h.iface == cur_if) => {
+                    hids.push(HidDesc { iface: cur_if, protocol: cur_hid.unwrap_or(0), ep: b[2],
+                        mps: u16::from_le_bytes([b[4], b[5]]) & 0x7FF, interval: b[6] });
                 }
                 5 if len >= 7 && cur_msc && b[3] & 3 == 2 => {
                     let ep = (b[2], u16::from_le_bytes([b[4], b[5]]) & 0x7FF, 0u8);
@@ -735,12 +782,25 @@ impl Xhci {
         self.control(di, 0x00, 9, cfg_value as u16, 0, &mut [])?; // SET_CONFIGURATION
         let slot = self.devices[di].slot;
         let is_msc = msc.iface.is_some() && msc.bulk_in.is_some() && msc.bulk_out.is_some();
-        let what = if kbd.is_some() { "keyboard" } else if hub { "hub" } else if is_msc { "mass storage" } else { "device" };
+        let (kbds, mice) = (hids.iter().any(|h| h.protocol == 1), hids.iter().any(|h| h.protocol == 2));
+        let what = match (kbds, mice) {
+            (true, true) => "keyboard + mouse",
+            (true, false) => "keyboard",
+            (false, true) => "mouse",
+            _ => if hub { "hub" } else if is_msc { "mass storage" } else { "device" },
+        };
         self.devices[di].desc = alloc::format!("{:04x}:{:04x} {}", vid, pid, what);
         serial_println!("[usb] {}: slot {} port {} route {:#x}: {} ({} speed)", self.index, slot,
             self.devices[di].root_port, self.devices[di].route, self.devices[di].desc, speed_name(speed));
-        if let Some((iface, ep, mps, interval)) = kbd {
-            self.setup_keyboard(di, iface, ep, mps, interval)?;
+        if !hids.is_empty() {
+            let ids = crate::drivers::input::InputId { bustype: crate::drivers::input::BUS_USB, vendor: vid, product: pid, version: bcd_device };
+            // One interface failing (say the mouse half of a receiver) doesn't cost the
+            // others.
+            for h in hids {
+                if let Err(e) = self.setup_hid(di, h, ids) {
+                    serial_println!("[usb] {}: slot {}: HID interface {}: {}", self.index, slot, h.iface, e);
+                }
+            }
         } else if is_msc {
             // A stick that won't answer SCSI stays enumerated, just without a disk.
             if let Err(e) = self.setup_storage(di, &msc) {
@@ -754,7 +814,10 @@ impl Xhci {
         Ok(())
     }
 
-    fn setup_keyboard(&mut self, di: usize, iface: u8, ep: u8, mps: u16, interval: u8) -> Result<(), &'static str> {
+    /// Start a HID boot keyboard or mouse interface: boot protocol, its interrupt-IN
+    /// endpoint, the first transfer; a mouse is registered with the input layer.
+    fn setup_hid(&mut self, di: usize, h: HidDesc, ids: crate::drivers::input::InputId) -> Result<(), &'static str> {
+        let HidDesc { iface, protocol, ep, mps, interval } = h;
         let _ = self.control(di, 0x21, 0x0B, 0, iface as u16, &mut []); // SET_PROTOCOL(boot)
         let _ = self.control(di, 0x21, 0x0A, 0, iface as u16, &mut []); // SET_IDLE(0): reports on change only
         let speed = self.devices[di].speed;
@@ -773,7 +836,9 @@ impl Xhci {
         let e = self.in_ctx(d, 1 + dci as u64);
         unsafe {
             for i in 0..4 { write_volatile(s.add(i), read_volatile(out_s.add(i))); }
-            write_volatile(s, (read_volatile(s) & !(0x1F << 27)) | (dci as u32) << 27);
+            // Context Entries: the highest endpoint in use (another interface's may be).
+            let entries = (read_volatile(s) >> 27).max(dci as u32);
+            write_volatile(s, (read_volatile(s) & !(0x1F << 27)) | entries << 27);
             write_volatile(s.add(3), 0);
             write_volatile(e, ivl << 16);
             write_volatile(e.add(1), 3 << 1 | 7 << 3 | (mps as u32) << 16); // CErr 3, interrupt IN
@@ -784,13 +849,26 @@ impl Xhci {
         }
         let (input, slot) = (d.input.1, d.slot);
         self.command([input as u32, (input >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24])
-            .map_err(|_| "Configure Endpoint (keyboard) failed")?;
+            .map_err(|_| "Configure Endpoint (HID) failed")?;
         let len = mps.clamp(8, 64);
-        let mut k = Kbd { dci, ring, buf, len, prev: [0; 8] };
+        let kind = if protocol == 1 {
+            HidKind::Keyboard { prev: [0; 8] }
+        } else {
+            let d = &self.devices[di];
+            // Where it is: controller, root port, hub port (route string), interface.
+            let mut phys = alloc::format!("usb-xhci{}-{}", self.index, d.root_port);
+            if d.route & 0xF != 0 { let _ = core::fmt::Write::write_fmt(&mut phys, format_args!(".{}", d.route & 0xF)); }
+            let _ = core::fmt::Write::write_fmt(&mut phys, format_args!("/input{}", iface));
+            let input = crate::drivers::input::register(hid::mouse_info(ids, phys));
+            if input.is_none() { serial_println!("[usb] {}: slot {}: no room for another input device", self.index, slot); }
+            HidKind::Mouse { input }
+        };
+        let mut k = HidIn { dci, ring, buf, len, kind };
         k.ring.push([buf.1 as u32, (buf.1 >> 32) as u32, len as u32, TRB_NORMAL << 10 | 1 << 5 | 1 << 2]);
-        self.devices[di].kbd = Some(k);
+        self.devices[di].hid.push(k);
         self.ring_doorbell(slot, dci as u32);
-        serial_println!("[usb] {}: slot {}: HID boot keyboard on endpoint {:#x}, interval 2^{} x 125 us", self.index, slot, ep, ivl);
+        serial_println!("[usb] {}: slot {}: HID boot {} on endpoint {:#x}, interval 2^{} x 125 us", self.index, slot,
+            if protocol == 1 { "keyboard" } else { "mouse" }, ep, ivl);
         Ok(())
     }
 
@@ -852,7 +930,8 @@ impl Xhci {
         Ok(())
     }
 
-    pub fn keyboards(&self) -> usize { self.devices.iter().filter(|d| d.kbd.is_some()).count() }
+    pub fn keyboards(&self) -> usize { self.devices.iter().flat_map(|d| &d.hid).filter(|h| h.is_keyboard()).count() }
+    pub fn mice(&self) -> usize { self.devices.iter().flat_map(|d| &d.hid).filter(|h| h.is_mouse()).count() }
 
     /// Index of the device in `slot`, if it is still attached.
     fn device_index(&self, slot: u8) -> Option<usize> { self.devices.iter().position(|d| d.slot == slot) }

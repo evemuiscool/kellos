@@ -35,6 +35,9 @@ fn missing_devices_are_skipped_and_logged() {
         assert!(hw::was_skipped(what), "{} not reported as skipped: {}", what, hw::summary());
     }
     assert!(!rust_os::drivers::input::ps2::present());
+    // No 8042, so no PS/2 mouse; no xHCI, so no USB one: no input devices at all.
+    assert!(!rust_os::drivers::input::psmouse::present());
+    assert!(rust_os::drivers::input::devices().is_empty(), "{:?}", rust_os::drivers::input::devices());
     let f = rust_os::acpi::get().unwrap().fadt.unwrap();
     assert!(!f.has_8042(), "QEMU's FADT drops the 8042 flag with i8042=off");
 }

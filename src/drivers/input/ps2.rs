@@ -11,8 +11,13 @@
 //!
 //! Set-up: disable both ports, flush, controller self-test (0xAA -> 0x55), then config:
 //! port 1 interrupt on, port 1 clock on, scancode translation to set 1 on, port 2 off.
-//! The keyboard gets "enable scanning" (0xF4). Scancodes go to the same queue as USB
-//! keyboards (task/keyboard.rs).
+//! With port 1 still disabled, psmouse.rs looks for a mouse on port 2 (the aux port);
+//! if there is one, port 2's clock and interrupt are turned on too (IRQ 12). Then port 1
+//! is enabled and the keyboard gets "enable scanning" (0xF4). Scancodes go to the same
+//! queue as USB keyboards (task/keyboard.rs); mouse packets to the input layer.
+//!
+//! A controller without a second port, or without a mouse on it, only loses the mouse:
+//! "ps2 mouse" goes on the skipped-hardware list (hw.rs, /proc/hardware).
 use crate::interrupts::{request_irq, IrqSource};
 use x86_64::instructions::port::Port;
 
@@ -21,6 +26,8 @@ const STATUS: u16 = 0x64;
 const CMD: u16 = 0x64;
 const ST_OUT_FULL: u8 = 1;
 const ST_IN_FULL: u8 = 2;
+/// The byte in the output buffer came from port 2 (the mouse).
+const ST_AUX: u8 = 0x20;
 
 fn inb(p: u16) -> u8 { unsafe { Port::<u8>::new(p).read() } }
 fn outb(p: u16, v: u8) { unsafe { Port::<u8>::new(p).write(v) } }
@@ -34,23 +41,23 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     }
 }
 
-fn command(c: u8) -> Result<(), &'static str> {
+pub(super) fn command(c: u8) -> Result<(), &'static str> {
     if !wait(|| inb(STATUS) & ST_IN_FULL == 0, 50) { return Err("controller input buffer stuck full"); }
     outb(CMD, c);
     Ok(())
 }
 
-fn write_data(v: u8) -> Result<(), &'static str> {
+pub(super) fn write_data(v: u8) -> Result<(), &'static str> {
     if !wait(|| inb(STATUS) & ST_IN_FULL == 0, 50) { return Err("controller input buffer stuck full"); }
     outb(DATA, v);
     Ok(())
 }
 
-fn read_data(ms: u64) -> Option<u8> {
+pub(super) fn read_data(ms: u64) -> Option<u8> {
     wait(|| inb(STATUS) & ST_OUT_FULL != 0, ms).then(|| inb(DATA))
 }
 
-fn flush() { for _ in 0..64 { if inb(STATUS) & ST_OUT_FULL == 0 { break; } inb(DATA); } }
+pub(super) fn flush() { for _ in 0..64 { if inb(STATUS) & ST_OUT_FULL == 0 { break; } inb(DATA); } }
 
 static PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// A PS/2 controller was found and its keyboard interrupt routed.
@@ -60,7 +67,7 @@ pub fn present() -> bool { PRESENT.load(core::sync::atomic::Ordering::Relaxed) }
 pub fn init() {
     static DONE: spin::Once<()> = spin::Once::new();
     DONE.call_once(|| match probe() {
-        Ok(desc) => {
+        Ok((desc, mouse)) => {
             match request_irq(IrqSource::Isa(1), keyboard_irq) {
                 Ok(v) => {
                     PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -68,12 +75,37 @@ pub fn init() {
                 }
                 Err(e) => crate::hw::skipped("ps2", e),
             }
+            match mouse.and_then(|id| request_irq(IrqSource::Isa(12), super::psmouse::irq).map(|v| (id, v))) {
+                Ok((id, v)) => {
+                    super::psmouse::set_present(id);
+                    crate::serial_println!("[ps2] mouse on the aux port ({}); IRQ 12 -> vector {:#x}",
+                        if id == 3 { "ImPS/2 wheel" } else { "PS/2" }, v);
+                }
+                Err(e) => {
+                    // Port 2 off again, so a mouse nobody listens to can't fill the
+                    // controller's one output buffer.
+                    if command(0xA7).is_ok() { flush(); }
+                    crate::hw::skipped("ps2 mouse", e);
+                }
+            }
+            // A byte that arrived before the interrupts were routed would block the
+            // output buffer (and with it both ports) forever: hand it out now.
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let st = inb(STATUS);
+                if st & ST_OUT_FULL != 0 {
+                    if st & ST_AUX != 0 { super::psmouse::irq(); } else { keyboard_irq(); }
+                }
+            });
         }
         Err(e) => crate::hw::skipped("ps2", e),
     });
 }
 
-fn probe() -> Result<&'static str, &'static str> {
+/// The byte in the output buffer (interrupt handlers).
+pub(super) fn read_byte() -> u8 { inb(DATA) }
+
+/// Set up the controller: (what was found, for the log; the mouse probe's result).
+fn probe() -> Result<(&'static str, Result<u8, &'static str>), &'static str> {
     if let Some(f) = crate::acpi::get().and_then(|a| a.fadt) {
         if !f.has_8042() { return Err("ACPI FADT IAPC_BOOT_ARCH says there is no 8042"); }
     }
@@ -98,14 +130,21 @@ fn probe() -> Result<&'static str, &'static str> {
     write_data(cfg)?;
     command(0xAB)?; // interface test, port 1
     let port_ok = read_data(100) == Some(0x00);
+    // The mouse, while port 1 is quiet. Then port 2's clock and interrupt on (or off).
+    let mouse = super::psmouse::probe();
+    let cfg = if mouse.is_ok() { (cfg | 1 << 1) & !(1 << 5) } else { (cfg | 1 << 5) & !(1 << 1) };
+    if mouse.is_err() { command(0xA7)?; }
+    command(0x60)?;
+    write_data(cfg)?;
     command(0xAE)?; // enable port 1
     flush();
-    if !port_ok { return Ok("controller ok, port 1 interface test failed (no keyboard?)"); }
-    // Enable scanning on the keyboard (it may already be; an ACK either way).
+    if !port_ok { return Ok(("controller ok, port 1 interface test failed (no keyboard?)", mouse)); }
+    // Enable scanning on the keyboard (it may already be; an ACK either way). A mouse
+    // byte read here instead is lost; the packet resync copes.
     write_data(0xF4)?;
     let ack = read_data(100);
     flush();
-    Ok(if ack == Some(0xFA) { "controller and keyboard ok" } else { "controller ok, keyboard silent" })
+    Ok((if ack == Some(0xFA) { "controller and keyboard ok" } else { "controller ok, keyboard silent" }, mouse))
 }
 
 fn keyboard_irq() -> u8 {

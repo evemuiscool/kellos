@@ -48,7 +48,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 - In-memory root filesystem (`/bin`, `/etc`, `/tmp`) ✅
 - `/proc` (ps, meminfo, uptime, per-process info) ✅
-- `/dev` (null, zero, random, tty, `/dev/fd/N`, `/dev/mem`, `/dev/fb0`) ✅
+- `/dev` (null, zero, random, tty, `/dev/fd/N`, `/dev/mem`, `/dev/fb0`, `/dev/input/*`) ✅
 - ext2 read/write at `/disk`: from the bootloader ramdisk, a GPT partition named `RUSTOS`, or (only under a hypervisor) a whole emulated disk ✅
 - GPT partition tables (CRC-checked, backup header), MBR fallback; `/proc/partitions` ✅
 - Kernel log ring: `/proc/kmsg`, `/dev/kmsg`, `dmesg` (syslog(2)) ✅
@@ -65,8 +65,10 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - USB: xHCI (BIOS handoff, MSI-X/MSI/INTx), HID boot keyboards with key repeat, one level of USB 2 hubs; `/proc/usb` ✅
 - USB mass storage (bulk-only transport, SCSI; sticks become `usb0`, `usb1`, ...) ✅
 - Kernel log on the boot stick (`RUSTOS-LOG` partition, last 8 boots, panics included; `tools/usblog.py`) ✅
-- USB mice, UAS, SuperSpeed hubs, hubs behind hubs ❌
-- PS/2 mouse ❌
+- Mice: PS/2 (8042 aux port, ImPS/2 wheel) and USB HID boot mice, hot-unplug and replug ✅
+- Input layer the Linux way: `/dev/input/eventN` (evdev: `struct input_event`, EVIOCG* ioctls, EVIOCGRAB, EVIOCSCLOCKID, poll/select), `/dev/input/mice` (merged PS/2 packets, ImPS/2 knock), `/proc/input`; `mousetest` ✅
+- Keyboards through the input layer (`/dev/input/eventN` for keys) ❌
+- UAS, SuperSpeed hubs, hubs behind hubs ❌
 - Serial port (COM1) ✅
 - ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
 - AHCI SATA (BIOS handoff, DMA, MSI) ✅
@@ -166,13 +168,14 @@ Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `to
 `RUSTOS_BOOT=bios` (SeaBIOS instead of OVMF), `RUSTOS_MACHINE=pc` (i440fx with PIIX IDE
 instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
 `RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
-`RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard).
+`RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard and mouse).
 Build-time: `RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
 and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts and answers `/dev/nvidiactl` ioctls).
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
 `ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`),
+`mouse` (the PS/2 mouse and two USB mice, one behind a hub, moved by `tools/qmp-mouse.py`; `mousetest` reads them),
 `igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
 filesystems from `tools/mkexttest.sh`, one with a journal to replay), `usbstick*` (a USB
 stick with a log partition; the runner reads it back with `tools/usblog.py`).

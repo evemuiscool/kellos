@@ -8,6 +8,14 @@
 //!
 //! USB keyboards don't repeat keys themselves (PS/2 ones do), so the last key pressed
 //! repeats from the timer tick: after 500 ms, then every 30 ms, like Linux's defaults.
+//!
+//! USB HID boot-protocol mice -> the input layer (drivers/input: /dev/input/eventN and
+//! /dev/input/mice). A boot mouse report is: buttons (bit 0 left, 1 right, 2 middle;
+//! bits 3, 4 side/extra on mice that have them), X and Y movement (signed bytes, +Y
+//! down), and on most mice a fourth byte, the wheel (signed, + away from the user).
+//! Like Linux's usbmouse driver, the fourth byte is taken as the wheel when it's there;
+//! further bytes are vendor-specific and ignored.
+use crate::drivers::input::{self, InputId, MouseReport};
 use crate::interrupts::IRQ_NONE;
 use crate::task::keyboard::feed_scancode;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -114,6 +122,36 @@ pub fn tick(now: u64) -> u8 {
     REPEAT_NEXT.store(now + REPEAT_RATE_TICKS, Ordering::Relaxed);
     REPEATS.fetch_add(1, Ordering::Relaxed);
     emit(k as u16, true, &mut feed_scancode)
+}
+
+/// A boot mouse report as a mouse report for the input layer (evdev directions are
+/// HID's). None if it's too short.
+pub fn mouse_report(r: &[u8]) -> Option<MouseReport> {
+    if r.len() < 3 { return None; }
+    Some(MouseReport {
+        dx: r[1] as i8 as i32,
+        dy: r[2] as i8 as i32,
+        wheel: r.get(3).map_or(0, |&w| w as i8 as i32),
+        buttons: r[0] & 0x1F,
+    })
+}
+
+const MOUSE_KEYS: [u16; 5] = input::MOUSE_BUTTONS;
+const MOUSE_RELS: [u16; 3] = [input::REL_X, input::REL_Y, input::REL_WHEEL];
+
+/// How a boot mouse registers with the input layer.
+pub fn mouse_info(id: InputId, phys: alloc::string::String) -> input::DeviceInfo {
+    input::DeviceInfo {
+        name: alloc::format!("USB HID boot mouse {:04x}:{:04x}", id.vendor, id.product),
+        phys, id, keys: &MOUSE_KEYS, rels: &MOUSE_RELS,
+    }
+}
+
+#[test_case]
+fn boot_mouse_reports() {
+    assert_eq!(mouse_report(&[0x05, 0xFE, 0x03]), Some(MouseReport { dx: -2, dy: 3, wheel: 0, buttons: 5 }));
+    assert_eq!(mouse_report(&[0x00, 1, 0, 0xFF, 0x77]), Some(MouseReport { dx: 1, dy: 0, wheel: -1, buttons: 0 }));
+    assert_eq!(mouse_report(&[0x01, 1]), None);
 }
 
 #[test_case]

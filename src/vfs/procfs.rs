@@ -29,7 +29,7 @@ type Gen = fn() -> Vec<u8>;
 /// Files directly in /proc.
 const STATIC: &[(&str, Gen)] = &[
     ("cpuinfo", cpuinfo), ("devices", super::chrdev::proc_devices), ("filesystems", filesystems),
-    ("hardware", hardware), ("kmsg", crate::klog::snapshot), ("loadavg", loadavg), ("meminfo", meminfo),
+    ("hardware", hardware), ("input", input), ("kmsg", crate::klog::snapshot), ("loadavg", loadavg), ("meminfo", meminfo),
     ("mounts", mounts), ("net", net), ("partitions", partitions), ("ps", ps), ("stat", stat),
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
@@ -416,11 +416,15 @@ fn cpuinfo() -> Vec<u8> {
 
 fn usb() -> Vec<u8> { crate::drivers::usb::describe().into_bytes() }
 
+fn input() -> Vec<u8> { crate::drivers::input::describe().into_bytes() }
+
 fn hardware() -> Vec<u8> {
     let mut s = String::new();
     for (what, why) in crate::hw::skipped_list() { s += &format!("skipped {}: {}\n", what, why); }
-    s += &format!("ps2 keyboard: {}\nusb: {}\ntsc: {} MHz ({})\n", if crate::drivers::input::ps2::present() { "yes" } else { "no" },
-        crate::drivers::usb::summary(), crate::time::tsc_mhz(), crate::time::tsc_source());
+    use crate::drivers::input::psmouse;
+    let mouse = if !psmouse::present() { "no" } else if psmouse::has_wheel() { "yes (ImPS/2, wheel)" } else { "yes (PS/2)" };
+    s += &format!("ps2 keyboard: {}\nps2 mouse: {}\nusb: {}\ntsc: {} MHz ({})\n", if crate::drivers::input::ps2::present() { "yes" } else { "no" },
+        mouse, crate::drivers::usb::summary(), crate::time::tsc_mhz(), crate::time::tsc_source());
     s.into_bytes()
 }
 

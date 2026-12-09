@@ -13,26 +13,46 @@ static BLOCK_NODES: SpinLockNoIrq<Vec<String>> = SpinLockNoIrq::new(Vec::new());
 /// Character nodes drivers asked for before /dev existed: (name, mode, rdev).
 static PENDING: SpinLockNoIrq<Vec<(String, u32, u64)>> = SpinLockNoIrq::new(Vec::new());
 
-/// Make /dev/<name>, a character device node (drivers: C `rk_devfs_create`). Before
+/// Make /dev/<name>, a character device node (drivers: C `rk_devfs_create`). `name`
+/// may be in subdirectories ("input/event0"); they are made as needed (and stay). Before
 /// /dev is mounted the node is remembered and made at mount time.
 pub fn add_char_node(name: &str, mode: u32, major: u32, minor: u32) -> Result<()> {
-    if name.is_empty() || name.contains('/') { return Err(crate::syscall::errno::EINVAL); }
+    let valid = !name.is_empty() && name.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
+    if !valid { return Err(crate::syscall::errno::EINVAL); }
     let Some(root) = ROOT.lock().clone() else {
         PENDING.lock().push((String::from(name), mode, makedev(major, minor)));
         return Ok(());
     };
-    if root.ops.lookup(&root, name).ok().flatten().is_some() { return Err(crate::syscall::errno::EEXIST); }
-    tmpfs::add_node(&root, name, S_IFCHR | (mode & 0o7777), makedev(major, minor));
+    let (dir, leaf) = parent_dir(&root, name, true).ok_or(crate::syscall::errno::ENOTDIR)?;
+    if dir.ops.lookup(&dir, leaf).ok().flatten().is_some() { return Err(crate::syscall::errno::EEXIST); }
+    tmpfs::add_node(&dir, leaf, S_IFCHR | (mode & 0o7777), makedev(major, minor));
     purge_negative();
     Ok(())
+}
+
+/// The directory holding /dev/<name> (its directories made if `create`), and the last
+/// component.
+fn parent_dir<'a>(root: &InodeRef, name: &'a str, create: bool) -> Option<(InodeRef, &'a str)> {
+    let (dirs, leaf) = match name.rsplit_once('/') { Some((d, l)) => (Some(d), l), None => (None, name) };
+    let mut dir = root.clone();
+    for c in dirs.into_iter().flat_map(|d| d.split('/')) {
+        dir = match dir.ops.lookup(&dir, c).ok().flatten() {
+            Some(d) if d.is_dir() => d,
+            Some(_) => return None,
+            None if create => tmpfs::add_dir(&dir, c, 0o755),
+            None => return None,
+        };
+    }
+    Some((dir, leaf))
 }
 
 /// Remove /dev/<name>.
 pub fn remove_node(name: &str) {
     PENDING.lock().retain(|p| p.0 != name);
     let Some(root) = ROOT.lock().clone() else { return };
-    if let Ok(Some(victim)) = root.ops.lookup(&root, name) {
-        let _ = root.ops.unlink(&root, name, &victim);
+    let Some((dir, leaf)) = parent_dir(&root, name, false) else { return };
+    if let Ok(Some(victim)) = dir.ops.lookup(&dir, leaf) {
+        let _ = dir.ops.unlink(&dir, leaf, &victim);
     }
     purge_negative();
 }
@@ -65,7 +85,9 @@ pub fn mount_on(target: &Path) -> Result<()> {
     tmpfs::add_symlink(&root, "stderr", "/proc/self/fd/2");
     tmpfs::add_dir(&root, "shm", 0o1777);
     for (name, mode, rdev) in core::mem::take(&mut *PENDING.lock()) {
-        tmpfs::add_node(&root, &name, S_IFCHR | (mode & 0o7777), rdev);
+        if let Some((dir, leaf)) = parent_dir(&root, &name, true) {
+            tmpfs::add_node(&dir, leaf, S_IFCHR | (mode & 0o7777), rdev);
+        }
     }
     *ROOT.lock() = Some(root.clone());
     mount::mount_sb(sb, root, target, 0)?;
