@@ -229,6 +229,9 @@ struct shared {
     unsigned long mcounter;     /* under m */
     struct semaphore sem;       /* at most 2 holders */
     atomic_t in_sem, max_in_sem;
+    struct rw_semaphore rw;
+    atomic_t readers, writers, rw_violations;
+    unsigned long wcounter;     /* under rw, written */
     struct completion done;
     atomic64_t cpus;            /* CPUs threads ran on */
     int iters;
@@ -254,6 +257,21 @@ static int hammer(void *arg) {
             cond_resched();
             atomic_dec(&s->in_sem);
             up(&s->sem);
+            if (i % 256 == 0) {
+                down_write(&s->rw);
+                if (atomic_inc_return(&s->writers) != 1 || atomic_read(&s->readers)) atomic_inc(&s->rw_violations);
+                s->wcounter++;
+                cond_resched();
+                atomic_dec(&s->writers);
+                up_write(&s->rw);
+            } else {
+                down_read(&s->rw);
+                atomic_inc(&s->readers);
+                if (atomic_read(&s->writers)) atomic_inc(&s->rw_violations);
+                cond_resched();
+                atomic_dec(&s->readers);
+                up_read(&s->rw);
+            }
         }
     }
     complete(&s->done);
@@ -271,6 +289,7 @@ int kc_test_threads(int nthreads, int iters) {
     spin_lock_init(&s->lock);
     mutex_init(&s->m);
     sema_init(&s->sem, 2);
+    init_rwsem(&s->rw);
     init_completion(&s->done);
     s->iters = iters;
     int cpus = num_online_cpus();
@@ -284,12 +303,20 @@ int kc_test_threads(int nthreads, int iters) {
     CHECK(s->counter == (unsigned long)nthreads * iters);
     CHECK(s->mcounter == (unsigned long)nthreads * DIV_ROUND_UP(iters, 64));
     CHECK(atomic_read(&s->max_in_sem) <= 2 && atomic_read(&s->in_sem) == 0);
+    CHECK(atomic_read(&s->rw_violations) == 0);
+    CHECK(s->wcounter == (unsigned long)nthreads * DIV_ROUND_UP(iters, 256));
+    CHECK(down_write_trylock(&s->rw) && !down_read_trylock(&s->rw));
+    up_write(&s->rw);
+    CHECK(down_read_trylock(&s->rw) && down_read_trylock(&s->rw) && !down_write_trylock(&s->rw));
+    up_read(&s->rw);
+    up_read(&s->rw);
     CHECK(!mutex_is_locked(&s->m) && !spin_is_locked(&s->lock));
     int want = nthreads < cpus ? nthreads : cpus;
     CHECK(__builtin_popcountll(atomic64_read(&s->cpus)) == want);
     pr_info("kc selftest: %d threads x %d iterations on %d CPUs\n", nthreads, iters, want);
     mutex_destroy(&s->m);
     sema_destroy(&s->sem);
+    rwsem_destroy(&s->rw);
     destroy_completion(&s->done);
     kfree(t);
     kfree(s);

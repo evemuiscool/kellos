@@ -282,6 +282,18 @@ int down_trylock(struct semaphore *s);  /* 0 if taken (Linux's inverted conventi
 int down_timeout_ms(struct semaphore *s, unsigned int ms); /* 0 or -ETIMEDOUT */
 void up(struct semaphore *s);
 
+/* Reader/writer semaphore. Writer-preferring: once a writer waits, new readers queue
+ * behind it. The trylocks return 1 if taken (Linux convention). */
+struct rw_semaphore { spinlock_t lock; long count; unsigned int writers_waiting; wait_queue_head_t wq; };
+static inline void init_rwsem(struct rw_semaphore *s) { spin_lock_init(&s->lock); s->count = 0; s->writers_waiting = 0; init_waitqueue_head(&s->wq); }
+void rwsem_destroy(struct rw_semaphore *s);
+void down_read(struct rw_semaphore *s);
+int down_read_trylock(struct rw_semaphore *s);
+void up_read(struct rw_semaphore *s);
+void down_write(struct rw_semaphore *s);
+int down_write_trylock(struct rw_semaphore *s);
+void up_write(struct rw_semaphore *s);
+
 struct completion { spinlock_t lock; unsigned int done; wait_queue_head_t wq; };
 #define DECLARE_COMPLETION(c) struct completion c = { { 0 }, 0, { NULL } }
 static inline void init_completion(struct completion *c) { spin_lock_init(&c->lock); c->done = 0; init_waitqueue_head(&c->wq); }
@@ -385,6 +397,15 @@ int num_online_cpus(void);
 /* Run fn(info) on every online CPU with interrupts off, each from a kernel thread bound
  * to that CPU, and wait for all of them (process context: it sleeps; `wait` is ignored). */
 void on_each_cpu(void (*fn)(void *), void *info, int wait);
+
+/* ---------------- misc ---------------- */
+
+void dump_stack(void);                         /* frame-pointer call trace to the console */
+void rk_get_random_bytes(void *buf, size_t len);
+static inline void get_random_bytes(void *buf, size_t len) { rk_get_random_bytes(buf, len); }
+void rk_current_comm(char *buf, size_t len);   /* current process name, NUL-terminated */
+bool rk_efi_booted(void);                      /* booted through UEFI */
+u64 rk_acpi_rsdp(void);                        /* physical address of the ACPI RSDP, or 0 */
 
 /* ---------------- init calls ---------------- */
 

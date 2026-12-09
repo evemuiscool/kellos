@@ -151,6 +151,54 @@ extern "C" fn rk_warn(file: *const c_char, line: c_int, func: *const c_char) {
     crate::serial_println!("WARNING: C at {}:{} ({})", unsafe { cstr(file) }, line, unsafe { cstr(func) });
 }
 
+/// Print the frame-pointer chain of the caller as return addresses (for addr2line). C is
+/// built with frame pointers; Rust frames without one end the walk early.
+#[no_mangle]
+extern "C" fn dump_stack() {
+    let mut rbp: u64;
+    unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp) };
+    crate::serial_println!("Call trace (cpu {}):", crate::sync::percpu::cpu_id());
+    for _ in 0..32 {
+        // Kernel stacks and the boot stack all live in the upper half.
+        if rbp < 0xFFFF_8000_0000_0000 || rbp & 7 != 0 { break; }
+        let (next, ret) = unsafe { (*(rbp as *const u64), *((rbp + 8) as *const u64)) };
+        if ret == 0 { break; }
+        crate::serial_println!("  {:#x}", ret);
+        if next <= rbp { break; }
+        rbp = next;
+    }
+}
+
+#[no_mangle]
+extern "C" fn rk_get_random_bytes(buf: *mut u8, len: usize) {
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    for chunk in out.chunks_mut(8) {
+        let r = crate::syscall::rand_u64().to_le_bytes();
+        chunk.copy_from_slice(&r[..chunk.len()]);
+    }
+}
+
+/// The current process's name, NUL-terminated and truncated to `len` bytes.
+#[no_mangle]
+extern "C" fn rk_current_comm(buf: *mut u8, len: usize) {
+    if len == 0 { return; }
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    let n = crate::process::with_current(|p| {
+        let n = p.name.len().min(len - 1);
+        out[..n].copy_from_slice(&p.name.as_bytes()[..n]);
+        n
+    });
+    out[n] = 0;
+}
+
+/// Whether the machine booted through UEFI (as Linux's efi_enabled(EFI_BOOT)).
+#[no_mangle]
+extern "C" fn rk_efi_booted() -> bool { crate::boot::booted_uefi() }
+
+/// Physical address of the ACPI RSDP the firmware handed over, or 0.
+#[no_mangle]
+extern "C" fn rk_acpi_rsdp() -> u64 { crate::boot::handover().and_then(|h| h.rsdp).unwrap_or(0) }
+
 // ---------------- context ----------------
 
 #[no_mangle]

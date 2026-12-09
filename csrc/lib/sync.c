@@ -73,6 +73,66 @@ void up(struct semaphore *s) {
 
 void sema_destroy(struct semaphore *s) { rk_waitqueue_destroy(&s->wq); }
 
+/* ---------------- rw_semaphore ---------------- */
+
+/* count: number of readers, or -1 while a writer holds it. */
+static bool rw_take_read(struct rw_semaphore *s) {
+    unsigned long flags;
+    bool ok = false;
+    spin_lock_irqsave(&s->lock, flags);
+    if (s->count >= 0 && !s->writers_waiting) { s->count++; ok = true; }
+    spin_unlock_irqrestore(&s->lock, flags);
+    return ok;
+}
+
+static bool rw_take_write(struct rw_semaphore *s, bool waiting) {
+    unsigned long flags;
+    bool ok = false;
+    spin_lock_irqsave(&s->lock, flags);
+    if (s->count == 0) {
+        s->count = -1;
+        if (waiting) s->writers_waiting--;
+        ok = true;
+    }
+    spin_unlock_irqrestore(&s->lock, flags);
+    return ok;
+}
+
+void down_read(struct rw_semaphore *s) { might_sleep(); wait_event(s->wq, rw_take_read(s)); }
+int down_read_trylock(struct rw_semaphore *s) { return rw_take_read(s); }
+
+void up_read(struct rw_semaphore *s) {
+    unsigned long flags;
+    spin_lock_irqsave(&s->lock, flags);
+    BUG_ON(s->count <= 0);
+    bool last = --s->count == 0;
+    spin_unlock_irqrestore(&s->lock, flags);
+    if (last) wake_up_all(&s->wq);
+}
+
+void down_write(struct rw_semaphore *s) {
+    might_sleep();
+    if (rw_take_write(s, false)) return;
+    unsigned long flags;
+    spin_lock_irqsave(&s->lock, flags);
+    s->writers_waiting++;
+    spin_unlock_irqrestore(&s->lock, flags);
+    wait_event(s->wq, rw_take_write(s, true));
+}
+
+int down_write_trylock(struct rw_semaphore *s) { return rw_take_write(s, false); }
+
+void up_write(struct rw_semaphore *s) {
+    unsigned long flags;
+    spin_lock_irqsave(&s->lock, flags);
+    BUG_ON(s->count != -1);
+    s->count = 0;
+    spin_unlock_irqrestore(&s->lock, flags);
+    wake_up_all(&s->wq);
+}
+
+void rwsem_destroy(struct rw_semaphore *s) { rk_waitqueue_destroy(&s->wq); }
+
 /* ---------------- completion ---------------- */
 
 #define COMPLETE_ALL UINT_MAX

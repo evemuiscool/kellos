@@ -79,3 +79,9 @@ pub fn take(bi: &'static BootInfo) -> &'static Handover {
 }
 
 pub fn handover() -> Option<&'static Handover> { HANDOVER.get() }
+
+/// Booted through UEFI: only a UEFI memory map has firmware-specific region types.
+pub fn booted_uefi() -> bool {
+    handover().is_some_and(|h| h.memory_regions.iter()
+        .any(|r| matches!(r.kind, bootloader_api::info::MemoryRegionKind::UnknownUefi(_))))
+}
