@@ -77,7 +77,8 @@ impl FileOps for PipeFile {
 
 struct PipeInodeOps;
 impl InodeOps for PipeInodeOps {
-    /// Re-opening a pipe (/proc/self/fd/N) opens it like a FIFO.
+    /// Re-opening a pipe (/proc/self/fd/N) opens it like a FIFO (see `FifoFile::open`
+    /// for the difference).
     fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> { Arc::new(FifoFile) }
     fn as_any(&self) -> &dyn core::any::Any { self }
 }
@@ -137,11 +138,15 @@ impl FileOps for FifoFile {
         let acc = f.flags() & O_ACCMODE;
         let (read, write) = (acc == O_RDONLY || acc == O_RDWR, acc == O_WRONLY || acc == O_RDWR);
         let nonblock = f.nonblock();
-        if acc == O_WRONLY && nonblock && pipe::counts(&p).0 == 0 { return Err(ENXIO); }
+        // Re-opening an anonymous pipe never waits for (or requires) the other end
+        // (Linux: `is_pipe` in `fifo_open`): bash's `<(...)` opens /dev/fd/63 when the
+        // writer may already have finished and closed it.
+        let anon = f.inode.ops.as_any().is::<PipeInodeOps>();
+        if acc == O_WRONLY && nonblock && !anon && pipe::counts(&p).0 == 0 { return Err(ENXIO); }
         if read { pipe::open_end(&p, false); }
         if write { pipe::open_end(&p, true); }
         *f.private.lock() = Some(Box::new(PipeEnd { pipe: p.clone(), read, write }));
-        if acc == O_RDWR || nonblock { return Ok(()); }
+        if acc == O_RDWR || nonblock || anon { return Ok(()); }
         // Wait for the other end (an open of it since we started counts, even if it
         // has been closed again).
         let (_, _, r0, w0) = pipe::counts(&p);
