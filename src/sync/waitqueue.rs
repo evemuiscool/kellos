@@ -9,9 +9,10 @@
 //! which case `schedule` returns at once.
 //!
 //! Wakers may run in any context, hard IRQs included (the queue lock is an IRQ-saving
-//! spinlock). Waking removes the woken entries ("autoremove"); a sleeper that finds its
-//! condition still false re-registers on the next loop iteration. Conditions are
-//! re-evaluated after every wakeup, so spurious wakeups are harmless.
+//! spinlock). Waking removes the entries it actually woke ("autoremove"); entries of
+//! tasks that weren't asleep stay (see `wake_one`). A sleeper that finds its condition
+//! still false re-registers on the next loop iteration. Conditions are re-evaluated
+//! after every wakeup, so spurious wakeups are harmless.
 //!
 //! Lock order: a queue's lock is taken before the scheduler lock (waking calls into the
 //! scheduler while holding it). Never wake a queue while holding the scheduler lock.
@@ -70,22 +71,34 @@ impl WaitQueue {
         self.waiters.lock().retain(|x| x.token != token);
     }
 
-    /// Wake the oldest waiter. Returns whether there was one.
+    /// Wake the oldest waiter that is asleep. Returns whether one was woken.
+    ///
+    /// Waiters that are not asleep (registered, but still on their way to checking the
+    /// condition, or already woken by another queue) are passed over and *stay queued*:
+    /// removing them would lose this wakeup if their check then fails (the resource
+    /// was taken again meanwhile, e.g. a mutex relocked by its releaser on another CPU),
+    /// since they would sleep with no entry left to wake (Linux's autoremove rule).
     pub fn wake_one(&self) -> bool {
         let mut w = self.waiters.lock();
-        match w.pop_front() {
-            Some(x) => { process::wake_up_process(x.pid); true }
-            None => false,
+        let mut i = 0;
+        while i < w.len() {
+            if process::wake_up_process(w[i].pid) { w.remove(i); return true; }
+            i += 1;
         }
+        false
     }
 
-    /// Wake every waiter. Returns how many there were.
+    /// Wake every waiter. Returns how many were asleep. Waiters not asleep stay queued
+    /// (see `wake_one`).
     pub fn wake_all(&self) -> usize {
         let mut w = self.waiters.lock();
-        let n = w.len();
-        for x in w.drain(..) { process::wake_up_process(x.pid); }
-        n
+        let before = w.len();
+        w.retain(|x| !process::wake_up_process(x.pid));
+        before - w.len()
     }
+
+    /// Waiters queued, unless the queue lock is busy (debug dumps from NMI context).
+    pub fn try_len(&self) -> Option<usize> { self.waiters.try_lock().map(|w| w.len()) }
 
     pub fn has_waiters(&self) -> bool { !self.waiters.lock().is_empty() }
 
@@ -126,7 +139,7 @@ pub fn wait_on(queues: &[&WaitQueue], opts: WaitOpts, mut cond: impl FnMut() -> 
         loop {
             if cond() { return Ok(()); }
             if passed(opts.deadline_ns) { return Err(WaitError::TimedOut); }
-            if x86_64::instructions::interrupts::are_enabled() { x86_64::instructions::hlt(); } else { core::hint::spin_loop(); }
+            if x86_64::instructions::interrupts::are_enabled() { x86_64::instructions::hlt(); } else { crate::sync::cpu_relax(); }
         }
     }
     super::percpu::might_sleep();
@@ -142,7 +155,7 @@ pub fn wait_on(queues: &[&WaitQueue], opts: WaitOpts, mut cond: impl FnMut() -> 
     let r = loop {
         // Register and mark ourselves sleeping, *then* look at the condition.
         for q in queues { q.add(token, pid); }
-        process::prepare_sleep(opts.interruptible);
+        process::prepare_sleep(opts.interruptible, core::panic::Location::caller());
         if cond() { break Ok(()); }
         if opts.interruptible && process::signal_pending() { break Err(WaitError::Interrupted); }
         if passed(opts.deadline_ns) { break Err(WaitError::TimedOut); }
