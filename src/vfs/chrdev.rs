@@ -2,7 +2,7 @@
 //! (which may look at the minor). Device nodes anywhere (devfs, tmpfs, ext2) open
 //! through here.
 //!
-//! Registered here: mem (1: null 3, zero 5, full 7, random 8, urandom 9, kmsg 11),
+//! Registered here: mem (1: mem 1, null 3, zero 5, full 7, random 8, urandom 9, kmsg 11),
 //! tty (4: tty0 0) and tty aux (5: tty 0, console 1). Future drivers (/dev/nvidia*,
 //! major 195) call `register`.
 use super::file::{File, FileOps, PollState, PollWait, SnapshotFile};
@@ -51,18 +51,20 @@ pub fn init() {
     let _ = register(MEM_MAJOR, "mem", open_mem);
     let _ = register(TTY_MAJOR, "tty", open_tty_minor);
     let _ = register(TTYAUX_MAJOR, "/dev/tty", open_tty_minor);
+    crate::fbdev::init();
 }
 
 // ---------------- mem ----------------
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mem { Null, Zero, Full, Random }
+enum Mem { Null, Zero, Full, Random, Phys }
 
 struct MemDev(Mem);
 
 impl FileOps for MemDev {
-    fn read(&self, _f: &File, out: &mut [u8], _pos: &mut u64) -> Result<usize> {
+    fn read(&self, _f: &File, out: &mut [u8], pos: &mut u64) -> Result<usize> {
         match self.0 {
+            Mem::Phys => { let n = phys_read(*pos, out)?; *pos += n as u64; Ok(n) }
             Mem::Null => Ok(0),
             Mem::Zero | Mem::Full => { out.fill(0); Ok(out.len()) }
             Mem::Random => {
@@ -75,13 +77,83 @@ impl FileOps for MemDev {
         }
     }
     fn write(&self, _f: &File, data: &[u8], _pos: &mut u64) -> Result<usize> {
-        if self.0 == Mem::Full { Err(ENOSPC) } else { Ok(data.len()) }
+        match self.0 {
+            Mem::Full => Err(ENOSPC),
+            Mem::Phys => Err(EPERM), // poking physical memory: not even in a VM
+            _ => Ok(data.len()),
+        }
     }
-    fn llseek(&self, _f: &File, pos: &mut u64, _off: i64, _whence: u32) -> Result<u64> { *pos = 0; Ok(0) }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        if self.0 != Mem::Phys { *pos = 0; return Ok(0); }
+        let new = match whence {
+            super::file::SEEK_SET => off,
+            super::file::SEEK_CUR => (*pos as i64).checked_add(off).ok_or(EINVAL)?,
+            _ => return Err(EINVAL),
+        };
+        if new < 0 { return Err(EINVAL); }
+        let _ = f;
+        *pos = new as u64;
+        Ok(*pos)
+    }
+    fn mmap(&self, _f: &File, vma: &mut crate::mm::Vma) -> Result<()> {
+        match self.0 {
+            // /dev/zero: anonymous memory (shared: an anonymous shared object).
+            Mem::Zero if vma.is_shared() => { crate::mm::make_shmem(vma); Ok(()) }
+            Mem::Zero => { vma.file = None; vma.pgoff = 0; Ok(()) }
+            Mem::Phys => mem_mmap(vma),
+            _ => Err(ENODEV),
+        }
+    }
+}
+
+// ---------------- /dev/mem ----------------
+//
+// Physical memory. Policy (the bare-metal safety rule): device memory and firmware
+// areas (anything the frame allocator doesn't manage: MMIO, ACPI tables, the BIOS
+// area) may be read and mapped read-only; mapping them writable, or touching RAM the
+// kernel manages, is only allowed under a hypervisor. Writing with write(2) never is.
+
+/// Is any of `[phys, phys+len)` RAM the kernel manages?
+fn is_managed_ram(phys: u64, len: u64) -> bool { crate::frame::overlaps_ram(phys, phys.saturating_add(len.max(1))) }
+
+fn mem_mmap(vma: &mut crate::mm::Vma) -> Result<()> {
+    let phys = vma.pgoff.checked_mul(4096).ok_or(EINVAL)?;
+    let len = vma.len();
+    phys.checked_add(len).ok_or(EINVAL)?;
+    let vm_hyper = crate::block::under_hypervisor();
+    if is_managed_ram(phys, len) && !vm_hyper { return Err(EPERM); }
+    if vma.flags & crate::mm::VM_WRITE != 0 && !vm_hyper { return Err(EPERM); }
+    if !vm_hyper { vma.flags &= !crate::mm::VM_MAYWRITE; }
+    // RAM write-back (like the kernel's own mapping of it), everything else uncached.
+    let cache = if is_managed_ram(phys, len) { crate::pat::CacheType::WriteBack } else { crate::pat::CacheType::UncachedMinus };
+    crate::mm::remap_pfn_range(vma, phys, len, cache)?;
+    vma.file = vma.file.take(); // keep the name in /proc/<pid>/maps
+    Ok(())
+}
+
+/// read() of /dev/mem: through the physical-memory map where it reaches (firmware
+/// tables, the BIOS area, RAM), else a temporary uncached mapping, a page at a time.
+fn phys_read(pos: u64, out: &mut [u8]) -> Result<usize> {
+    if out.is_empty() { return Ok(0); }
+    let n = out.len().min((4096 - pos % 4096) as usize);
+    if is_managed_ram(pos, n as u64) && !crate::block::under_hypervisor() { return Err(EPERM); }
+    let (va, unmap) = if crate::memory::phys_range_mapped(pos, n as u64) {
+        (crate::memory::phys_offset() + pos, None)
+    } else {
+        let page = pos & !0xFFF;
+        let va = crate::vmm::ioremap(page, 4096, crate::pat::CacheType::UncachedMinus).map_err(|_| EFAULT)?;
+        (va + (pos - page), Some(va))
+    };
+    for (i, b) in out[..n].iter_mut().enumerate() {
+        *b = unsafe { core::ptr::read_volatile((va as usize + i) as *const u8) };
+    }
+    if let Some(v) = unmap { crate::vmm::iounmap(v); }
+    Ok(n)
 }
 
 fn open_mem(minor: u32) -> Result<Arc<dyn FileOps>> {
     Ok(match minor {
+        1 => Arc::new(MemDev(Mem::Phys)),
         3 => Arc::new(MemDev(Mem::Null)),
         5 => Arc::new(MemDev(Mem::Zero)),
         7 => Arc::new(MemDev(Mem::Full)),
@@ -108,6 +180,10 @@ const TIOCSWINSZ: u64 = 0x5414;
 const FIONREAD: u64 = 0x541B;
 const TIOCNOTTY: u64 = 0x5422;
 const TIOCGSID: u64 = 0x5429;
+const KDSETMODE: u64 = 0x4B3A;
+const KDGETMODE: u64 = 0x4B3B;
+const KD_TEXT: u64 = 0;
+const KD_GRAPHICS: u64 = 1;
 
 /// The console terminal (keyboard + screen + serial).
 pub struct TtyDev;
@@ -126,6 +202,11 @@ impl FileOps for TtyDev {
             TIOCGSID => { write_user(arg, process::INIT_PID.load(Ordering::Relaxed) as u32)?; Ok(0) }
             TIOCGPGRP => { write_user(arg, tty::foreground() as u32)?; Ok(0) }
             TIOCSPGRP => { let pg: u32 = read_user(arg)?; tty::set_foreground(pg as u64); Ok(0) }
+            KDSETMODE => match arg {
+                KD_TEXT | KD_GRAPHICS => { crate::fbcon::set_graphics(arg == KD_GRAPHICS); Ok(0) }
+                _ => Err(EINVAL),
+            },
+            KDGETMODE => { write_user(arg, crate::fbcon::graphics() as u32)?; Ok(0) }
             _ => Err(ENOTTY),
         }
     }

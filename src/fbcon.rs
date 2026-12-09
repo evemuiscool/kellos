@@ -11,6 +11,26 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use crate::vga::{MAX_COLS, MAX_ROWS};
 use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// What /dev/fb0 reports and maps: the boot framebuffer.
+#[derive(Clone, Copy, Debug)]
+pub struct FbInfo {
+    pub phys: u64,
+    pub width: usize,
+    pub height: usize,
+    /// Bytes per line.
+    pub pitch: usize,
+    pub bytes_per_pixel: usize,
+    pub format: PixelFormat,
+    /// Kernel mapping (write-combining once remapped).
+    pub virt: u64,
+}
+
+static INFO: SpinLock<Option<FrameBufferInfo>> = SpinLock::new(None);
+static PHYS: AtomicU64 = AtomicU64::new(0);
+/// KD_GRAPHICS: a program owns the screen; the console doesn't draw.
+static GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 static FONT_DATA: &[u8] = include_bytes!("font/ter-u16.psf");
 
@@ -157,8 +177,38 @@ pub fn init(virt: u64, info: FrameBufferInfo) -> (usize, usize) {
     st.fb = Some(fb);
     st.shown.fill(0);
     st.shown_cursor = None;
+    *INFO.lock() = Some(info);
     (cols, rows)
 }
+
+/// Record where the framebuffer is in physical memory (for /dev/fb0).
+pub fn set_phys(phys: u64) { PHYS.store(phys, Ordering::Relaxed); }
+
+/// The framebuffer, if there is one and its physical address is known.
+pub fn info() -> Option<FbInfo> {
+    let phys = PHYS.load(Ordering::Relaxed);
+    if phys == 0 { return None; }
+    let i = (*INFO.lock())?;
+    let virt = FB.lock().fb.as_ref()?.base;
+    Some(FbInfo { phys, width: i.width, height: i.height, pitch: i.stride * i.bytes_per_pixel,
+                  bytes_per_pixel: i.bytes_per_pixel, format: i.pixel_format, virt })
+}
+
+/// KDSETMODE: in graphics mode the console stops drawing (a program has the screen);
+/// back in text mode it redraws everything.
+pub fn set_graphics(on: bool) {
+    let was = GRAPHICS.swap(on, Ordering::AcqRel);
+    if was && !on {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut w = crate::vga::WRITER.lock();
+            { let mut st = FB.lock(); st.shown.fill(0); st.shown_cursor = None; }
+            w.invalidate();
+            w.flush();
+        });
+    }
+}
+
+pub fn graphics() -> bool { GRAPHICS.load(Ordering::Acquire) }
 
 /// Point the renderer at another mapping of the same framebuffer (the WC ioremap).
 pub fn set_base(virt: u64) {
@@ -216,6 +266,8 @@ impl Fb {
 
 /// Draw the cells of dirty rows that changed, plus the old and new cursor cells.
 pub fn render(cells: &[u16], stride: usize, dirty: &mut [bool], width: usize, cursor: Option<(usize, usize)>) {
+    // In graphics mode rows stay dirty: they are drawn when text mode comes back.
+    if graphics() { return; }
     let mut guard = FB.lock();
     let st = &mut *guard;
     let Some(fb) = st.fb.as_ref() else { return };

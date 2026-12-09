@@ -142,6 +142,28 @@ fn scatter_gather_of_user_buffer() {
 }
 
 #[test_case]
+fn coherent_buffer_mapped_into_user_space() {
+    use rust_os::mm::{self, pt, Vma, VM_READ, VM_WRITE, VM_SHARED, VM_MAYALL};
+    let (v, b) = dma::dma_alloc_coherent(&DEV, 3 * 4096, false).unwrap();
+    unsafe { core::ptr::write_volatile((v + 4096 + 8) as *mut u64, 0x5eed) };
+    let mm = mm::Mm::new().unwrap();
+    let at = 0x20_0000_0000;
+    let mut vma = Vma::new(at, at + 2 * 4096, VM_READ | VM_WRITE | VM_SHARED | VM_MAYALL);
+    assert!(dma::dma_mmap_coherent(&mut vma, v, 3 * 4096, 2 * 4096).is_err(), "past the buffer");
+    dma::dma_mmap_coherent(&mut vma, v, 3 * 4096, 4096).unwrap();
+    mm::populate_pfn(&mm, &vma).unwrap();
+    mm.vm.lock().insert(vma);
+    let pa = memory::with(|m| pt::translate(m, mm.l4, at + 8)).expect("mapped");
+    assert_eq!(pa, b + 4096 + 8, "the second page of the buffer");
+    let free = frame::free_frames();
+    drop(mm);
+    // Only the page tables (at most 4 levels) come back, not the 2 mapped buffer pages.
+    assert!(frame::free_frames() - free <= 4, "the buffer's frames must not be freed with the mapping");
+    assert_eq!(unsafe { core::ptr::read_volatile((v + 4096 + 8) as *const u64) }, 0x5eed);
+    dma::dma_free_coherent(&DEV, v, b, 3 * 4096);
+}
+
+#[test_case]
 fn misaligned_segments_are_refused() {
     let dev = DmaDevice::new("ide-like", None).with_alignment(4);
     let (v, b) = dma::dma_alloc_coherent(&dev, 8192, false).unwrap();

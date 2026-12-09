@@ -21,6 +21,10 @@ pub fn mount_on(target: &Path) -> Result<()> {
     ] {
         tmpfs::add_node(&root, name, S_IFCHR | mode, makedev(major, minor));
     }
+    if crate::fbdev::present() {
+        tmpfs::add_node(&root, "fb0", S_IFCHR | 0o660, makedev(crate::fbdev::FB_MAJOR, 0));
+    }
+    tmpfs::add_node(&root, "mem", S_IFCHR | 0o640, makedev(MEM_MAJOR, 1));
     // The caller's own descriptors (bash's <(cmd) passes /dev/fd/63).
     tmpfs::add_symlink(&root, "fd", "/proc/self/fd");
     tmpfs::add_symlink(&root, "stdin", "/proc/self/fd/0");

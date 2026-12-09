@@ -108,6 +108,22 @@ pub fn dma_alloc_coherent(dev: &DmaDevice, size: usize, dma32: bool) -> Result<(
     Ok((virt, bus_of(dev, phys)))
 }
 
+/// Map a coherent buffer (from `dma_alloc_coherent`) into user space: a driver's
+/// `mmap` hook calls this with the VMA it was given (Linux's `dma_mmap_coherent`).
+/// The pages are mapped write-back, like the kernel's own view of the buffer (DMA is
+/// cache-coherent on x86), as SPECIAL entries holding no page references: the driver
+/// must keep the buffer until the mapping is gone (e.g. free it from its
+/// `VmOps::close`, or from `release` when only its own file can map it).
+/// `offset` (bytes into the buffer) is the VMA's file offset.
+pub fn dma_mmap_coherent(vma: &mut crate::mm::Vma, virt: u64, size: usize, offset: u64) -> Result<(), i64> {
+    let pages = (size as u64).div_ceil(4096);
+    if offset % 4096 != 0 || offset.checked_add(vma.len()).is_none_or(|e| e > pages * 4096) {
+        return Err(crate::syscall::errno::EINVAL);
+    }
+    let phys = virt - memory::phys_offset() + offset;
+    crate::mm::remap_pfn_range(vma, phys, vma.len(), crate::pat::CacheType::WriteBack)
+}
+
 /// Free a buffer from `dma_alloc_coherent` (same size).
 pub fn dma_free_coherent(_dev: &DmaDevice, virt: u64, bus: BusAddr, size: usize) {
     let pages = (size as u64).div_ceil(4096);

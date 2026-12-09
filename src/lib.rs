@@ -35,6 +35,7 @@ pub mod ioapic;
 pub mod lapic;
 pub mod memory;
 pub mod mm;
+pub mod fbdev;
 pub mod msi;
 pub mod net;
 pub mod nvme;
@@ -112,6 +113,7 @@ fn remap_framebuffer_wc() {
         return; // already remapped
     }
     let Some(phys) = memory::kernel_virt_to_phys(virt) else { return };
+    fbcon::set_phys(phys);
     match vmm::ioremap(phys, len as u64, pat::CacheType::WriteCombining) {
         Ok(wc) => {
             x86_64::instructions::interrupts::without_interrupts(|| {
