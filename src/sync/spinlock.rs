@@ -16,7 +16,8 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::instructions::interrupts;
 
-/// The raw lock word: 0 = free, else holder's cpu id + 1.
+/// The raw lock word: 0 = free, else holder's cpu id + 1. (C's `spinlock_t` is one.)
+#[repr(transparent)]
 struct Raw { owner: AtomicUsize }
 
 impl Raw {
@@ -43,6 +44,50 @@ impl Raw {
     }
     fn release(&self) { self.owner.store(0, Ordering::Release); }
     fn is_locked(&self) -> bool { self.owner.load(Ordering::Relaxed) != 0 }
+}
+
+/// C's `spin_lock`/`spin_lock_irqsave` (src/kc/sync.rs): the same protocol as
+/// `SpinLock::lock` on a bare lock word. Returns whether interrupts were on.
+///
+/// # Safety
+/// `word` must point to a live, 8-byte aligned `spinlock_t`.
+#[track_caller]
+pub(crate) unsafe fn c_lock(word: *const usize, irqsave: bool) -> bool {
+    let raw = unsafe { &*(word as *const Raw) };
+    let irq_was_on = irqsave && interrupts::are_enabled();
+    if irq_was_on { interrupts::disable(); }
+    percpu::preempt_disable();
+    raw.acquire("C spinlock_t");
+    irq_was_on
+}
+
+/// C's `spin_trylock` (interrupts left alone).
+///
+/// # Safety
+/// As `c_lock`.
+pub(crate) unsafe fn c_trylock(word: *const usize) -> bool {
+    let raw = unsafe { &*(word as *const Raw) };
+    percpu::preempt_disable();
+    if raw.try_acquire() { return true; }
+    percpu::preempt_enable();
+    false
+}
+
+/// C's `spin_unlock`/`spin_unlock_irqrestore`.
+///
+/// # Safety
+/// As `c_lock`, and this CPU must hold the lock.
+pub(crate) unsafe fn c_unlock(word: *const usize, irq_restore: bool) {
+    let raw = unsafe { &*(word as *const Raw) };
+    let me = cpu_id() + 1;
+    let owner = raw.owner.load(Ordering::Relaxed);
+    if owner != me {
+        panic!("C spin_unlock of {:p} on cpu {}: held by {}", word, me - 1,
+            if owner == 0 { alloc::string::String::from("nobody") } else { alloc::format!("cpu {}", owner - 1) });
+    }
+    raw.release();
+    percpu::preempt_enable();
+    if irq_restore { interrupts::enable(); }
 }
 
 macro_rules! spinlock {

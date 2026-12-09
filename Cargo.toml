@@ -27,6 +27,25 @@ real-disk-writes = []
 name = "stack_overflow"
 harness = false
 
+# The C stack protector (a C buffer overrun must panic in __stack_chk_fail).
+[[test]]
+name = "kernel_c_canary"
+harness = false
+
+# Sleeping under a spinlock in C must panic.
+[[test]]
+name = "kernel_c_might_sleep"
+harness = false
+
+# The C kernel API tests again on one CPU.
+[[test]]
+name = "kernel_c_up"
+path = "tests/kernel_c.rs"
+
+[[test]]
+name = "kernel_c"
+path = "tests/kernel_c.rs"
+
 # The kernel is unusably slow unoptimised (disk copies, page-table walks, Python startup).
 # Debug info stays on, so addr2line still works.
 [profile.dev]

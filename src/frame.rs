@@ -125,6 +125,24 @@ impl Buddy {
     fn alloc_in(&mut self, z: usize, order: usize) -> Option<u64> {
         let o = (order..ORDERS).find(|&o| self.zones[z].head[o] != 0)?;
         let addr = self.zones[z].head[o];
+        Some(self.take(addr, o, order))
+    }
+
+    /// A block of `order` ending at or below `limit` (devices with fewer than 32
+    /// address bits). Walks the DMA32 free lists: slow, but such devices are rare.
+    fn alloc_below(&mut self, order: usize, limit: u64) -> Option<u64> {
+        for o in order..ORDERS {
+            let mut a = self.zones[0].head[o];
+            while a != 0 {
+                if a + (PAGE << order) <= limit { return Some(self.take(a, o, order)); }
+                a = unsafe { self.node(a).read() }.next;
+            }
+        }
+        None
+    }
+
+    /// Unlink free block `addr` of order `o` and keep its first `order` part.
+    fn take(&mut self, addr: u64, o: usize, order: usize) -> u64 {
         self.unlink(addr, o);
         let mut o = o;
         while o > order {
@@ -132,7 +150,7 @@ impl Buddy {
             self.push(addr + (PAGE << o), o); // upper half goes back
         }
         for p in addr / PAGE..addr / PAGE + (1 << order) { crate::page::on_alloc(p); }
-        Some(addr)
+        addr
     }
 
     fn alloc(&mut self, order: usize, zone: Zone) -> Option<u64> {
@@ -272,6 +290,18 @@ pub fn alloc_contiguous(pages: u64, zone: Zone) -> Option<PhysAddr> {
     let order = order_for(pages);
     with(|b| {
         let a = b.alloc(order, zone)?;
+        b.free_range_locked(a + pages * PAGE, (1 << order) - pages);
+        Some(PhysAddr::new(a))
+    })
+}
+
+/// `alloc_contiguous` for memory that must end at or below physical address `limit`
+/// (e.g. a device with a 28-bit DMA mask: limit 1 << 28).
+pub fn alloc_contiguous_below(pages: u64, limit: u64) -> Option<PhysAddr> {
+    if limit >= DMA32_LIMIT { return alloc_contiguous(pages, Zone::Dma32); }
+    let order = order_for(pages);
+    with(|b| {
+        let a = b.alloc_below(order, limit)?;
         b.free_range_locked(a + pages * PAGE, (1 << order) - pages);
         Some(PhysAddr::new(a))
     })

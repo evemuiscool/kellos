@@ -28,6 +28,9 @@ pub struct WaitQueue { waiters: SpinLock<VecDeque<Waiter>> }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// A fresh waiter token (unique across every queue: C waits use the same sequence).
+pub(crate) fn next_token() -> u64 { NEXT_TOKEN.fetch_add(1, Ordering::Relaxed) }
+
 /// How an interruptible or timed wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitError {
@@ -62,12 +65,12 @@ impl WaitQueue {
     pub fn new_arc() -> Arc<WaitQueue> { Arc::new(WaitQueue::new()) }
 
     /// Register `pid` under `token` (no-op if it already is).
-    fn add(&self, token: u64, pid: Pid) {
+    pub(crate) fn add(&self, token: u64, pid: Pid) {
         let mut w = self.waiters.lock();
         if !w.iter().any(|x| x.token == token) { w.push_back(Waiter { token, pid }); }
     }
 
-    fn remove(&self, token: u64) {
+    pub(crate) fn remove(&self, token: u64) {
         self.waiters.lock().retain(|x| x.token != token);
     }
 
@@ -143,7 +146,7 @@ pub fn wait_on(queues: &[&WaitQueue], opts: WaitOpts, mut cond: impl FnMut() -> 
         }
     }
     super::percpu::might_sleep();
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let token = next_token();
     let pid = process::current_pid();
     // The deadline: the task's sleep timer wakes us (the loop then sees the time has
     // passed). Armed only once we really go to sleep, and left armed afterwards: a

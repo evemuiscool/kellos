@@ -91,7 +91,14 @@
 //!     it is dropped), `tasklet::LIST`,
 //!     `time::TSC_SOURCE`, `timer::BASE` (the timer heap; callbacks run without it, so a
 //!     callback may take any lock a softirq may), `futex::TABLE` (reads the user word while held, which
-//!     never faults: the page was checked just before), the internal state locks of `Semaphore`/`RwLock`/`Completion`
+//!     never faults: the page was checked just before), the internal state locks of `Semaphore`/`RwLock`/`Completion`,
+//!     `kc::pci::{ACTIONS[v], INTX_USERS}` (C IRQ handlers are called after `ACTIONS` is dropped)
+//!
+//! C code (csrc/, src/kc): `kc::pci::DEVICES` is a sleeping lock taken first, before
+//! anything above (it is held across C `probe`/`remove`, which may take anything). Each
+//! C `pci_dev`'s `irqs` Mutex comes after it. C's own locks (`spinlock_t`, `struct mutex`
+//! etc.) are ordered by the C code using them; a `spinlock_t` is the same lock word as
+//! `SpinLock`, so the same context rules and checks apply.
 //!
 //! Softirqs (timer callbacks, tasklets) run with no spinlock held by the code they
 //! interrupted (they are deferred while `preempt_count` is non-zero), so they are

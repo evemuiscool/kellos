@@ -100,6 +100,33 @@ pub fn write32(bus: u8, dev: u8, func: u8, off: u16, val: u32) {
     }
 }
 
+/// A 1- or 2-byte config write as a real sub-dword cycle (no read-modify-write, so
+/// RW1C bits elsewhere in the dword, e.g. Status next to Command, are left alone).
+/// `width` 4 is `write32`.
+pub fn write_sized(bus: u8, dev: u8, func: u8, off: u16, val: u32, width: u8) {
+    if width == 4 { return write32(bus, dev, func, off, val); }
+    debug_assert!(off % width as u16 == 0, "unaligned config write");
+    match ECAM.get() {
+        Some(e) if bus >= e.start_bus && bus <= e.end_bus => {
+            if let Some(p) = e.ptr(bus, dev, func, off) {
+                let p = (p as u64 + (off & 3) as u64) as *mut u8;
+                unsafe { if width == 1 { write_volatile(p, val as u8) } else { write_volatile(p as *mut u16, val as u16) } }
+            }
+        }
+        _ => {
+            if off >= 256 { return; }
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let _g = PORT_LOCK.lock();
+                unsafe {
+                    Port::<u32>::new(0xCF8).write(port_addr(bus, dev, func, off));
+                    let data = 0xCFC + (off & 3);
+                    if width == 1 { Port::<u8>::new(data).write(val as u8) } else { Port::<u16>::new(data).write(val as u16) }
+                }
+            })
+        }
+    }
+}
+
 /// Size of the config space reachable for a function: 4096 with ECAM, else 256.
 pub fn config_space_size() -> u16 { if ECAM.get().is_some() { 4096 } else { 256 } }
 
@@ -110,9 +137,9 @@ pub const CAP_MSI: u8 = 0x05;
 pub const CAP_PCIE: u8 = 0x10;
 pub const CAP_MSIX: u8 = 0x11;
 
-const CMD_IO: u16 = 1 << 0;
-const CMD_MEM: u16 = 1 << 1;
-const CMD_BUS_MASTER: u16 = 1 << 2;
+pub const CMD_IO: u16 = 1 << 0;
+pub const CMD_MEM: u16 = 1 << 1;
+pub const CMD_BUS_MASTER: u16 = 1 << 2;
 pub const CMD_INTX_DISABLE: u16 = 1 << 10;
 
 /// A decoded Base Address Register.

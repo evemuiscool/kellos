@@ -24,6 +24,7 @@ pub mod frame;
 pub mod gdt;
 pub mod hw;
 pub mod interrupts;
+pub mod kc;
 pub mod klog;
 pub mod futex;
 pub mod kthread;

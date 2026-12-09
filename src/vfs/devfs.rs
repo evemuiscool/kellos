@@ -10,6 +10,39 @@ use alloc::vec::Vec;
 
 static ROOT: SpinLockNoIrq<Option<InodeRef>> = SpinLockNoIrq::new(None);
 static BLOCK_NODES: SpinLockNoIrq<Vec<String>> = SpinLockNoIrq::new(Vec::new());
+/// Character nodes drivers asked for before /dev existed: (name, mode, rdev).
+static PENDING: SpinLockNoIrq<Vec<(String, u32, u64)>> = SpinLockNoIrq::new(Vec::new());
+
+/// Make /dev/<name>, a character device node (drivers: C `rk_devfs_create`). Before
+/// /dev is mounted the node is remembered and made at mount time.
+pub fn add_char_node(name: &str, mode: u32, major: u32, minor: u32) -> Result<()> {
+    if name.is_empty() || name.contains('/') { return Err(crate::syscall::errno::EINVAL); }
+    let Some(root) = ROOT.lock().clone() else {
+        PENDING.lock().push((String::from(name), mode, makedev(major, minor)));
+        return Ok(());
+    };
+    if root.ops.lookup(&root, name).ok().flatten().is_some() { return Err(crate::syscall::errno::EEXIST); }
+    tmpfs::add_node(&root, name, S_IFCHR | (mode & 0o7777), makedev(major, minor));
+    purge_negative();
+    Ok(())
+}
+
+/// Remove /dev/<name>.
+pub fn remove_node(name: &str) {
+    PENDING.lock().retain(|p| p.0 != name);
+    let Some(root) = ROOT.lock().clone() else { return };
+    if let Ok(Some(victim)) = root.ops.lookup(&root, name) {
+        let _ = root.ops.unlink(&root, name, &victim);
+    }
+    purge_negative();
+}
+
+/// Forget cached lookups under /dev (names may have been looked up before they existed).
+fn purge_negative() {
+    if let Ok(p) = namei::lookup_path(&mount::root_path(), &mount::root_path(), "/dev", namei::FOLLOW) {
+        super::dentry::purge_sb(&p.mnt.sb);
+    }
+}
 
 /// Make the /dev tmpfs, populate it and mount it on `target`.
 pub fn mount_on(target: &Path) -> Result<()> {
@@ -31,6 +64,9 @@ pub fn mount_on(target: &Path) -> Result<()> {
     tmpfs::add_symlink(&root, "stdout", "/proc/self/fd/1");
     tmpfs::add_symlink(&root, "stderr", "/proc/self/fd/2");
     tmpfs::add_dir(&root, "shm", 0o1777);
+    for (name, mode, rdev) in core::mem::take(&mut *PENDING.lock()) {
+        tmpfs::add_node(&root, &name, S_IFCHR | (mode & 0o7777), rdev);
+    }
     *ROOT.lock() = Some(root.clone());
     mount::mount_sb(sb, root, target, 0)?;
     add_block_devices();

@@ -42,6 +42,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if net_up { rust_os::net::netconsole_from_config(); }
     println!("hardware: {}", rust_os::hw::summary());
     process::init();
+    rust_os::kc::init(); // C init calls (drivers in csrc/)
     println!("{} MiB RAM, {} MiB kernel heap, {} programs in /bin, CPU ~{} MHz", ram >> 20,
         allocator::heap_size() >> 20, programs::PROGRAMS.len(), rust_os::time::tsc_mhz());
     serial_println!("[serial] kernel up");

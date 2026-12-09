@@ -97,7 +97,12 @@ pub fn dma_alloc_coherent(dev: &DmaDevice, size: usize, dma32: bool) -> Result<(
     if size == 0 { return Err(DmaError::NoMemory); }
     let pages = (size as u64).div_ceil(4096);
     let zone = if dma32 || dev.dma_mask <= u32::MAX as u64 { Zone::Dma32 } else { Zone::Any };
-    let phys = frame::alloc_contiguous(pages, zone).ok_or(DmaError::NoMemory)?.as_u64();
+    let phys = if dev.dma_mask < u32::MAX as u64 {
+        // Fewer than 32 address bits (edu: 28): look for memory under the mask itself.
+        frame::alloc_contiguous_below(pages, dev.dma_mask + 1)
+    } else {
+        frame::alloc_contiguous(pages, zone)
+    }.ok_or(DmaError::NoMemory)?.as_u64();
     if !dev.reaches(phys, pages * 4096) {
         frame::free_range(PhysAddr::new(phys), pages); // e.g. a 24-bit ISA mask
         return Err(DmaError::BeyondMask);

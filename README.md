@@ -26,6 +26,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - ELF static executables, mapped from the page cache (shared between processes) ✅
 - Dynamic linking / shared libraries ❌
 - `#!` scripts ✅
+- Freestanding C in the kernel (`csrc/`): Linux-style C API (printk, kmalloc, spinlocks/mutexes/wait queues, timers, work, kthreads, PCI drivers, MSI/MSI-X, DMA, char devices with ioctl/mmap/poll), stack protector, ABI layout checked at boot, prebuilt objects via `RUSTOS_KC_OBJECTS`; reference C driver for QEMU's edu device. See [csrc/README.md](csrc/README.md) ✅
 
 ## System calls and processes
 

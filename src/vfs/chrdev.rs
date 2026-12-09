@@ -3,8 +3,9 @@
 //! through here.
 //!
 //! Registered here: mem (1: mem 1, null 3, zero 5, full 7, random 8, urandom 9, kmsg 11),
-//! tty (4: tty0 0) and tty aux (5: tty 0, console 1). Future drivers (/dev/nvidia*,
-//! major 195) call `register`.
+//! tty (4: tty0 0) and tty aux (5: tty 0, console 1), fb (29). C drivers register
+//! through `register_dyn` (src/kc/chrdev.rs, dynamic majors from 254 down); future
+//! /dev/nvidia* (major 195) will come that way.
 use super::file::{File, FileOps, PollState, PollWait, SnapshotFile};
 use super::Result;
 use crate::process;
@@ -21,7 +22,10 @@ use core::sync::atomic::Ordering;
 /// A driver's open hook: file operations for minor number `minor`.
 pub type OpenHook = fn(minor: u32) -> Result<Arc<dyn FileOps>>;
 
-static DRIVERS: SpinLockNoIrq<BTreeMap<u32, (&'static str, OpenHook)>> = SpinLockNoIrq::new(BTreeMap::new());
+/// An open hook that carries state (C drivers: their file_operations).
+pub type DynOpenHook = Arc<dyn Fn(u32) -> Result<Arc<dyn FileOps>> + Send + Sync>;
+
+static DRIVERS: SpinLockNoIrq<BTreeMap<u32, (&'static str, DynOpenHook)>> = SpinLockNoIrq::new(BTreeMap::new());
 
 pub const MEM_MAJOR: u32 = 1;
 pub const TTY_MAJOR: u32 = 4;
@@ -29,20 +33,31 @@ pub const TTYAUX_MAJOR: u32 = 5;
 
 /// Register the driver for `major`. EBUSY if taken.
 pub fn register(major: u32, name: &'static str, open: OpenHook) -> Result<()> {
+    register_dyn(major, name, Arc::new(open))
+}
+
+/// `register` with a closure for the open hook.
+pub fn register_dyn(major: u32, name: &'static str, open: DynOpenHook) -> Result<()> {
     let mut d = DRIVERS.lock();
     if d.contains_key(&major) { return Err(EBUSY); }
     d.insert(major, (name, open));
     Ok(())
 }
 
+/// The highest free major at or below `from` (dynamic allocation, like Linux's 254..234).
+pub fn free_major(from: u32, down_to: u32) -> Option<u32> {
+    let d = DRIVERS.lock();
+    (down_to..=from).rev().find(|m| !d.contains_key(m))
+}
+
 pub fn unregister(major: u32) { DRIVERS.lock().remove(&major); }
 
 /// (major, name) of every driver (/proc/devices).
-pub fn drivers() -> Vec<(u32, &'static str)> { DRIVERS.lock().iter().map(|(&m, &(n, _))| (m, n)).collect() }
+pub fn drivers() -> Vec<(u32, &'static str)> { DRIVERS.lock().iter().map(|(&m, (n, _))| (m, *n)).collect() }
 
 /// File operations for opening the character device `rdev`.
 pub fn open_fops(rdev: u64) -> Result<Arc<dyn FileOps>> {
-    let hook = DRIVERS.lock().get(&super::major(rdev)).map(|d| d.1).ok_or(ENXIO)?;
+    let hook = DRIVERS.lock().get(&super::major(rdev)).map(|d| d.1.clone()).ok_or(ENXIO)?;
     hook(super::minor(rdev))
 }
 

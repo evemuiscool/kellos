@@ -1,0 +1,207 @@
+//! Freestanding C in the kernel: the Rust half of the C kernel API.
+//!
+//! C sources live in `csrc/` (headers in `csrc/include/rustos/`), are compiled by
+//! `build.rs` with kernel flags (`-mcmodel=kernel -mno-red-zone -mgeneral-regs-only
+//! -fno-pic`, stack protector against a global canary) and linked in whole as
+//! `libkc.a`, together with any prebuilt objects named in `RUSTOS_KC_OBJECTS` (the way
+//! NVIDIA's `nv-kernel.o` will come in). Everything C calls that isn't in `csrc/lib`
+//! is an `extern "C"` function here, named `rk_*` (the headers wrap them in the Linux
+//! names) or with the Linux name where the C side needs no wrapper.
+//!
+//! Layout: every struct shared with C is `#[repr(C)]` here and listed in
+//! `rk_c_layout` (csrc/lib/runtime.c); `init` compares the two and panics on any
+//! difference, so a header edit that breaks the ABI fails at boot, not by corruption.
+//!
+//! Context: C code obeys the same rules as Rust code (src/sync/mod.rs). The wrappers
+//! call `might_sleep` where Rust would, so a C driver sleeping under a spinlock
+//! panics with a location instead of deadlocking.
+use crate::serial_print;
+use core::ffi::{c_char, c_int, c_long, c_void, CStr};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub mod chrdev;
+pub mod mem;
+pub mod pci;
+pub mod sync;
+
+/// The canary `-fstack-protector-strong -mstack-protector-guard=global` checks.
+#[no_mangle]
+pub static mut __stack_chk_guard: u64 = 0x595e_9fbd_94fd_a766;
+
+/// A C function's canary was overwritten: its stack frame is corrupt.
+#[no_mangle]
+pub extern "C" fn __stack_chk_fail() -> ! {
+    panic!("C stack smashing detected: a stack canary was overwritten (buffer overflow in a C function)")
+}
+
+/// What C's `module_init` & co. put in the `kc_initcalls` section.
+#[repr(C)]
+struct Initcall { f: extern "C" fn() -> c_int, name: *const c_char, level: c_long }
+
+extern "C" {
+    static __start_kc_initcalls: Initcall;
+    static __stop_kc_initcalls: Initcall;
+    static rk_c_layout: [u32; 35];
+}
+
+/// Sizes and offsets the C headers must agree with (same order as `rk_c_layout`).
+fn rust_layout() -> [u32; 35] {
+    use core::mem::{offset_of, size_of};
+    use chrdev::{CFile, CFileOps, CVma, PollTable};
+    use pci::{CDevice, CPciDev, CPciDeviceId, CPciDriver};
+    use sync::{CDelayedWork, CTimer, CWork, RkWait};
+    let s = |n: usize| n as u32;
+    [
+        s(size_of::<usize>()), s(size_of::<*mut c_void>()),
+        s(size_of::<RkWait>()), s(offset_of!(RkWait, deadline_ns)), s(offset_of!(RkWait, interruptible)),
+        s(size_of::<CTimer>()), s(offset_of!(CTimer, function)),
+        s(size_of::<CWork>()), s(offset_of!(CWork, func)),
+        s(size_of::<CDelayedWork>()), s(offset_of!(CDelayedWork, rk)),
+        s(size_of::<Initcall>()),
+        s(size_of::<CDevice>()), s(offset_of!(CDevice, name)), s(offset_of!(CDevice, rk)),
+        s(size_of::<CPciDev>()), s(offset_of!(CPciDev, vendor)), s(offset_of!(CPciDev, class)),
+        s(offset_of!(CPciDev, devfn)), s(offset_of!(CPciDev, irq)), s(offset_of!(CPciDev, resource)),
+        s(offset_of!(CPciDev, driver)), s(offset_of!(CPciDev, rk)),
+        s(size_of::<CPciDeviceId>()), s(size_of::<CPciDriver>()), s(offset_of!(CPciDriver, rk)),
+        s(size_of::<CFile>()), s(offset_of!(CFile, rk)),
+        s(size_of::<CVma>()), s(offset_of!(CVma, vm_page_prot)), s(offset_of!(CVma, rk)),
+        s(size_of::<CFileOps>()), s(offset_of!(CFileOps, poll)),
+        s(size_of::<PollTable>()),
+        0xC0FFEE,
+    ]
+}
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Check the C ABI, seed the stack canary and run the C init calls. Needs the
+/// scheduler (`process::init`), PCI and the VFS. Runs once; later calls do nothing.
+pub fn init() {
+    if STARTED.swap(true, Ordering::SeqCst) { return; }
+    check_layout();
+    // No C function is on the stack yet, so changing the canary is safe.
+    let seed = crate::syscall::rand_u64() & !0xFF; // low byte 0 stops string overreads leaking it
+    unsafe { core::ptr::write_volatile(&raw mut __stack_chk_guard, seed) };
+    let mut calls: alloc::vec::Vec<&Initcall> = initcalls().collect();
+    calls.sort_by_key(|c| c.level); // stable: link order within a level
+    for c in calls {
+        let name = unsafe { CStr::from_ptr(c.name) }.to_str().unwrap_or("?");
+        let r = (c.f)();
+        if r < 0 { crate::serial_println!("[kc] initcall {} failed: errno {}", name, -r); }
+    }
+}
+
+fn initcalls() -> impl Iterator<Item = &'static Initcall> {
+    let start = &raw const __start_kc_initcalls;
+    let stop = &raw const __stop_kc_initcalls;
+    let n = (stop as usize - start as usize) / core::mem::size_of::<Initcall>();
+    (0..n).map(move |i| unsafe { &*start.add(i) })
+}
+
+/// Names of the C init calls (for tests and /proc/kc).
+pub fn initcall_names() -> alloc::vec::Vec<&'static str> {
+    initcalls().map(|c| unsafe { CStr::from_ptr(c.name) }.to_str().unwrap_or("?")).collect()
+}
+
+pub fn check_layout() {
+    let c = unsafe { core::ptr::read_volatile(&raw const rk_c_layout) };
+    let r = rust_layout();
+    for (i, (a, b)) in c.iter().zip(r.iter()).enumerate() {
+        assert!(a == b, "C/Rust layout mismatch at rk_c_layout[{}]: C says {}, Rust {} (csrc/lib/runtime.c vs src/kc)", i, a, b);
+    }
+}
+
+/// A C string argument (NULL -> "").
+pub(crate) unsafe fn cstr<'a>(p: *const c_char) -> &'a str {
+    if p.is_null() { return ""; }
+    unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("<non-UTF-8>")
+}
+
+// ---------------- logging, panics ----------------
+
+const LEVELS: [&str; 8] = ["EMERG", "ALERT", "CRIT", "ERR", "WARN", "NOTICE", "INFO", "DEBUG"];
+
+#[no_mangle]
+extern "C" fn rk_printk(level: c_int, msg: *const u8, len: usize) {
+    let bytes = unsafe { core::slice::from_raw_parts(msg, len) };
+    let s = core::str::from_utf8(bytes).unwrap_or("<non-UTF-8 printk>");
+    if level <= 3 {
+        serial_print!("{}: {}", LEVELS[level.clamp(0, 7) as usize], s);
+    } else {
+        serial_print!("{}", s);
+    }
+    if !s.ends_with('\n') { serial_print!("\n"); }
+}
+
+#[no_mangle]
+extern "C" fn rk_panic(msg: *const u8, len: usize) -> ! {
+    let bytes = unsafe { core::slice::from_raw_parts(msg, len) };
+    panic!("C: {}", core::str::from_utf8(bytes).unwrap_or("<non-UTF-8 panic message>").trim_end())
+}
+
+#[no_mangle]
+extern "C" fn rk_bug(file: *const c_char, line: c_int, func: *const c_char) -> ! {
+    panic!("BUG in C at {}:{} ({})", unsafe { cstr(file) }, line, unsafe { cstr(func) })
+}
+
+pub static WARNINGS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+extern "C" fn rk_warn(file: *const c_char, line: c_int, func: *const c_char) {
+    WARNINGS.fetch_add(1, Ordering::Relaxed);
+    crate::serial_println!("WARNING: C at {}:{} ({})", unsafe { cstr(file) }, line, unsafe { cstr(func) });
+}
+
+// ---------------- context ----------------
+
+#[no_mangle]
+extern "C" fn rk_cpu_relax() { crate::sync::cpu_relax(); }
+
+#[no_mangle]
+extern "C" fn rk_local_irq_save() -> u64 {
+    let on = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    on as u64
+}
+
+#[no_mangle]
+extern "C" fn rk_local_irq_restore(flags: u64) {
+    if flags != 0 { x86_64::instructions::interrupts::enable(); }
+}
+
+#[no_mangle]
+extern "C" fn irqs_disabled() -> bool { !x86_64::instructions::interrupts::are_enabled() }
+
+#[no_mangle]
+extern "C" fn in_atomic() -> bool { crate::sync::percpu::in_atomic() }
+
+#[no_mangle]
+extern "C" fn in_interrupt() -> bool { crate::sync::percpu::in_irq() || crate::sync::percpu::in_softirq() }
+
+#[no_mangle]
+extern "C" fn might_sleep() { crate::sync::percpu::might_sleep(); }
+
+#[no_mangle]
+extern "C" fn smp_processor_id() -> c_int { crate::sync::percpu::cpu_id() as c_int }
+
+#[no_mangle]
+extern "C" fn num_online_cpus() -> c_int { crate::sync::percpu::online_count() as c_int }
+
+// ---------------- time ----------------
+
+#[no_mangle]
+extern "C" fn rk_ktime_get_ns() -> u64 { crate::time::monotonic_ns() }
+
+#[no_mangle]
+extern "C" fn rk_ktime_get_real_ns() -> u64 { crate::time::realtime_ns() }
+
+#[no_mangle]
+extern "C" fn rk_jiffies() -> u64 { crate::interrupts::TICKS.load(Ordering::Relaxed) }
+
+#[no_mangle]
+extern "C" fn rk_ndelay(ns: u64) { crate::time::ndelay(ns); }
+
+#[no_mangle]
+extern "C" fn rk_msleep(ms: u32) { crate::timer::msleep(ms as u64); }
+
+#[no_mangle]
+extern "C" fn rk_usleep_range(min_us: u64, max_us: u64) { crate::timer::usleep_range(min_us, max_us); }

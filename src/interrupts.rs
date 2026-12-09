@@ -278,10 +278,18 @@ pub fn init_apic() -> Result<(), &'static str> {
 }
 
 /// Common entry for vectors 32..=255.
+/// The vector each CPU's handlers are being called for (C drivers share one entry point).
+static CURRENT_VECTOR: [core::sync::atomic::AtomicU8; crate::sync::MAX_CPUS] = [const { core::sync::atomic::AtomicU8::new(0) }; crate::sync::MAX_CPUS];
+
+/// In an interrupt handler: the vector being handled.
+pub fn current_vector() -> u8 { CURRENT_VECTOR[crate::sync::percpu::cpu_id()].load(Ordering::Relaxed) }
+
 fn dispatch(vector: u8, frame: &InterruptStackFrame) {
     COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
     if vector == lapic::SPURIOUS_VECTOR { return; } // no EOI for spurious interrupts
     crate::sync::percpu::irq_enter();
+    let cur = &CURRENT_VECTOR[crate::sync::percpu::cpu_id()];
+    let outer = cur.swap(vector, Ordering::Relaxed);
     crate::timer::irq_enter_hook();
     let mut action = IRQ_NONE;
     let mut handled = false;
@@ -292,6 +300,7 @@ fn dispatch(vector: u8, frame: &InterruptStackFrame) {
             action |= unsafe { core::mem::transmute::<usize, IrqHandler>(h) }();
         }
     }
+    cur.store(outer, Ordering::Relaxed);
     if !handled && UNHANDLED.fetch_add(1, Ordering::Relaxed) < 8 {
         serial_println!("[irq] unhandled vector {:#x}", vector);
     }

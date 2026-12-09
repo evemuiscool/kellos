@@ -4,6 +4,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    build_kernel_c(&root);
     let user = root.join("user");
     for p in ["build.sh", "c", "rust-hello/src", "rust-hello/Cargo.toml"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
@@ -85,4 +86,63 @@ fn main() {
     out += "];\n";
     out += &format!("/// BusyBox applets: each becomes /bin/<name> unless rust-os has its own program.\npub static BUSYBOX_APPLETS: &[&str] = &[{}];\n", applet_list);
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("programs.rs"), out).unwrap();
+}
+
+/// Kernel C (csrc/, see csrc/README.md): every .c in csrc/{lib,drivers,tests} plus the
+/// prebuilt objects in `RUSTOS_KC_OBJECTS` (space-separated paths, e.g. NVIDIA's
+/// nv-kernel.o) go into libkc.a, linked in whole (init calls are found by section, so
+/// nothing may be dropped for being unreferenced; unused functions are still removed
+/// by --gc-sections). Flags match what Linux and NVIDIA build kernel objects with.
+fn build_kernel_c(root: &std::path::Path) {
+    let csrc = root.join("csrc");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("kc");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&out).unwrap();
+    println!("cargo:rerun-if-changed={}", csrc.display());
+    println!("cargo:rerun-if-env-changed=RUSTOS_KC_OBJECTS");
+    println!("cargo:rerun-if-env-changed=RUSTOS_KC_CFLAGS");
+
+    let gcc_include = Command::new("gcc").arg("-print-file-name=include").output().expect("gcc not found (needed for csrc/)");
+    let gcc_include = String::from_utf8(gcc_include.stdout).unwrap().trim().to_string();
+    let mut flags: Vec<String> = [
+        "-std=gnu11", "-O2", "-g", "-ffreestanding", "-nostdinc",
+        // Code model and ABI of the kernel: top 2 GiB, no red zone, no FPU/SIMD registers.
+        "-mcmodel=kernel", "-mno-red-zone", "-mgeneral-regs-only", "-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-80387",
+        "-fno-pic", "-fno-pie", "-fno-common", "-fno-strict-aliasing", "-fno-delete-null-pointer-checks",
+        "-fno-omit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fcf-protection=none",
+        "-fno-stack-clash-protection",
+        // Stack canaries against one global guard (the default is %fs:0x28, i.e. TLS).
+        "-fstack-protector-strong", "-mstack-protector-guard=global",
+        "-ffunction-sections", "-fdata-sections",
+        "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-sign-compare", "-Werror",
+    ].iter().map(|s| s.to_string()).collect();
+    flags.push(format!("-isystem{}", gcc_include));
+    flags.push(format!("-I{}", csrc.join("include").display()));
+    if let Ok(extra) = env::var("RUSTOS_KC_CFLAGS") { flags.extend(extra.split_whitespace().map(String::from)); }
+
+    let mut objs = Vec::new();
+    for dir in ["lib", "drivers", "tests"] {
+        let Ok(rd) = fs::read_dir(csrc.join(dir)) else { continue };
+        let mut srcs: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "c")).collect();
+        srcs.sort();
+        for src in srcs {
+            let obj = out.join(format!("{}-{}.o", dir, src.file_stem().unwrap().to_str().unwrap()));
+            let st = Command::new("gcc").args(&flags).arg("-c").arg(&src).arg("-o").arg(&obj).status().expect("gcc");
+            assert!(st.success(), "compiling {} failed", src.display());
+            objs.push(obj);
+        }
+    }
+    if let Ok(extra) = env::var("RUSTOS_KC_OBJECTS") {
+        for o in extra.split_whitespace() {
+            let p = PathBuf::from(o);
+            assert!(p.exists(), "RUSTOS_KC_OBJECTS: {} does not exist", o);
+            println!("cargo:rerun-if-changed={}", p.display());
+            objs.push(p);
+        }
+    }
+    let lib = out.join("libkc.a");
+    let st = Command::new("ar").arg("rcs").arg(&lib).args(&objs).status().expect("ar");
+    assert!(st.success(), "ar failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static:+whole-archive=kc");
 }
