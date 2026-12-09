@@ -31,11 +31,17 @@ typedef struct nv_sysmem {
 } nv_sysmem_t;
 
 /* Allocations that must sit below a device's DMA limit. 0: anywhere. Only GPUs have
- * one; RM also allocates for the control device and for no device at all. */
+ * one; RM also allocates for the control device and for no device at all. RM sets
+ * nv->force_dma32_alloc around allocations that must be 32-bit addressable
+ * (MEMDESC_FLAGS_ALLOC_32BIT_ADDRESSABLE) and clears it after, as Linux's GFP_DMA32. */
 static NvU64 nv_dma_limit(nv_state_t *nv) {
-    if (!nv || !nv->os_state || !nv_dev_of(nv)->pci_dev) return 0;
-    NvU64 mask = nv_dev_of(nv)->dma_dev.addressable_limit;
-    return mask == ~0ULL ? 0 : mask + 1;
+    NvU64 limit = 0;
+    if (nv && nv->os_state && nv_dev_of(nv)->pci_dev) {
+        NvU64 mask = nv_dev_of(nv)->dma_dev.addressable_limit;
+        if (mask != ~0ULL) limit = mask + 1;
+    }
+    if (nv && nv->force_dma32_alloc && (limit == 0 || limit > (1ULL << 32))) limit = 1ULL << 32;
+    return limit;
 }
 
 /* Free the chunks holding the first `allocated_pages` pages (each chunk whole). */

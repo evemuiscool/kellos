@@ -96,6 +96,24 @@ static int firmware_test(void) {
     return 0;
 }
 
+/* The legacy first megabyte, as RM's VBIOS emulator maps it: cached only, through the
+ * physical map, and unmapping it is a no-op. */
+static int low_meg_test(void) {
+    volatile u8 *bda = os_map_kernel_space(0x400, 0x100, NV_MEMORY_CACHED);
+    CHECK(301, bda == (volatile u8 *)phys_to_virt(0x400));
+    (void)bda[0];
+    os_unmap_kernel_space((void *)bda, 0x100);
+    void *rom = os_map_kernel_space(0xc0000, 0x40000, NV_MEMORY_CACHED);
+    CHECK(302, rom == phys_to_virt(0xc0000));
+    os_unmap_kernel_space(rom, 0x40000);
+    CHECK(303, os_map_kernel_space(0xa0000, 0x20000, NV_MEMORY_UNCACHED) == NULL);
+    /* Busy-waiting with interrupts let in returns with the caller's interrupt state. */
+    bool off = irqs_disabled();
+    os_delay_us(100);
+    CHECK(304, irqs_disabled() == off);
+    return 0;
+}
+
 int rk_nv_glue_selftest(void) {
     nv_state_t *ctl = nv_get_ctl_state();
     int rc;
@@ -105,6 +123,7 @@ int rk_nv_glue_selftest(void) {
     if ((rc = alloc_test(ctl, 1, PAGE_SIZE, NV_FALSE, NV_MEMORY_UNCACHED, 60))) return rc;
     if ((rc = queue_test())) return rc;
     if ((rc = firmware_test())) return rc;
+    if ((rc = low_meg_test())) return rc;
     printk(KERN_INFO "nv selftest: ok\n");
     return 0;
 }

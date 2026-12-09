@@ -364,6 +364,9 @@ void rk_ndelay(u64 ns);
 static inline void ndelay(unsigned long ns) { rk_ndelay(ns); }
 static inline void udelay(unsigned long us) { rk_ndelay((u64)us * 1000); }
 static inline void mdelay(unsigned long ms) { rk_ndelay((u64)ms * 1000000); }
+/* Busy-waits with interrupts let in when the context allows it (not atomic): for a
+ * driver polling for its own interrupt from a system call (which runs with them off). */
+void rk_ndelay_irqs_on(u64 ns);
 /* Sleeps. */
 void rk_msleep(unsigned int ms);
 void rk_usleep_range(unsigned long min_us, unsigned long max_us);

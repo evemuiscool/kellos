@@ -233,6 +233,24 @@ extern "C" fn rk_local_irq_restore(flags: u64) {
     if flags != 0 { x86_64::instructions::interrupts::enable(); }
 }
 
+/// Busy-wait `ns`, letting interrupts in meanwhile when nothing forbids it: not in an
+/// interrupt, softirq or under a spinlock (`in_atomic`). System calls run with
+/// interrupts off, so a driver polling for its own device's interrupt from one (NVIDIA's
+/// RM does, testing MSI delivery at init) would otherwise wait in vain when it runs on
+/// CPU 0, where device interrupts go. Kernel threads already run with them on; this
+/// gives a system call the same state for the length of the wait.
+#[no_mangle]
+extern "C" fn rk_ndelay_irqs_on(ns: u64) {
+    use x86_64::instructions::interrupts;
+    if crate::sync::percpu::in_atomic() || interrupts::are_enabled() {
+        crate::time::ndelay(ns);
+        return;
+    }
+    interrupts::enable();
+    crate::time::ndelay(ns);
+    interrupts::disable();
+}
+
 #[no_mangle]
 extern "C" fn irqs_disabled() -> bool { !x86_64::instructions::interrupts::are_enabled() }
 

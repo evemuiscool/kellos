@@ -213,7 +213,10 @@ NvU64 NV_API_CALL os_get_monotonic_tick_resolution_ns(void) { return NSEC_PER_US
 
 NV_STATUS NV_API_CALL os_delay_us(NvU32 us) {
     if (in_interrupt() && us > NV_MAX_ISR_DELAY_US) return NV_ERR_GENERIC;
-    udelay(us);
+    /* Interrupts on while waiting where Linux would have them on: RM polls for its own
+     * ISR's effects (osVerifySystemEnvironment's MSI test at init), and in a system
+     * call on CPU 0 the MSI could not arrive otherwise. */
+    rk_ndelay_irqs_on((u64)us * 1000);
     return NV_OK;
 }
 
@@ -221,7 +224,7 @@ NV_STATUS NV_API_CALL os_delay_us(NvU32 us) {
 NV_STATUS NV_API_CALL os_delay(NvU32 ms) {
     if (in_interrupt() && ms > NV_MAX_ISR_DELAY_MS) return NV_ERR_GENERIC;
     if (nv_may_sleep()) msleep(ms);
-    else mdelay(ms);
+    else rk_ndelay_irqs_on((u64)ms * 1000000);
     return NV_OK;
 }
 
@@ -331,7 +334,25 @@ NvU8 NV_API_CALL os_io_read_byte(NvU32 address) { return inb((u16)address); }
 NvU16 NV_API_CALL os_io_read_word(NvU32 address) { return inw((u16)address); }
 NvU32 NV_API_CALL os_io_read_dword(NvU32 address) { return inl((u16)address); }
 
+/* The legacy first megabyte (interrupt vectors, BIOS data area, VGA hole, option and
+ * system ROMs): RM's VBIOS emulator maps it, cached, when the GPU is the boot display
+ * (vbioscall.c). Linux hands out its direct mapping for the ISA range instead of an
+ * ioremap; so do we, since our ioremap refuses the RAM in there. */
+#define NV_LOW_MEG (1ULL << 20)
+
+static bool nv_is_low_meg_mapping(const void *addr) {
+    const u8 *base = phys_to_virt(0);
+    return (const u8 *)addr >= base && (const u8 *)addr < base + NV_LOW_MEG;
+}
+
 void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode) {
+    if (start + size_bytes <= NV_LOW_MEG && size_bytes != 0) {
+        if (mode != NV_MEMORY_CACHED) {
+            nv_printf(NV_DBG_ERRORS, "NVRM: os_map_kernel_space: won't map address 0x%llx UC!\n", start);
+            return NULL;
+        }
+        return phys_to_virt(start);
+    }
     if (!nv_may_sleep()) {
         nv_printf(NV_DBG_ERRORS, "NVRM: os_map_kernel_space: can't map 0x%llx, invalid context!\n", start);
         return NULL;
@@ -347,7 +368,10 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode)
     }
 }
 
-void NV_API_CALL os_unmap_kernel_space(void *addr, NvU64 size_bytes) { iounmap(addr); }
+void NV_API_CALL os_unmap_kernel_space(void *addr, NvU64 size_bytes) {
+    if (nv_is_low_meg_mapping(addr)) return;
+    iounmap(addr);
+}
 
 /* x86 caches are coherent with PCIe DMA: nothing to flush (as Linux on x86). */
 NV_STATUS NV_API_CALL os_flush_cpu_cache_all(void) { return NV_ERR_NOT_SUPPORTED; }
