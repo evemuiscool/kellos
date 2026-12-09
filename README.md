@@ -53,7 +53,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Kernel log ring: `/proc/kmsg`, `/dev/kmsg`, `dmesg` (syslog(2)) ✅
 - Symlinks ❌
 - Hard links on ext2 ✅
-- ext4 / FAT ❌
+- ext3 and ext4, read-only (`mount -t ext4`): extent trees, 64-bit block numbers, `flex_bg`, `meta_bg`, inline data, htree directories (read linearly), huge files, nanosecond timestamps, superblock checksum; a journal needing recovery is replayed into memory, never onto the disk ✅
+- ext3/ext4 writing, encrypted files, external journals ❌
+- FAT ❌
 
 ## Devices
 
@@ -136,8 +138,10 @@ sudo dd if=target/usb/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progre
 
 On real hardware the machine's own disks are only ever read: writes to AHCI/ATA/NVMe
 disks are refused in the block layer unless the kernel is built with
-`cargo build --features real-disk-writes`, and ext2 is only mounted from the ramdisk or a
-GPT partition named exactly `RUSTOS` (read-only, like its disk). Test-boot the image in
+`cargo build --features real-disk-writes`, and `/disk` is only mounted from the ramdisk or
+a GPT partition named exactly `RUSTOS` (read-only, like its disk). The machine's other
+Linux partitions can be looked at by hand, read-only: `mount -t ext4 /dev/nvme0n1-part2 /mnt`
+(an unclean journal is replayed in memory only). Test-boot the image in
 QEMU as a USB stick: `RUSTOS_DISK=none RUSTOS_USB=1 RUSTOS_QEMU_EXTRA="-drive if=none,id=stick,format=raw,snapshot=on,file=target/usb/rust-os-usb.img -device usb-storage,bus=xhci.0,drive=stick" cargo run`.
 
 Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `tools/runner.sh`):
@@ -149,6 +153,7 @@ instead of q35), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
 `ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`),
-`igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC).
+`igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
+filesystems from `tools/mkexttest.sh`, one with a journal to replay).
 
 `cargo run` forwards host `localhost:8080` to guest port 80 and `localhost:2323` to guest port 23.

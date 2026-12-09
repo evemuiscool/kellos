@@ -62,7 +62,7 @@ enforced: everyone is root.
 | 76, 77, 285 | truncate, ftruncate, fallocate | fallocate: mode 0 only (extends the file) |
 | 74, 75, 162, 306 | fsync, fdatasync, sync, syncfs | write back the page cache and filesystem metadata |
 | 137, 138 | statfs, fstatfs | |
-| 165, 166 | mount, umount2 | types `ext2`, `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
+| 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
 | 22, 293 | pipe, pipe2 | |
 | 40 | sendfile | |
 | 16 | ioctl | tty: `TCGETS TCSETS[WF] TIOCGWINSZ TIOCSWINSZ TIOCGPGRP TIOCSPGRP FIONREAD TCFLSH ...`; any fd: `FIONBIO FIOCLEX FIONCLEX` |
@@ -76,7 +76,7 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 
 | # | Name | Notes |
 |---|------|-------|
-| 9 | mmap | anonymous and file, `MAP_PRIVATE`/`MAP_SHARED`/`MAP_SHARED_VALIDATE`, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `MAP_POPULATE`, `MAP_NORESERVE`, `MAP_GROWSDOWN`, `MAP_STACK`, `MAP_32BIT` (ignored), hint addresses. Files: regular files (ext2, tmpfs), `/dev/zero`, `/dev/mem` (non-RAM, read-only on real hardware), `/dev/fb0` (write-combining). Shared dirty pages are written back by `msync`, `fsync`, `munmap`, exit and the flusher |
+| 9 | mmap | anonymous and file, `MAP_PRIVATE`/`MAP_SHARED`/`MAP_SHARED_VALIDATE`, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `MAP_POPULATE`, `MAP_NORESERVE`, `MAP_GROWSDOWN`, `MAP_STACK`, `MAP_32BIT` (ignored), hint addresses. Files: regular files (ext2, ext3/ext4, tmpfs), `/dev/zero`, `/dev/mem` (non-RAM, read-only on real hardware), `/dev/fb0` (write-combining). Shared dirty pages are written back by `msync`, `fsync`, `munmap`, exit and the flusher |
 | 10 | mprotect | enforced; `PROT_NONE`, `PROT_GROWSDOWN`; `EACCES` past the file's open mode |
 | 11 | munmap | splits VMAs |
 | 12 | brk | the heap is a VMA (`[heap]`) |

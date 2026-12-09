@@ -6,8 +6,9 @@
 #                            partition 2 "OTHER" (ext2 too: must NOT be mounted)
 #   target/test-nvme.img     32 MiB of zeros, NVMe scratch disk (512-byte sectors)
 #   target/test-nvme4k.img   16 MiB of zeros, NVMe scratch namespace (4 KiB sectors)
+#   target/test-ext.img      130 MiB GPT disk of ext3/ext4 filesystems (tools/mkexttest.sh)
 #
-# The first two are made once; the scratch disks are recreated on every call.
+# The first three are made once (test-ext.img again when its script changes); the scratch disks are recreated on every call.
 #   tools/mktestdisks.sh [target-dir]
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
@@ -43,6 +44,11 @@ GPT
     dd if="$tmp/p$p.img" of="$img" bs=512 seek="$start" conv=notrunc status=none
   done
   mv "$img" "$T/test-gpt.img"
+fi
+
+if [ ! -s "$T/test-ext.img" ] || [ "$(dirname "$0")/mkexttest.sh" -nt "$T/test-ext.img" ]; then
+  "$(dirname "$0")/mkexttest.sh" "$tmp/ext.img"
+  mv "$tmp/ext.img" "$T/test-ext.img"
 fi
 
 rm -f "$T/test-nvme.img" "$T/test-nvme4k.img"

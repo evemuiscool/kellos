@@ -21,7 +21,8 @@
 # exit code into pass/fail. Part B tests by name: nvme* (NVMe scratch disks + a GPT
 # disk), ramdisk* (bootloader ramdisk), xhci* (xHCI, USB keyboards, a hub, and key
 # presses injected over QMP), igb* (82576 instead of e1000), nohw* (no PS/2, PIT,
-# HPET, VGA or NIC), fsck* (256 MiB of RAM and, instead of the test disk, a fresh
+# HPET, VGA or NIC), ext4* (target/test-ext.img, ext3/ext4 partitions, as a third
+# AHCI disk, snapshot), fsck* (256 MiB of RAM and, instead of the test disk, a fresh
 # writable scratch ext2 image, target/test-fsck.img, checked with the host's
 # `e2fsck -fn` after QEMU exits: fsck_clean* fails unless it is clean, fsck_crash*
 # only saves the report to target/fsck_crash.log).
@@ -129,6 +130,7 @@ if $test_mode; then
           -device usb-kbd,id=kbd1,bus=xhci.0,port=2.1,display=vga1
           -qmp "unix:$qmp,server=on,wait=off") ;;
     igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
+    ext4*) q+=(-drive "file=$ROOT/target/test-ext.img,format=raw,if=ide,index=2,snapshot=on") ;;
     nohw*)
       # No 8042, PIT or HPET (q35 options), no VGA, no NIC: boot must carry on. Under
       # SeaBIOS the VGA stays: bootloader 0.11's BIOS stage needs VBE to set a video mode
