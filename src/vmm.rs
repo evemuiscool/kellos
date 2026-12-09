@@ -39,6 +39,8 @@ enum Alloc {
     Ram(Vec<u64>),
     /// ioremap: physical start, cache type, page size used.
     Io { phys: u64, cache: CacheType, page: u64 },
+    /// vmap: frames someone else owns, mapped in order (not freed on unmap).
+    Mapped(Vec<u64>),
 }
 
 impl VaSpace {
@@ -145,6 +147,37 @@ pub fn vfree(ptr: *mut u8) {
     })
 }
 
+/// Map RAM frames that someone else owns (`frames`, page addresses, in order) at
+/// consecutive kernel addresses, with cache type `cache` (Linux's vmap). Undo with
+/// `vunmap`, which leaves the frames alone. A non-WB type should match the frames'
+/// physical-map alias (`set_physmap_cache`), or the CPU sees one page two ways.
+pub fn vmap(frames: &[u64], cache: CacheType) -> Option<u64> {
+    if frames.is_empty() { return None; }
+    let n = frames.len() as u64;
+    let flags = RAM_FLAGS | cache.effective().pte_bits(false);
+    with_region(&VMALLOC, memory::VMALLOC_SLOT, |r| {
+        let va = r.va.alloc(n * PAGE, PAGE)?;
+        for (i, &p) in frames.iter().enumerate() {
+            if r.tables.map_4k(va + i as u64 * PAGE, p & !(PAGE - 1), flags).is_err() {
+                for j in 0..i { r.tables.unmap(va + j as u64 * PAGE); }
+                r.va.release(va, n * PAGE);
+                return None;
+            }
+        }
+        r.va.used.insert(va, (n * PAGE, Alloc::Mapped(frames.to_vec())));
+        Some(va)
+    })
+}
+
+/// Undo `vmap`. `virt` is what vmap returned.
+pub fn vunmap(virt: u64) {
+    with_region(&VMALLOC, memory::VMALLOC_SLOT, |r| {
+        let Some((len, Alloc::Mapped(_))) = r.va.used.remove(&virt) else { panic!("vunmap of {:#x}: not a vmap address", virt) };
+        for off in (0..len).step_by(PAGE as usize) { r.tables.unmap(virt + off); }
+        r.va.release(virt, len);
+    })
+}
+
 /// Is `va` inside the vmalloc region?
 pub fn is_vmalloc(va: u64) -> bool {
     let b = memory::slot_base(memory::VMALLOC_SLOT);
@@ -183,12 +216,18 @@ pub fn ioremap(phys: u64, size: u64, cache: CacheType) -> Result<u64, &'static s
     let end = phys.checked_add(size).ok_or("range overflows")?.next_multiple_of(PAGE);
     if end > max_phys() { return Err("physical address beyond the CPU's address width"); }
     if frame::overlaps_ram(start, end) { return Err("ioremap of RAM"); }
-    let cache = cache.effective();
+    let mut cache = cache.effective();
     with_region(&IOREMAP, memory::IOREMAP_SLOT, |r| {
         for (_, (len, a)) in r.va.used.iter() {
             if let Alloc::Io { phys: p, cache: c, .. } = a {
                 let (ps, pe) = (*p & !(PAGE - 1), (*p & !(PAGE - 1)) + len);
-                if ps < end && start < pe && *c != cache { return Err("range already mapped with another cache type"); }
+                if ps < end && start < pe && *c != cache {
+                    // As Linux's memtype reservation: a UC- request takes on the
+                    // type already there (e.g. a GPU driver mapping its BAR UC-
+                    // where the boot framebuffer is mapped WC).
+                    if cache != CacheType::UncachedMinus { return Err("range already mapped with another cache type"); }
+                    cache = *c;
+                }
             }
         }
         const HUGE: u64 = 2 << 20;
@@ -268,4 +307,70 @@ fn uncache_physmap_alias(start: u64, end: u64) {
         }
         pa = base + page;
     }
+}
+
+// ---------------- RAM cache attributes (set_memory_uc/wc/wb) ----------------
+
+/// Give the physical-map alias of RAM `[phys, phys + pages * 4 KiB)` cache type
+/// `cache` (Linux's set_memory_uc/set_memory_wc/set_memory_wb on the linear map), for
+/// RAM a device reads or writes without snooping: then no WB alias may let the CPU
+/// cache it. Huge pages of the physical map in the way are split into 4 KiB pages
+/// first (and stay split). Switching away from WB writes back and evicts the lines.
+///
+/// The frames must belong to the caller; it switches them back to WB before freeing.
+pub fn set_physmap_cache(phys: u64, pages: u64, cache: CacheType) -> Result<(), &'static str> {
+    if phys % PAGE != 0 { return Err("unaligned"); }
+    let cache = cache.effective();
+    let off = memory::phys_offset();
+    with_region(&IOREMAP, memory::IOREMAP_SLOT, |_| {
+        for i in 0..pages {
+            let va = off + phys + i * PAGE;
+            loop {
+                let (entry, level) = memory::kernel_leaf_entry(va).ok_or("not in the physical map")?;
+                if level == 1 {
+                    let e = unsafe { &mut *entry };
+                    *e = (*e & !(pte::PWT | pte::PCD | pte::PAT_4K)) | cache.pte_bits(false);
+                    break;
+                }
+                split_huge(entry, level)?;
+            }
+        }
+        crate::tlb::flush_kernel(off + phys, pages);
+        Ok(())
+    })?;
+    if cache != CacheType::WriteBack {
+        // Lines cached through the old WB mapping: write back and drop them.
+        let mut a = off + phys;
+        while a < off + phys + pages * PAGE {
+            unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+            a += 64;
+        }
+        unsafe { core::arch::x86_64::_mm_mfence() };
+    }
+    Ok(())
+}
+
+/// Replace the huge leaf `entry` (level 2: 2 MiB, level 3: 1 GiB) by a table of 512
+/// entries one level down that map the same memory with the same attributes.
+fn split_huge(entry: *mut u64, level: u32) -> Result<(), &'static str> {
+    let e = unsafe { *entry };
+    let size = 1u64 << (12 + 9 * (level - 1));
+    let child = size >> 9;
+    let base = e & pte::ADDR & !(size - 1);
+    let pat = e & pte::PAT_HUGE != 0;
+    let attrs = e & !(pte::ADDR | pte::HUGE | pte::PAT_HUGE);
+    let t = frame::alloc_frame().ok_or("out of memory for page tables")?.as_u64();
+    let table = unsafe { &mut *((memory::phys_offset() + t) as *mut [u64; 512]) };
+    for (i, slot) in table.iter_mut().enumerate() {
+        let pa = base + i as u64 * child;
+        *slot = if level == 2 {
+            pa | attrs | if pat { pte::PAT_4K } else { 0 }
+        } else {
+            pa | attrs | pte::HUGE | if pat { pte::PAT_HUGE } else { 0 }
+        };
+    }
+    // Same translations before and after: other CPUs may use either meanwhile.
+    unsafe { *entry = t | pte::PRESENT | pte::WRITABLE };
+    crate::tlb::flush_kernel_all();
+    Ok(())
 }

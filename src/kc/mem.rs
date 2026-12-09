@@ -134,3 +134,53 @@ pub extern "C" fn rk_ioremap(phys: u64, size: usize, cache: u32) -> *mut c_void 
 pub extern "C" fn rk_iounmap(p: *const c_void) {
     if !p.is_null() { crate::vmm::iounmap(p as u64); }
 }
+
+// ---------------- page mappings and cache attributes ----------------
+
+/// Map `n` RAM pages at the physical addresses in `phys` (page aligned, owned by the
+/// caller) at consecutive kernel addresses with cache type `cache` (RK_CACHE_*).
+/// Linux's vmap(pages, n, VM_MAP, prot). NULL on failure.
+#[no_mangle]
+pub unsafe extern "C" fn rk_vmap(phys: *const u64, n: usize, cache: u32) -> *mut c_void {
+    let Some(ct) = cache_type(cache) else { return core::ptr::null_mut() };
+    if phys.is_null() || n == 0 { return core::ptr::null_mut(); }
+    let frames = core::slice::from_raw_parts(phys, n);
+    match crate::vmm::vmap(frames, ct) {
+        Some(va) => va as *mut c_void,
+        None => core::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vunmap(p: *const c_void) {
+    if !p.is_null() { crate::vmm::vunmap(p as u64 & !0xfff); }
+}
+
+/// Linux's set_memory_uc/wc/wb, by physical address: the cache type of the
+/// physical-map alias of `pages` RAM pages at `phys`. 0 or -EINVAL.
+#[no_mangle]
+pub extern "C" fn rk_set_memory_cache(phys: u64, pages: u64, cache: u32) -> i32 {
+    let Some(ct) = cache_type(cache) else { return -22 };
+    match crate::vmm::set_physmap_cache(phys, pages, ct) {
+        Ok(()) => 0,
+        Err(e) => { crate::serial_println!("[kc] set_memory_cache({:#x}, {} pages) failed: {}", phys, pages, e); -22 }
+    }
+}
+
+/// `pages` physically contiguous frames (up to 4 MiB) ending at or below `limit`
+/// (a device's DMA mask + 1; 0 = no limit). Returns the physical address or 0. Not
+/// zeroed. Free with rk_free_contig.
+#[no_mangle]
+pub extern "C" fn rk_alloc_contig(pages: u64, limit: u64) -> u64 {
+    let r = if limit == 0 || limit > 1 << 46 {
+        frame::alloc_contiguous(pages, Zone::Any)
+    } else {
+        frame::alloc_contiguous_below(pages, limit)
+    };
+    r.map(|p| p.as_u64()).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn rk_free_contig(phys: u64, pages: u64) {
+    if phys != 0 { frame::free_range(PhysAddr::new(phys), pages); }
+}

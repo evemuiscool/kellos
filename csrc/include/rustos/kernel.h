@@ -104,6 +104,42 @@ void free_pages(unsigned long addr, unsigned int order);
 static inline unsigned long get_zeroed_page(gfp_t flags) { return __get_free_pages(flags | __GFP_ZERO, 0); }
 static inline unsigned long __get_free_page(gfp_t flags) { return __get_free_pages(flags, 0); }
 static inline void free_page(unsigned long addr) { free_pages(addr, 0); }
+
+/* Physically contiguous pages (up to 4 MiB) ending at or below `limit` (DMA mask + 1;
+ * 0 = anywhere). Physical address or 0; not zeroed. */
+u64 rk_alloc_contig(u64 pages, u64 limit);
+void rk_free_contig(u64 phys, u64 pages);
+
+/* Linux's vmap: `n` RAM pages (physical addresses, caller-owned) at consecutive kernel
+ * addresses, cache type RK_CACHE_* (rustos/io.h). vunmap leaves the pages alone. */
+void *rk_vmap(const u64 *phys, size_t n, unsigned int cache);
+void vunmap(const void *addr);
+
+/* Linux's set_memory_uc/wc/wb by physical address: the cache type of the kernel's
+ * physical-map alias of RAM pages a device accesses without snooping. Put them back
+ * to WB before freeing. 0 or -EINVAL. */
+int rk_set_memory_cache(u64 phys, u64 pages, unsigned int cache);
+
+/* Linux's request_firmware: `name` relative to the firmware directory
+ * (/lib/firmware, then /disk/lib/firmware). Sleeps. */
+struct firmware { size_t size; const u8 *data; };
+int rk_request_firmware(const char *name, u8 **data, size_t *size);
+static inline int request_firmware(const struct firmware **fw, const char *name, void *device) {
+    (void)device;
+    struct firmware *f = (struct firmware *)rk_kmalloc(sizeof *f, 0);
+    if (!f) return -ENOMEM;
+    u8 *data;
+    int rc = rk_request_firmware(name, &data, &f->size);
+    if (rc) { kfree(f); *fw = NULL; return rc; }
+    f->data = data;
+    *fw = f;
+    return 0;
+}
+static inline void release_firmware(const struct firmware *fw) {
+    if (!fw) return;
+    vfree(fw->data);
+    kfree((void *)fw);
+}
 static inline unsigned int get_order(unsigned long size) {
     return size <= PAGE_SIZE ? 0 : 64 - __builtin_clzl((size - 1) >> PAGE_SHIFT);
 }

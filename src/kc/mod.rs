@@ -20,6 +20,7 @@ use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub mod chrdev;
+pub mod firmware;
 pub mod mem;
 pub mod pci;
 pub mod sync;
