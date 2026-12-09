@@ -18,7 +18,7 @@
 //!    API; RXDCTL/TXDCTL enabled and polled until they report enabled.
 //! 5. MSI-X: vector 0 for RX/TX queue 0 (IVAR0), vector 1 for other causes (IVAR_MISC),
 //!    auto-cleared (EIAC); INTx if the device has no MSI-X.
-use super::NetDevice;
+use crate::net::NetDevice;
 use crate::dma::{dma_alloc_coherent, DmaDevice};
 use crate::pci::{self, Device};
 use crate::serial_println;
@@ -122,7 +122,7 @@ fn reg(r: u64) -> *mut u32 { (MMIO.load(Ordering::Relaxed) + r) as *mut u32 }
 
 /// MSI-X vector 0: queue 0 received or sent something. EICR auto-clears (EIAC); the
 /// stack polls the rings, the interrupt only wakes the CPU.
-fn queue_irq() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); super::irq_wake(); crate::interrupts::IRQ_NONE }
+fn queue_irq() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); crate::net::irq_wake(); crate::interrupts::IRQ_NONE }
 
 /// MSI-X vector 1 (other causes) or the INTx line: reading ICR acknowledges it.
 fn other_irq() -> u8 {
@@ -130,7 +130,7 @@ fn other_irq() -> u8 {
     if MMIO.load(Ordering::Relaxed) == 0 { return 0; }
     let icr = unsafe { read_volatile(reg(ICR)) };
     if icr & ICR_LSC != 0 { LINK_CHANGED.store(true, Ordering::Relaxed); }
-    super::irq_wake();
+    crate::net::irq_wake();
     crate::interrupts::IRQ_NONE
 }
 
@@ -241,7 +241,7 @@ impl Igb {
         nic.w(TCTL, TCTL_EN | TCTL_PSP | TCTL_RTLC | 0x0F << 4);
 
         MMIO.store(mmio, Ordering::Relaxed);
-        super::RX_DD.store(nic.rx_ring + 8, Ordering::Relaxed);
+        crate::net::RX_DD.store(nic.rx_ring + 8, Ordering::Relaxed);
 
         // 5. Interrupts.
         nic.irq = nic.setup_irqs();
@@ -414,7 +414,7 @@ impl NetDevice for Igb {
             }
             let done = self.rx_next;
             self.rx_next = (self.rx_next + 1) % RING;
-            super::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 8, Ordering::Relaxed);
+            crate::net::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 8, Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::SeqCst);
             self.w(RDT0, done as u32);
             if frame.is_some() { return frame; }

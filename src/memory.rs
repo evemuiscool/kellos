@@ -55,7 +55,7 @@
 //! Consequences: code holding 2 or 3 may use the heap (`Vec`, `BTreeMap`); the heap
 //! never allocates from itself or touches vmalloc/ioremap while growing; the frame
 //! allocator's metadata lives outside the heap. Driver and DMA code (`dma.rs`,
-//! `ata.rs`, `net/`) sits above all of these: `dma_map_user_sg` takes `MEMORY` (to break
+//! `drivers/`, `net/`) sits above all of these: `dma_map_user_sg` takes `MEMORY` (to break
 //! COW), `dma_alloc_coherent` only the frame allocator.
 use crate::sync::SpinLock;
 use x86_64::registers::control::Cr3;

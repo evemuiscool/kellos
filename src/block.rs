@@ -204,9 +204,9 @@ pub fn probe() {
     static DONE: spin::Once<()> = spin::Once::new();
     DONE.call_once(|| {
         crate::ramdisk::probe();
-        crate::ahci::probe();
-        crate::nvme::probe();
-        match crate::ata::Ata::primary_slave() {
+        crate::drivers::block::ahci::probe();
+        crate::drivers::block::nvme::probe();
+        match crate::drivers::block::ata::Ata::primary_slave() {
             Some(d) => { register(Arc::new(d)); }
             None => crate::hw::skipped("ata", "no legacy IDE controller/disk at 0x1F0"),
         }

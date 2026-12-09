@@ -15,7 +15,8 @@ use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::block::{self, BlockDevice, DiskKind, SIMULATE_BARE_METAL};
 use rust_os::ext2::{self, MountSource};
-use rust_os::{entry_point, frame, nvme, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
+use rust_os::drivers::block::nvme;
+use rust_os::{entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 

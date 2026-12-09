@@ -30,7 +30,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     keyboard::init(); // scancode queue, before any keyboard can deliver
-    println!("usb: {}", rust_os::usb::init());
+    println!("usb: {}", rust_os::drivers::usb::init());
     match rust_os::ext2::init() {
         Ok(desc) => println!("/disk: {}", desc),
         Err(e) => println!("/disk: not mounted ({})", e),
@@ -54,7 +54,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().set_color(Color::White, Color::Black));
     statusbar::start();
     if net_up { rust_os::net::start_background(); }
-    rust_os::usb::start_background();
+    rust_os::drivers::usb::start_background();
     init_supervisor() // pid 0 from here on
 }
 

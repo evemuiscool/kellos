@@ -111,7 +111,7 @@ pub(crate) fn ctrl_signal_byte(scancode: u8) -> Option<u8> {
 }
 
 /// One scancode-set-1 byte from any keyboard: the PS/2 interrupt, or a USB HID report
-/// translated by usb/hid.rs. Interrupt context: queue it for the tasklet. Returns the
+/// translated by drivers/usb/hid.rs. Interrupt context: queue it for the tasklet. Returns the
 /// interrupt action.
 pub fn feed_scancode(sc: u8) -> u8 {
     if !RAW.lock().push(sc) { crate::serial_println!("WARNING: scancode queue full; dropping input"); }

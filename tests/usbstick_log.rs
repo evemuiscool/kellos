@@ -1,4 +1,4 @@
-//! USB mass storage and the kernel log on the boot stick (src/usb/xhci/storage.rs,
+//! USB mass storage and the kernel log on the boot stick (src/drivers/usb/xhci/storage.rs,
 //! src/logdisk.rs). QEMU's usb-storage on an xHCI controller, backed by
 //! target/test-usbstick.img (tools/mktestdisks.sh): partition 1 "OTHER" filled with
 //! 0xA5, 2 the log partition, 3 a "RUSTOS-LOG" with the wrong type GUID. After QEMU
@@ -18,7 +18,8 @@ use alloc::vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::block::{self, BlockDevice, BlockDriver, DiskKind, SECTOR};
-use rust_os::{entry_point, logdisk, serial_println, usb, BootInfo, BOOTLOADER_CONFIG};
+use rust_os::drivers::usb;
+use rust_os::{entry_point, logdisk, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 

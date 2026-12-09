@@ -11,12 +11,11 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 pub mod acpi;
-pub mod ahci;
 pub mod allocator;
-pub mod ata;
 pub mod block;
 pub mod boot;
 pub mod dma;
+pub mod drivers;
 pub mod elf;
 pub mod ext2;
 pub mod fbcon;
@@ -40,13 +39,11 @@ pub mod mm;
 pub mod fbdev;
 pub mod msi;
 pub mod net;
-pub mod nvme;
 pub mod page;
 pub mod pat;
 pub mod pci;
 pub mod pipe;
 pub mod process;
-pub mod ps2;
 pub mod ramdisk;
 pub mod programs;
 pub mod serial;
@@ -59,7 +56,6 @@ pub mod task;
 pub mod time;
 pub mod tlb;
 pub mod tty;
-pub mod usb;
 pub mod vga;
 pub mod vfs;
 pub mod vmm;
@@ -168,8 +164,8 @@ pub fn init_platform(rsdp: Option<u64>) {
     check_vga();
     // USB controllers belong to the firmware until we ask for them; on many boards its
     // SMM code also fakes a PS/2 keyboard until then. So: handoff first, then PS/2.
-    usb::handoff_all();
-    ps2::init();
+    drivers::usb::handoff_all();
+    drivers::input::ps2::init();
 }
 
 /// The console fell back to VGA text mode: drop it if the FADT says there is no VGA.

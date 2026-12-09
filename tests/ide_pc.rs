@@ -35,7 +35,7 @@ fn scattered_vmalloc(pages: usize) -> *mut u8 {
 
 #[test_case]
 fn ide_dma_matches_pio() {
-    use rust_os::ata::{self, Ata};
+    use rust_os::drivers::block::ata::{self, Ata};
     let dma_disk = Ata::primary_slave().expect("no IDE disk");
     assert!(dma_disk.dma_enabled(), "PIIX bus-master DMA not found");
     let mut pio_disk = Ata::primary_slave().unwrap();
@@ -78,7 +78,7 @@ fn ide_dma_matches_pio() {
 
 #[test_case]
 fn ide_dma_into_odd_buffers_falls_back_to_pio() {
-    use rust_os::ata::Ata;
+    use rust_os::drivers::block::ata::Ata;
     let d = Ata::primary_slave().unwrap();
     let mut pio = Ata::primary_slave().unwrap();
     pio.disable_dma();

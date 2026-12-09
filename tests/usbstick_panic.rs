@@ -8,7 +8,8 @@
 extern crate alloc;
 
 use core::panic::PanicInfo;
-use rust_os::{exit_qemu, logdisk, serial_print, serial_println, usb, QemuExitCode};
+use rust_os::drivers::usb;
+use rust_os::{exit_qemu, logdisk, serial_print, serial_println, QemuExitCode};
 
 rust_os::entry_point!(main, config = &rust_os::BOOTLOADER_CONFIG);
 

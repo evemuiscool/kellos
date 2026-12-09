@@ -148,13 +148,13 @@ impl E1000 {
         nic.w(TIPG, 0x0060_200A);
 
         MMIO.store(nic.mmio, Ordering::Relaxed);
-        super::RX_DD.store(nic.rx_ring + 12, Ordering::Relaxed);
+        crate::net::RX_DD.store(nic.rx_ring + 12, Ordering::Relaxed);
         nic.w(IMS, 1 << 7 | 1 << 4 | 1 << 6 | 1 << 2); // RXT0 | RXDMT0 | RXO | LSC
         let _ = nic.r(ICR);
         // Reading ICR acknowledges the card (deasserting its level-triggered line).
         // Packets are processed by the stack's `poll`; the interrupt's job is to wake
         // the CPU from `hlt` so a process blocked on a socket gets scheduled promptly.
-        fn nic_irq() -> u8 { ack_irq(); super::irq_wake(); crate::interrupts::IRQ_NONE }
+        fn nic_irq() -> u8 { ack_irq(); crate::net::irq_wake(); crate::interrupts::IRQ_NONE }
         if nic.irq != 0 && nic.irq != 0xFF {
             use crate::interrupts::{request_irq, IrqSource};
             if let Err(e) = request_irq(IrqSource::PciIntx(nic.irq), nic_irq) { crate::serial_println!("[e1000] irq {}: {}", nic.irq, e); }
@@ -163,7 +163,7 @@ impl E1000 {
     }
 }
 
-impl super::NetDevice for E1000 {
+impl crate::net::NetDevice for E1000 {
     fn name(&self) -> alloc::string::String { "e1000".into() }
     fn mac(&self) -> [u8; 6] { self.mac }
     fn irq_desc(&self) -> alloc::string::String { alloc::format!("INTx line {}", self.irq) }
@@ -188,7 +188,7 @@ impl super::NetDevice for E1000 {
             unsafe { write_volatile((d + 12) as *mut u8, 0) };
             let done = self.rx_next;
             self.rx_next = (self.rx_next + 1) % RING;
-            super::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 12, Ordering::Relaxed);
+            crate::net::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 12, Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::SeqCst);
             self.w(RDT, done as u32); // hand the descriptor back to the card
             if frame.is_some() { return frame; }

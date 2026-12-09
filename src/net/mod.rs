@@ -13,8 +13,7 @@
 //! Packets are processed by whoever calls `poll()`: a kernel task every timer tick, and
 //! any process inside a socket system call.
 pub mod dhcp;
-pub mod e1000;
-pub mod igb;
+use crate::drivers::net::{e1000, igb};
 mod tcp;
 
 use crate::syscall::errno::*;

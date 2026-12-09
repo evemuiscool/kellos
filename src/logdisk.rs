@@ -133,7 +133,7 @@ pub fn flush() {
 pub fn panic_flush() {
     unsafe {
         if STATE.is_locked() { STATE.force_unlock(); }
-        crate::usb::force_unlock();
+        crate::drivers::usb::force_unlock();
     }
     let mut g = STATE.lock();
     let Some(st) = g.as_mut() else { return };

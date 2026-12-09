@@ -62,12 +62,12 @@ fn igb_comes_up_with_msix_and_a_dhcp_lease() {
 
 #[test_case]
 fn ping_dns_config_and_interrupts() {
-    let irqs = net::igb::IRQS.load(Ordering::Relaxed);
+    let irqs = rust_os::drivers::net::igb::IRQS.load(Ordering::Relaxed);
     let (st, out) = sh("ping -c 2 10.0.2.2\ncat /etc/resolv.conf\nexit\n");
     assert_eq!(st, 0, "{}", out);
     assert!(out.contains("2 packets received") || out.contains("2 received"), "{}", out);
     assert!(out.contains("nameserver 10.0.2.3"), "{}", out);
-    assert!(net::igb::IRQS.load(Ordering::Relaxed) > irqs, "no igb MSI-X interrupts");
+    assert!(rust_os::drivers::net::igb::IRQS.load(Ordering::Relaxed) > irqs, "no igb MSI-X interrupts");
 }
 
 #[test_case]

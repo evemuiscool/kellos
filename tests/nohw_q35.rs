@@ -19,7 +19,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     rust_os::block::probe();
-    let usb = rust_os::usb::init();
+    let usb = rust_os::drivers::usb::init();
     let net = rust_os::net::init();
     serial_println!("[test] usb: {}; net: {:?}; {}", usb, net.as_ref().err(), hw::summary());
     test_main();
@@ -34,7 +34,7 @@ fn missing_devices_are_skipped_and_logged() {
     for what in ["ps2", "pit", "nic", "xhci", "ata"] {
         assert!(hw::was_skipped(what), "{} not reported as skipped: {}", what, hw::summary());
     }
-    assert!(!rust_os::ps2::present());
+    assert!(!rust_os::drivers::input::ps2::present());
     let f = rust_os::acpi::get().unwrap().fadt.unwrap();
     assert!(!f.has_8042(), "QEMU's FADT drops the 8042 flag with i8042=off");
 }

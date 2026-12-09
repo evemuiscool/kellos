@@ -329,7 +329,7 @@ fn do_tick(now: u64) -> u8 {
     this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
     crate::process::tick();
     // USB key repeat: once, on CPU 0.
-    let keys = if percpu::cpu_id() == 0 { crate::usb::hid::tick(now) } else { IRQ_NONE };
+    let keys = if percpu::cpu_id() == 0 { crate::drivers::usb::hid::tick(now) } else { IRQ_NONE };
     // Timeslice: user code is preempted on the way out of this interrupt. Kernel code is
     // never preempted, so it never loses the CPU while holding a lock.
     IRQ_RESCHEDULE | IRQ_SIGNALS | keys
@@ -372,7 +372,7 @@ pub fn tick_stop() {
         }
         return;
     }
-    if percpu::cpu_id() == 0 && crate::usb::hid::repeat_active() { return; }
+    if percpu::cpu_id() == 0 && crate::drivers::usb::hid::repeat_active() { return; }
     this_cpu().tick_stopped.store(true, Ordering::Relaxed);
     program_next();
 }

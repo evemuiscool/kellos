@@ -12,7 +12,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::task::keyboard;
-use rust_os::usb::{self, hid, xhci};
+use rust_os::drivers::usb::{self, hid, xhci};
 use rust_os::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);

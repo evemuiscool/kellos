@@ -303,13 +303,13 @@ fn cpuinfo() -> Vec<u8> {
     s.into_bytes()
 }
 
-fn usb() -> Vec<u8> { crate::usb::describe().into_bytes() }
+fn usb() -> Vec<u8> { crate::drivers::usb::describe().into_bytes() }
 
 fn hardware() -> Vec<u8> {
     let mut s = String::new();
     for (what, why) in crate::hw::skipped_list() { s += &format!("skipped {}: {}\n", what, why); }
-    s += &format!("ps2 keyboard: {}\nusb: {}\ntsc: {} MHz ({})\n", if crate::ps2::present() { "yes" } else { "no" },
-        crate::usb::summary(), crate::time::tsc_mhz(), crate::time::tsc_source());
+    s += &format!("ps2 keyboard: {}\nusb: {}\ntsc: {} MHz ({})\n", if crate::drivers::input::ps2::present() { "yes" } else { "no" },
+        crate::drivers::usb::summary(), crate::time::tsc_mhz(), crate::time::tsc_source());
     s.into_bytes()
 }
 

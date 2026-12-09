@@ -26,6 +26,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - ELF executables, mapped from the page cache (shared between processes): static, PIE, and dynamically linked through their `PT_INTERP` dynamic linker ✅
 - Shared libraries: musl's `libc.so`/dynamic linker in `/lib`, `dlopen`; the host's glibc, libstdc++ and Debian binaries run too (`tools/install-glibc.sh`) ✅
 - `#!` scripts ✅
+- Drivers live in `src/drivers/<class>/` (Rust: `block`, `net`, `input`, `usb`) and `csrc/drivers/` (C); the subsystems they plug into (block layer, network stack, VFS) stay outside ✅
 - Freestanding C in the kernel (`csrc/`): Linux-style C API (printk, kmalloc, spinlocks/mutexes/wait queues, timers, work, kthreads, PCI drivers, MSI/MSI-X, DMA, char devices with ioctl/mmap/poll), stack protector, ABI layout checked at boot, prebuilt objects via `RUSTOS_KC_OBJECTS`; reference C driver for QEMU's edu device. See [csrc/README.md](csrc/README.md) ✅
 
 ## System calls and processes
@@ -82,7 +83,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - virtio-net ❌
 - CMOS real-time clock ✅
 - Framebuffer graphics: `/dev/fb0` (FBIOGET_*SCREENINFO, mmap write-combining), `KDSETMODE` hands the screen over ✅
-- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; user programs talk to it through `/dev/nvidiactl` (version check, RM clients, control calls); GPU bring-up and bare-metal testing are next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
+- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; on the 2080 Ti on bare metal the GPU comes up (GSP firmware boots, `nvctl` gets the GPU's name and memory size through `/dev/nvidia0`). User mappings of video and system memory are written, awaiting their bare-metal test; modesetting is next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
 - GPU acceleration ❌
 - Sound ❌
 

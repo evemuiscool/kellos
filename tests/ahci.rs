@@ -14,7 +14,8 @@ use alloc::vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rust_os::block::{self, BlockDevice, BlockDriver, DiskKind};
-use rust_os::{ahci, entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
+use rust_os::drivers::block::ahci;
+use rust_os::{entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
