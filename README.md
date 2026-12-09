@@ -9,13 +9,14 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 - UEFI boot (bootloader 0.11, OVMF in QEMU); legacy BIOS boot as a fallback ✅
 - Higher-half kernel (0xFFFF_FFFF_8000_0000), fixed PML4 slot map ✅
-- Paging and per-process address spaces ✅
+- Paging and per-process address spaces: VMAs (split/merge, gap finder), `/proc/<pid>/maps`, `smaps` ✅
 - Buddy physical frame allocator (4 KiB..4 MiB blocks, DMA32 zone), memory reclaimed on exit/exec/munmap/COW ✅
 - Kernel heap, grows on demand (own PML4 slot, up to 64 GiB) ✅
 - vmalloc / ioremap with guard pages; PAT (WB/WC/UC/UC-/WT) ✅
 - DMA API: coherent buffers, streaming maps, scatter-gather (no IOMMU yet) ✅
 - Copy-on-write fork ✅
-- Demand paging / swap ❌
+- Demand paging (zero-fill, file pages from the page cache with fault-around, stack growth) ✅
+- Swap ❌
 - Preemptive multitasking (100 Hz) ✅
 - Ring 3 user mode ✅
 - Multi-core (SMP) ❌
@@ -23,7 +24,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - MSI / MSI-X with an IDT vector allocator ✅
 - SMP (other CPUs not started yet) ❌
 - Threads (`clone(CLONE_VM)`, futex) ❌
-- ELF static executables ✅
+- ELF static executables, mapped from the page cache (shared between processes) ✅
 - Dynamic linking / shared libraries ❌
 - `#!` scripts ✅
 
@@ -37,16 +38,16 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Pipes ✅
 - poll / select ✅
 - epoll ❌
-- Anonymous mmap ✅
-- File-backed mmap ❌
-- Enforced mprotect ❌
+- Anonymous mmap, private and shared ✅
+- File-backed mmap: `MAP_PRIVATE` (copy-on-write) and `MAP_SHARED` (written back by msync/fsync/munmap/exit/flusher; `SIGBUS` past EOF) ✅
+- Enforced mprotect, mremap, madvise, mincore, msync ✅
 - Users and permissions (everyone is root) ❌
 
 ## Filesystems
 
 - In-memory root filesystem (`/bin`, `/etc`, `/tmp`) ✅
 - `/proc` (ps, meminfo, uptime, per-process info) ✅
-- `/dev` (null, zero, random, tty, `/dev/fd/N`) ✅
+- `/dev` (null, zero, random, tty, `/dev/fd/N`, `/dev/mem`, `/dev/fb0`) ✅
 - ext2 read/write at `/disk`: from the bootloader ramdisk, a GPT partition named `RUSTOS`, or (only under a hypervisor) a whole emulated disk ✅
 - GPT partition tables (CRC-checked, backup header), MBR fallback; `/proc/partitions` ✅
 - Kernel log ring: `/proc/kmsg`, `/dev/kmsg`, `dmesg` (syslog(2)) ✅
@@ -76,7 +77,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Missing PS/2, PIT, HPET, CMOS, VGA, ATA or NIC: logged as skipped (`/proc/hardware`), boot continues ✅
 - virtio-net ❌
 - CMOS real-time clock ✅
-- Framebuffer graphics (console only) ✅
+- Framebuffer graphics: `/dev/fb0` (FBIOGET_*SCREENINFO, mmap write-combining), `KDSETMODE` hands the screen over ✅
 - GPU acceleration ❌
 - Sound ❌
 

@@ -69,12 +69,24 @@ enforced: everyone is root.
 | 169 | reboot | `RESTART`, `POWER_OFF` (exits QEMU), `HALT`: all sync and unmount first |
 
 ## Memory
+Address spaces are a sorted map of VMAs (`src/mm`); pages are faulted in on first touch
+(anonymous zero-fill, file pages straight from the page cache, private copy-on-write).
+A bad access kills the process with `SIGSEGV` (`SEGV_MAPERR`/`SEGV_ACCERR`), a file page
+past EOF with `SIGBUS`; signal handlers are not run for faults.
+
 | # | Name | Notes |
 |---|------|-------|
-| 9 | mmap | `MAP_PRIVATE\|MAP_ANONYMOUS` only, `MAP_FIXED`; file mappings go to the file's `mmap` hook, which nothing implements yet (`ENODEV`) |
-| 10 | mprotect | accepted, not enforced |
-| 11 | munmap | |
-| 12 | brk | |
+| 9 | mmap | anonymous and file, `MAP_PRIVATE`/`MAP_SHARED`/`MAP_SHARED_VALIDATE`, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `MAP_POPULATE`, `MAP_NORESERVE`, `MAP_GROWSDOWN`, `MAP_STACK`, `MAP_32BIT` (ignored), hint addresses. Files: regular files (ext2, tmpfs), `/dev/zero`, `/dev/mem` (non-RAM, read-only on real hardware), `/dev/fb0` (write-combining). Shared dirty pages are written back by `msync`, `fsync`, `munmap`, exit and the flusher |
+| 10 | mprotect | enforced; `PROT_NONE`, `PROT_GROWSDOWN`; `EACCES` past the file's open mode |
+| 11 | munmap | splits VMAs |
+| 12 | brk | the heap is a VMA (`[heap]`) |
+| 25 | mremap | shrink, grow in place, `MREMAP_MAYMOVE`, `MREMAP_FIXED` |
+| 26 | msync | `MS_SYNC`, `MS_ASYNC`, `MS_INVALIDATE` (no-op) |
+| 27 | mincore | |
+| 28 | madvise | `DONTNEED`, `FREE`, `REMOVE`, `WILLNEED`, `DONTFORK`, `DOFORK`, `POPULATE_READ/WRITE`; hints accepted as no-ops |
+| 149, 150, 151, 152, 325 | mlock, munlock, mlockall, munlockall, mlock2 | populate the range; nothing is swapped, so no locking is needed |
+
+`/proc/<pid>/maps`, `smaps` and `statm` describe the address space; `/proc/meminfo` has `Mapped:`.
 
 ## Misc
 | # | Name | Notes |
