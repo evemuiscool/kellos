@@ -62,7 +62,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Framebuffer console (UEFI GOP / VESA, any pixel format, write-combining, Terminus font) with VT100/ANSI escape codes; VGA text mode fallback ✅
 - PS/2 keyboard (probed: FADT 8042 flag, controller self-test; skipped cleanly if absent) ✅
 - USB: xHCI (BIOS handoff, MSI-X/MSI/INTx), HID boot keyboards with key repeat, one level of USB 2 hubs; `/proc/usb` ✅
-- USB mass storage, mice, SuperSpeed hubs, hubs behind hubs ❌
+- USB mass storage (bulk-only transport, SCSI; sticks become `usb0`, `usb1`, ...) ✅
+- Kernel log on the boot stick (`RUSTOS-LOG` partition, last 8 boots, panics included; `tools/usblog.py`) ✅
+- USB mice, UAS, SuperSpeed hubs, hubs behind hubs ❌
 - PS/2 mouse ❌
 - Serial port (COM1) ✅
 - ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
@@ -129,14 +131,25 @@ cargo test                  # run the test suite, one QEMU per test binary
 tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/rust-os-usb.img
 ```
 
-`tools/mkusb.sh` builds a GPT disk image with one EFI system partition holding the
+`tools/mkusb.sh` builds a GPT disk image with an EFI system partition holding the
 bootloader, the kernel and a ramdisk (a copy of `disk.img`, 256 MiB) that becomes `/disk`
-on the machine. It only writes image files; copying it to a stick is up to you (this
+on the machine, and a 16 MiB `RUSTOS-LOG` partition for the kernel log. It only writes image files; copying it to a stick is up to you (this
 erases the stick, check the device name with `lsblk` first):
 
 ```sh
 sudo dd if=target/usb/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
 ```
+
+The kernel writes its log to the stick's `RUSTOS-LOG` partition as it boots (every second,
+and at a panic), one slot per boot, keeping the last 8. Plug the stick back into Linux and:
+
+```sh
+sudo tools/usblog.py              # newest boot (--list, --all, --boot N)
+```
+
+That partition is the only thing on the stick the kernel writes: on bare metal a USB disk
+is read-only like the internal ones, except for a partition with that name *and* our
+type GUID `20F8B975-F1C5-438A-8C6F-F1ED4FC691A0`.
 
 On real hardware the machine's own disks are only ever read: writes to AHCI/ATA/NVMe
 disks are refused in the block layer unless the kernel is built with
@@ -158,6 +171,7 @@ Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
 `ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`),
 `igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
-filesystems from `tools/mkexttest.sh`, one with a journal to replay).
+filesystems from `tools/mkexttest.sh`, one with a journal to replay), `usbstick*` (a USB
+stick with a log partition; the runner reads it back with `tools/usblog.py`).
 
 `cargo run` forwards host `localhost:8080` to guest port 80 and `localhost:2323` to guest port 23.

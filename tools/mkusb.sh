@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Build a bootable USB image for real hardware:
 #
-#   target/usb/rust-os-usb.img   GPT disk, one FAT EFI system partition holding
+#   target/usb/rust-os-usb.img   GPT disk: a FAT EFI system partition holding
 #                                \EFI\BOOT\BOOTX64.EFI (bootloader 0.11), the kernel and
-#                                the ramdisk (a copy of disk.img: /disk on the machine)
+#                                the ramdisk (a copy of disk.img: /disk on the machine),
+#                                and a 16 MiB RUSTOS-LOG partition the kernel writes its
+#                                log to (the last 8 boots; src/logdisk.rs). Read it back
+#                                on Linux with: sudo tools/usblog.py
 #
 #   tools/mkusb.sh [--netconsole IP:PORT] [--release]
 #
@@ -23,7 +26,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --netconsole) netconsole="$2"; shift 2 ;;
     --release) profile=release; cargo_flags+=(--release); shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "mkusb: unknown argument $1" >&2; exit 1 ;;
   esac
 done
@@ -57,9 +60,18 @@ ib="$ROOT/target/image-builder/release/image-builder"
     --target-dir "$ROOT/target/image-builder" )
 "$ib" "$kernel" --uefi "$out/rust-os-usb.img" --ramdisk "$out/ramdisk.img"
 rm -f "$out/netconsole.conf"
+
+# The log partition: grow the image, move the backup GPT to the new end, append it.
+# Type 20F8B975-... is ours (block::GUID_RUSTOS_LOG); the kernel writes nothing else.
+img="$out/rust-os-usb.img"
+truncate -s +17M "$img"
+sfdisk -q --relocate gpt-bak-std "$img"
+echo 'size=16MiB, type=20F8B975-F1C5-438A-8C6F-F1ED4FC691A0, name="RUSTOS-LOG"' | sfdisk -q --append "$img"
 echo
 echo "USB image: $out/rust-os-usb.img ($(du -h --apparent-size "$out/rust-os-usb.img" | cut -f1))"
 sfdisk -l "$out/rust-os-usb.img" 2>/dev/null | sed -n '/^Device/,$p'
 echo
 echo "Write it to a stick (check the device with lsblk first; this erases it):"
 echo "  sudo dd if=$out/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress"
+echo "After booting rust-os from it, plug it back in here and read the log with:"
+echo "  sudo tools/usblog.py            (newest boot; --list, --all, --boot N)"

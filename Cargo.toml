@@ -32,6 +32,11 @@ harness = false
 name = "kernel_c_canary"
 harness = false
 
+# A panic must still reach the USB stick's log partition.
+[[test]]
+name = "usbstick_panic"
+harness = false
+
 # Sleeping under a spinlock in C must panic.
 [[test]]
 name = "kernel_c_might_sleep"

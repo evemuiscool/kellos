@@ -15,6 +15,10 @@
 //! - `register` decides that flag; the driver's `write_sectors` is only reachable
 //!   through `BlockDevice::write`, which refuses before any driver code runs. (The
 //!   AHCI/NVMe drivers check a copy of the flag as well, as a second line of defence.)
+//! - A USB disk (`DiskKind::Usb`) is read-only the same way, with one exception: a GPT
+//!   partition named `RUSTOS-LOG` with our log type GUID (`GUID_RUSTOS_LOG`), which
+//!   tools/mkusb.sh puts on the boot stick for the kernel log (logdisk.rs). Its sectors
+//!   become the disk's *write window*; nothing outside it is ever written.
 //! - Partitions inherit their disk's flag and write through the disk's `BlockDevice`.
 //! - The RAM disk (`DiskKind::Ram`) is always writable: it is a copy in memory.
 //!
@@ -35,6 +39,8 @@ pub enum DiskKind {
     Ram,
     /// A GPT/MBR partition of another device.
     Partition,
+    /// A USB mass-storage device (a stick: maybe the one we booted from).
+    Usb,
 }
 
 /// What a disk driver provides. Only the block layer calls these.
@@ -54,6 +60,10 @@ pub trait BlockDriver: Send + Sync {
     fn label(&self) -> Option<String> { None }
     /// For partitions: the GPT partition name, exactly as stored.
     fn gpt_name(&self) -> Option<String> { None }
+    /// For partitions: the GPT partition type GUID (as stored).
+    fn gpt_type(&self) -> Option<[u8; 16]> { None }
+    /// Make written data durable (flush the device's write cache).
+    fn sync(&self) {}
 }
 
 /// A registered block device. Every read and write goes through here.
@@ -61,6 +71,9 @@ pub struct BlockDevice {
     drv: Arc<dyn BlockDriver>,
     read_only: bool,
     kind: DiskKind,
+    /// Sectors writable even though the device is read-only: (first, count). Set once,
+    /// by `wrap`, for a USB disk's log partition.
+    write_window: spin::Once<(u64, u64)>,
 }
 
 impl BlockDevice {
@@ -69,11 +82,11 @@ impl BlockDevice {
     pub fn new(drv: Arc<dyn BlockDriver>, parent_ro: bool) -> BlockDevice {
         let kind = drv.kind();
         let read_only = match kind {
-            DiskKind::Physical => !real_disk_writes_allowed(),
+            DiskKind::Physical | DiskKind::Usb => !real_disk_writes_allowed(),
             DiskKind::Ram => false,
             DiskKind::Partition => parent_ro,
         };
-        BlockDevice { drv, read_only, kind }
+        BlockDevice { drv, read_only, kind, write_window: spin::Once::new() }
     }
 
     pub fn name(&self) -> String { self.drv.name() }
@@ -82,8 +95,11 @@ impl BlockDevice {
     pub fn kind(&self) -> DiskKind { self.kind }
     pub fn label(&self) -> Option<String> { self.drv.label() }
     pub fn gpt_name(&self) -> Option<String> { self.drv.gpt_name() }
-    /// Writes refused (see the module docs).
+    pub fn gpt_type(&self) -> Option<[u8; 16]> { self.drv.gpt_type() }
+    /// Writes refused (see the module docs), apart from the write window.
     pub fn read_only(&self) -> bool { self.read_only }
+    pub fn write_window(&self) -> Option<(u64, u64)> { self.write_window.get().copied() }
+    pub fn sync(&self) { if !self.read_only || self.write_window.get().is_some() { self.drv.sync() } }
 
     /// Read `buf.len() / 512` sectors at `lba`.
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
@@ -96,7 +112,11 @@ impl BlockDevice {
 
     /// Write `data.len() / 512` sectors at `lba`, unless the device is read-only.
     pub fn write(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
-        if self.read_only {
+        let in_window = self.write_window.get().is_some_and(|&(first, count)| {
+            let n = (data.len() / SECTOR) as u64;
+            lba >= first && lba.checked_add(n).is_some_and(|end| end <= first + count)
+        });
+        if self.read_only && !in_window {
             WRITES_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err("device is read-only");
         }
@@ -131,22 +151,43 @@ static DEVICES: SpinLock<Vec<Arc<BlockDevice>>> = SpinLock::new(Vec::new());
 
 /// Register a disk (and, if it has a partition table, its partitions).
 pub fn register(drv: Arc<dyn BlockDriver>) -> Arc<BlockDevice> {
-    let d = Arc::new(BlockDevice::new(drv, false));
+    let (d, parts) = wrap(drv);
     add(d.clone());
+    for p in parts { add(p); }
+    d
+}
+
+/// The `BlockDevice` for a disk and its partitions, with the policy applied, without
+/// registering them (tests use this to check the policy).
+pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice>>) {
+    let d = Arc::new(BlockDevice::new(drv, false));
+    let mut out = Vec::new();
     if d.kind() != DiskKind::Partition {
         match scan_partitions(&d) {
-            Ok(parts) => for p in parts { add(Arc::new(BlockDevice::new(Arc::new(p), d.read_only()))); },
+            Ok(parts) => for p in parts {
+                let log = d.kind() == DiskKind::Usb && is_log_partition(&p.scheme) && d.write_window.get().is_none();
+                if log { d.write_window.call_once(|| (p.start, p.count)); }
+                out.push(Arc::new(BlockDevice::new(Arc::new(p), d.read_only() && !log)));
+            },
             Err(e) => crate::serial_println!("[block] {}: partition table unreadable ({})", d.name(), e),
         }
     }
-    d
+    (d, out)
 }
+
+/// The kernel-log partition tools/mkusb.sh makes: name and type must both match.
+pub fn is_log_partition(s: &Scheme) -> bool {
+    matches!(s, Scheme::Gpt { type_guid, name } if *type_guid == GUID_RUSTOS_LOG && name == LOG_PARTITION_NAME)
+}
+
+pub const LOG_PARTITION_NAME: &str = "RUSTOS-LOG";
 
 fn add(d: Arc<BlockDevice>) {
     crate::serial_println!("[block] {}: {} MiB{}{}{}", d.name(), d.sectors() * SECTOR as u64 >> 20,
         if d.model().is_empty() { String::new() } else { alloc::format!(" \"{}\"", d.model()) },
         d.label().map(|l| alloc::format!(" {}", l)).unwrap_or_default(),
-        if d.read_only() { " (read-only)" } else { "" });
+        if d.read_only() && d.write_window().is_some() { " (read-only except its log partition)" }
+        else if d.read_only() { " (read-only)" } else { "" });
     x86_64::instructions::interrupts::without_interrupts(|| DEVICES.lock().push(d));
 }
 
@@ -207,6 +248,10 @@ impl BlockDriver for Partition {
     fn gpt_name(&self) -> Option<String> {
         match &self.scheme { Scheme::Gpt { name, .. } => Some(name.clone()), _ => None }
     }
+    fn gpt_type(&self) -> Option<[u8; 16]> {
+        match &self.scheme { Scheme::Gpt { type_guid, .. } => Some(*type_guid), _ => None }
+    }
+    fn sync(&self) { self.disk.sync() }
 }
 
 /// EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (as stored on disk).
@@ -214,8 +259,11 @@ pub const GUID_ESP: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 
 /// Linux filesystem data: 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
 pub const GUID_LINUX: [u8; 16] = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4];
 
+/// rust-os kernel log: 20F8B975-F1C5-438A-8C6F-F1ED4FC691A0 (our own, random).
+pub const GUID_RUSTOS_LOG: [u8; 16] = [0x75, 0xB9, 0xF8, 0x20, 0xC5, 0xF1, 0x8A, 0x43, 0x8C, 0x6F, 0xF1, 0xED, 0x4F, 0xC6, 0x91, 0xA0];
+
 fn guid_type_name(g: &[u8; 16]) -> &'static str {
-    if *g == GUID_ESP { "(EFI system)" } else if *g == GUID_LINUX { "(Linux data)" } else { "" }
+    if *g == GUID_ESP { "(EFI system)" } else if *g == GUID_LINUX { "(Linux data)" } else if *g == GUID_RUSTOS_LOG { "(rust-os log)" } else { "" }
 }
 
 /// CRC-32 (IEEE, reflected), as GPT uses.

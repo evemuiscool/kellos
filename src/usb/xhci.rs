@@ -19,6 +19,10 @@
 //! - HID boot keyboards (class 3/1/1): SET_PROTOCOL(boot), SET_IDLE(0), Configure
 //!   Endpoint for the interrupt-IN endpoint, then one 8-byte Normal TRB at a time on it;
 //!   each completed report goes to hid.rs.
+//! - Mass storage (class 8, SCSI over bulk-only transport): Configure Endpoint for the
+//!   bulk IN and OUT endpoints, then SCSI INQUIRY / TEST UNIT READY / READ CAPACITY
+//!   (storage.rs). The disk is registered with the block layer by usb/mod.rs once the
+//!   controller lock is released (`new_disks`).
 //! - USB 2 hubs (class 9), on root ports only: hub descriptor, slot context marked as a
 //!   hub (with TT info for high-speed hubs), each port powered, reset and enumerated
 //!   with a route string (and transaction translator for low/full-speed devices behind
@@ -29,6 +33,9 @@
 //! it waits for a completion, otherwise the `xhci-events` work item that the interrupt
 //! handler queues after acknowledging (usb/mod.rs). Root-port connects/disconnects after
 //! boot are handled there too, and by the 250 ms `usb-poll` delayed work.
+mod storage;
+pub use storage::UsbDisk;
+
 use super::hid;
 use crate::dma::{self, BusAddr, DmaDevice};
 use crate::pci::Device;
@@ -90,6 +97,7 @@ const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
@@ -229,6 +237,7 @@ struct UsbDev {
     output: (u64, BusAddr),
     ep0: Ring,
     kbd: Option<Kbd>,
+    msc: Option<storage::Msc>,
     hub_ports: u8,
     desc: String,
 }
@@ -258,6 +267,9 @@ pub struct Xhci {
     pub irq: String,
     /// Root ports with a connect/disconnect to look at (bit n-1 = port n).
     pub port_events: u64,
+    /// Mass-storage devices ready to become block devices (slot ids): usb/mod.rs takes
+    /// them after releasing the controller lock (registering reads the partition table).
+    pub new_disks: Vec<u8>,
 }
 
 /// What a finished event looked like.
@@ -309,7 +321,7 @@ impl Xhci {
             max_slots: (hcs1 & 0xFF).min(32) as u8, max_ports: (hcs1 >> 24) as u8, port_major: Vec::new(),
             dev: DmaDevice::new("xhci", Some(pdev)).with_mask_bits(if hcc1 & 1 != 0 { 64 } else { 32 }),
             dcbaa: (0, 0), cmd: Ring { virt: 0, bus: 0, enq: 0, cycle: true }, evt: (0, 0), evt_deq: 0, evt_cycle: true,
-            scratch: (0, 0), devices: Vec::new(), irq: String::new(), port_events: 0,
+            scratch: (0, 0), devices: Vec::new(), irq: String::new(), port_events: 0, new_disks: Vec::new(),
         };
         // Which ports are USB 2 and which USB 3 (Supported Protocol capabilities).
         x.port_major = alloc::vec![0; x.max_ports as usize];
@@ -599,6 +611,7 @@ impl Xhci {
             let _ = self.command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24]);
             unsafe { write_volatile((self.dcbaa.0 + 8 * slot as u64) as *mut u64, 0) };
             if self.devices.iter().any(|d| d.slot == slot && d.kbd.is_some()) { hid::cancel_repeat(); }
+            self.new_disks.retain(|&s| s != slot);
             self.devices.retain(|d| d.slot != slot);
         }
     }
@@ -615,7 +628,7 @@ impl Xhci {
         };
         let d = UsbDev {
             slot, speed, root_port, route, input: alloc(&self.dev)?, output: alloc(&self.dev)?, ep0: Ring::new(&self.dev)?,
-            kbd: None, hub_ports: 0, desc: String::new(),
+            kbd: None, msc: None, hub_ports: 0, desc: String::new(),
         };
         unsafe { write_volatile((self.dcbaa.0 + 8 * slot as u64) as *mut u64, d.output.1) };
         let mps0: u32 = match speed { SPEED_LOW | SPEED_FULL => 8, SPEED_HIGH => 64, _ => 512 };
@@ -686,7 +699,8 @@ impl Xhci {
         // Walk interfaces/endpoints: a boot keyboard, or a hub.
         let mut kbd: Option<(u8, u8, u16, u8)> = None; // (interface, endpoint address, max packet, interval)
         let mut hub = class == 9;
-        let (mut cur_if, mut cur_kbd) = (0u8, false);
+        let (mut cur_if, mut cur_kbd, mut cur_msc) = (0u8, false, false);
+        let mut msc = storage::MscDesc::default();
         let mut i = 0;
         while i + 2 <= cfg.len() {
             let (len, ty) = (cfg[i] as usize, cfg[i + 1]);
@@ -696,10 +710,23 @@ impl Xhci {
                 4 if len >= 9 => {
                     cur_if = b[2];
                     cur_kbd = b[3] == 0 && b[5] == 3 && b[6] == 1 && b[7] == 1;
+                    // SCSI transparent command set (6) over bulk-only transport (0x50).
+                    cur_msc = b[3] == 0 && b[5] == 8 && b[6] == 6 && b[7] == 0x50 && msc.iface.is_none();
+                    if cur_msc { msc.iface = Some(cur_if); }
                     if b[5] == 9 { hub = true; }
                 }
                 5 if len >= 7 && cur_kbd && kbd.is_none() && b[2] & 0x80 != 0 && b[3] & 3 == 3 => {
                     kbd = Some((cur_if, b[2], u16::from_le_bytes([b[4], b[5]]) & 0x7FF, b[6]));
+                }
+                5 if len >= 7 && cur_msc && b[3] & 3 == 2 => {
+                    let ep = (b[2], u16::from_le_bytes([b[4], b[5]]) & 0x7FF, 0u8);
+                    if b[2] & 0x80 != 0 { msc.bulk_in.get_or_insert(ep); } else { msc.bulk_out.get_or_insert(ep); }
+                    msc.last_in = b[2] & 0x80 != 0;
+                }
+                // SuperSpeed endpoint companion: max burst of the endpoint just before it.
+                0x30 if len >= 6 && cur_msc => {
+                    let slot = if msc.last_in { msc.bulk_in.as_mut() } else { msc.bulk_out.as_mut() };
+                    if let Some(ep) = slot { ep.2 = b[2].min(15); }
                 }
                 _ => {}
             }
@@ -707,12 +734,18 @@ impl Xhci {
         }
         self.control(di, 0x00, 9, cfg_value as u16, 0, &mut [])?; // SET_CONFIGURATION
         let slot = self.devices[di].slot;
-        let what = if kbd.is_some() { "keyboard" } else if hub { "hub" } else { "device" };
+        let is_msc = msc.iface.is_some() && msc.bulk_in.is_some() && msc.bulk_out.is_some();
+        let what = if kbd.is_some() { "keyboard" } else if hub { "hub" } else if is_msc { "mass storage" } else { "device" };
         self.devices[di].desc = alloc::format!("{:04x}:{:04x} {}", vid, pid, what);
         serial_println!("[usb] {}: slot {} port {} route {:#x}: {} ({} speed)", self.index, slot,
             self.devices[di].root_port, self.devices[di].route, self.devices[di].desc, speed_name(speed));
         if let Some((iface, ep, mps, interval)) = kbd {
             self.setup_keyboard(di, iface, ep, mps, interval)?;
+        } else if is_msc {
+            // A stick that won't answer SCSI stays enumerated, just without a disk.
+            if let Err(e) = self.setup_storage(di, &msc) {
+                serial_println!("[usb] {}: slot {}: mass storage not usable: {}", self.index, slot, e);
+            }
         } else if hub {
             if follow_hubs && speed != SPEED_SUPER { self.setup_hub(di)?; }
             else { serial_println!("[usb] {}: slot {}: hub not followed ({})", self.index, slot,
@@ -820,4 +853,7 @@ impl Xhci {
     }
 
     pub fn keyboards(&self) -> usize { self.devices.iter().filter(|d| d.kbd.is_some()).count() }
+
+    /// Index of the device in `slot`, if it is still attached.
+    fn device_index(&self, slot: u8) -> Option<usize> { self.devices.iter().position(|d| d.slot == slot) }
 }

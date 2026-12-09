@@ -26,7 +26,10 @@
 # AHCI disk, snapshot), fsck* (256 MiB of RAM and, instead of the test disk, a fresh
 # writable scratch ext2 image, target/test-fsck.img, checked with the host's
 # `e2fsck -fn` after QEMU exits: fsck_clean* fails unless it is clean, fsck_crash*
-# only saves the report to target/fsck_crash.log).
+# only saves the report to target/fsck_crash.log), usbstick* (an xHCI controller with
+# a USB stick, target/test-usbstick.img, writable; afterwards the runner reads its log
+# partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
+# it holds "usbstick: marker", usbstick_panic* unless the last boot panicked).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -134,6 +137,10 @@ if $test_mode; then
           -qmp "unix:$qmp,server=on,wait=off") ;;
     igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
     ext4*) q+=(-drive "file=$ROOT/target/test-ext.img,format=raw,if=ide,index=2,snapshot=on") ;;
+    usbstick*)
+      q+=(-device qemu-xhci,id=xhci
+          -drive "file=$ROOT/target/test-usbstick.img,if=none,id=stick,format=raw"
+          -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
     nohw*)
       # No 8042, PIT or HPET (q35 options), no VGA, no NIC: boot must carry on. Under
       # SeaBIOS the VGA stays: bootloader 0.11's BIOS stage needs VBE to set a video mode
@@ -187,6 +194,21 @@ if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
   cat "$log"
   case "$name" in
     fsck_clean*) [ "$frc" = 0 ] || { echo "runner: $name: e2fsck found problems" >&2; exit 1; } ;;
+  esac
+fi
+if [ "$rc" = 33 ]; then
+  case "$name" in
+    usbstick*)
+      log="$ROOT/target/${name%%-*}.usblog"
+      python3 "$ROOT/tools/usblog.py" --all "$ROOT/target/test-usbstick.img" > "$log" 2>&1 || true
+      echo "runner: the stick's log partition (from tools/usblog.py, in $log):"
+      grep '^=====' "$log" || cat "$log"
+      case "$name" in
+        usbstick_log*) grep -q 'usbstick: marker' "$log" || { echo "runner: $name: marker not in the stick's log" >&2; exit 1; } ;;
+        usbstick_panic*) python3 "$ROOT/tools/usblog.py" "$ROOT/target/test-usbstick.img" | head -1 | grep -q panicked \
+                           && grep -q 'deliberate panic for the log test' "$log" \
+                           || { echo "runner: $name: the panic is not in the stick's log" >&2; exit 1; } ;;
+      esac ;;
   esac
 fi
 case $rc in

@@ -26,6 +26,7 @@ pub mod hw;
 pub mod interrupts;
 pub mod kc;
 pub mod klog;
+pub mod logdisk;
 pub mod futex;
 pub mod kthread;
 pub mod softirq;

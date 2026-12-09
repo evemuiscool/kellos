@@ -1,4 +1,5 @@
-//! USB: xHCI host controllers (xhci.rs) and HID boot keyboards (hid.rs).
+//! USB: xHCI host controllers (xhci.rs), HID boot keyboards (hid.rs) and mass storage
+//! (xhci/storage.rs: USB sticks become block devices "usb0", "usb1", ...).
 //!
 //! - `handoff_all` (platform init, before the PS/2 probe): take every xHCI controller
 //!   from the firmware.
@@ -88,9 +89,40 @@ fn event_work() -> &'static crate::workqueue::Work {
 fn service() {
     let list = CONTROLLERS.lock().clone();
     for c in &list {
-        let mut x = c.lock();
-        x.poll();
-        if x.port_events != 0 { x.handle_port_changes(); }
+        {
+            let mut x = c.lock();
+            x.poll();
+            if x.port_events != 0 { x.handle_port_changes(); }
+        }
+        register_disks(c);
+    }
+}
+
+/// Mass-storage devices the controller brought up become block devices. Outside the
+/// controller lock: registering reads the partition table through it.
+fn register_disks(c: &Arc<SpinLockNoIrq<xhci::Xhci>>) {
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let slots = core::mem::take(&mut c.lock().new_disks);
+    for slot in slots {
+        let Some((sectors, model)) = c.lock().disk_info(slot) else { continue };
+        let name = alloc::format!("usb{}", NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
+        crate::block::register(Arc::new(xhci::UsbDisk { ctrl: c.clone(), slot, name, sectors, model }));
+    }
+}
+
+/// Tests only (tests/usbstick_panic.rs): take the first controller's lock and never
+/// release it, as code that panicked inside the driver would have.
+pub fn hold_a_controller_lock_for_tests() {
+    let c = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().first().cloned());
+    if let Some(c) = c { core::mem::forget(c.lock()); }
+}
+
+/// Panic path: break the controller locks (the other CPUs are stopped) so the log can
+/// still be written to a USB stick.
+pub unsafe fn force_unlock() {
+    unsafe {
+        if CONTROLLERS.is_locked() { CONTROLLERS.force_unlock(); }
+        for c in CONTROLLERS.lock().iter() { if c.is_locked() { c.force_unlock(); } }
     }
 }
 
@@ -112,6 +144,7 @@ pub fn init() -> String {
                     x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().push(c.clone()));
                     ACK_REGS.lock().push(c.lock().ack_regs());
                     c.lock().scan_ports();
+                    register_disks(&c);
                 }
                 Err(e) => crate::serial_println!("[xhci] {}: {:04x}:{:04x} not started: {}", i, d.vendor, d.device, e),
             }
@@ -122,13 +155,15 @@ pub fn init() -> String {
 
 pub fn summary() -> String {
     let list = x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().clone());
-    let (mut devs, mut kbds) = (0, 0);
+    let (mut devs, mut kbds, mut disks) = (0, 0, 0);
     for c in &list {
         let x = c.lock();
-        devs += x.devices().len();
+        let d = x.devices();
+        devs += d.len();
         kbds += x.keyboards();
+        disks += d.iter().filter(|i| x.disk_info(i.slot).is_some()).count();
     }
-    alloc::format!("{} xHCI controller(s), {} device(s), {} keyboard(s)", list.len(), devs, kbds)
+    alloc::format!("{} xHCI controller(s), {} device(s), {} keyboard(s), {} disk(s)", list.len(), devs, kbds, disks)
 }
 
 /// Keyboards currently attached (all controllers).

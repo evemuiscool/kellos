@@ -7,6 +7,10 @@
 #   target/test-nvme.img     32 MiB of zeros, NVMe scratch disk (512-byte sectors)
 #   target/test-nvme4k.img   16 MiB of zeros, NVMe scratch namespace (4 KiB sectors)
 #   target/test-ext.img      130 MiB GPT disk of ext3/ext4 filesystems (tools/mkexttest.sh)
+#   target/test-usbstick.img 48 MiB GPT disk for the USB stick tests (tests/usbstick*.rs):
+#                            1 "OTHER" (Linux data, filled with 0xA5), 2 "RUSTOS-LOG"
+#                            (the log type: writable), 3 "RUSTOS-LOG" with the Linux type
+#                            (an impostor: must stay read-only)
 #
 # The first three are made once (test-ext.img again when its script changes); the scratch disks are recreated on every call.
 #   tools/mktestdisks.sh [target-dir]
@@ -54,3 +58,15 @@ fi
 rm -f "$T/test-nvme.img" "$T/test-nvme4k.img"
 truncate -s 32M "$T/test-nvme.img"
 truncate -s 16M "$T/test-nvme4k.img"
+
+rm -f "$T/test-usbstick.img"
+truncate -s 48M "$tmp/stick.img"
+sfdisk -q "$tmp/stick.img" <<'GPT'
+label: gpt
+first-lba: 2048
+start=2048, size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="OTHER"
+start=34816, size=32768, type=20F8B975-F1C5-438A-8C6F-F1ED4FC691A0, name="RUSTOS-LOG"
+start=67584, size=2048, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="RUSTOS-LOG"
+GPT
+python3 -c "import sys; sys.stdout.buffer.write(b'\xa5' * (16 << 20))" | dd of="$tmp/stick.img" bs=512 seek=2048 conv=notrunc status=none
+mv "$tmp/stick.img" "$T/test-usbstick.img"
