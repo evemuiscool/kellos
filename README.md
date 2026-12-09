@@ -25,7 +25,6 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Threads (`clone(CLONE_VM)`, futex) ❌
 - ELF executables, mapped from the page cache (shared between processes): static, PIE, and dynamically linked through their `PT_INTERP` dynamic linker ✅
 - Shared libraries: musl's `libc.so`/dynamic linker in `/lib`, `dlopen`; the host's glibc, libstdc++ and Debian binaries run too (`tools/install-glibc.sh`) ✅
-- Dynamic linking / shared libraries ❌
 - `#!` scripts ✅
 - Freestanding C in the kernel (`csrc/`): Linux-style C API (printk, kmalloc, spinlocks/mutexes/wait queues, timers, work, kthreads, PCI drivers, MSI/MSI-X, DMA, char devices with ioctl/mmap/poll), stack protector, ABI layout checked at boot, prebuilt objects via `RUSTOS_KC_OBJECTS`; reference C driver for QEMU's edu device. See [csrc/README.md](csrc/README.md) ✅
 
