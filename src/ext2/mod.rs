@@ -1,10 +1,20 @@
-//! ext2, read/write, as a VFS filesystem on any `BlockDevice`.
+//! ext2 read/write, ext3 and ext4 read-only, as a VFS filesystem on any `BlockDevice`.
 //!
-//! Supports what `mke2fs -t ext2` makes (revision 0 or 1, `filetype`, sparse
+//! Read/write: what `mke2fs -t ext2` makes (revision 0 or 1, `filetype`, sparse
 //! superblocks, large files, any block size up to 4 KiB): direct to triple-indirect
 //! blocks, linear directories (an htree index is dropped when we change a directory,
 //! as a non-htree kernel does), hard links, fast and slow symlinks, device nodes,
-//! FIFOs and sockets. No journal (ext3 mounts read-only), no extents (ext4 refused).
+//! FIFOs and sockets.
+//!
+//! Read-only (any ext3/ext4 feature makes the filesystem read-only, see `mount_dev`):
+//! extent trees (`extents.rs`; unwritten extents read as zeros), 64-bit block numbers
+//! and 64-byte group descriptors, `meta_bg` descriptor placement, `flex_bg`, inline
+//! data (`inline.rs`), huge files, nanosecond timestamps, htree directories (read
+//! linearly: an htree's index blocks look like empty directory blocks), `metadata_csum`
+//! (only the superblock checksum is verified). A journal that needs recovery is
+//! replayed into memory (`journal.rs`): the replayed blocks shadow the disk's, which is
+//! never written. Not supported: encrypted file contents (ENOKEY), external journals
+//! needing recovery, fast-commit blocks (the main journal is still replayed).
 //!
 //! Where things live:
 //! - Metadata (superblock, group descriptors, bitmaps, inode tables, directory and
@@ -17,9 +27,10 @@
 //!   reported by write(); near the file's previous block (or its inode's group).
 //! - An unlinked inode keeps its blocks until the last reference goes (`evict`).
 //!
-//! Features: INCOMPAT must be at most `filetype`. RO_COMPAT bits other than
-//! `sparse_super` and `large_file` (e.g. `dir_nlink`, `huge_file`, `metadata_csum`)
-//! and a journal (`has_journal`) make the filesystem mountable read-only only.
+//! Features: read-write needs INCOMPAT to be at most `filetype`, RO_COMPAT at most
+//! `sparse_super` and `large_file`, and no journal. Other INCOMPAT bits we can read
+//! (`INCOMPAT_READABLE`) and other RO_COMPAT bits make it read-only; unknown INCOMPAT
+//! bits refuse the mount.
 //!
 //! Locks, in order (see sync/mod.rs): the VFS inode lock; page locks of the file;
 //! `E2Node::io` (one file's block map: held across mapping and doing data I/O, and
@@ -36,11 +47,19 @@ use crate::vfs::mount::{self, FileSystem, FileSystemType, SuperBlock, MS_RDONLY}
 use crate::vfs::pagecache::{AddressSpace, AddressSpaceOps, PAGE};
 use crate::vfs::{self, FileOps, Inode, InodeRef, Result, StatFs, Timespec};
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+
+mod crc32c;
+mod extents;
+mod inline;
+mod journal;
+
+pub use crc32c::crc32c;
 
 pub const ROOT_INO: u32 = 2;
 pub const EXT2_MAGIC: u16 = 0xEF53;
@@ -48,12 +67,36 @@ pub const S_IFMT: u16 = 0xF000;
 pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFREG: u16 = 0x8000;
 
+const COMPAT_HAS_JOURNAL: u32 = 0x4;
+const COMPAT_SPARSE_SUPER2: u32 = 0x200;
 const INCOMPAT_FILETYPE: u32 = 0x2;
+const INCOMPAT_RECOVER: u32 = 0x4;
+const INCOMPAT_JOURNAL_DEV: u32 = 0x8;
+const INCOMPAT_META_BG: u32 = 0x10;
+const INCOMPAT_EXTENTS: u32 = 0x40;
+const INCOMPAT_64BIT: u32 = 0x80;
+const INCOMPAT_MMP: u32 = 0x100;
+const INCOMPAT_FLEX_BG: u32 = 0x200;
+const INCOMPAT_EA_INODE: u32 = 0x400;
+const INCOMPAT_CSUM_SEED: u32 = 0x2000;
+const INCOMPAT_LARGEDIR: u32 = 0x4000;
+const INCOMPAT_INLINE_DATA: u32 = 0x8000;
+const INCOMPAT_ENCRYPT: u32 = 0x10000;
+const INCOMPAT_CASEFOLD: u32 = 0x20000;
+/// INCOMPAT features we can read (anything but `filetype` makes it read-only).
+const INCOMPAT_READABLE: u32 = INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_META_BG | INCOMPAT_EXTENTS
+    | INCOMPAT_64BIT | INCOMPAT_MMP | INCOMPAT_FLEX_BG | INCOMPAT_EA_INODE | INCOMPAT_CSUM_SEED
+    | INCOMPAT_LARGEDIR | INCOMPAT_INLINE_DATA | INCOMPAT_ENCRYPT | INCOMPAT_CASEFOLD;
 const RO_COMPAT_SPARSE_SUPER: u32 = 0x1;
 const RO_COMPAT_LARGE_FILE: u32 = 0x2;
+const RO_COMPAT_HUGE_FILE: u32 = 0x8;
+const RO_COMPAT_METADATA_CSUM: u32 = 0x400;
 const RO_COMPAT_SUPPORTED: u32 = RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE;
-const COMPAT_HAS_JOURNAL: u32 = 0x4;
 const INDEX_FL: u32 = 0x1000;
+const ENCRYPT_FL: u32 = 0x800;
+const HUGE_FILE_FL: u32 = 0x40000;
+const EXTENTS_FL: u32 = 0x80000;
+const INLINE_DATA_FL: u32 = 0x1000_0000;
 const STATE_VALID: u16 = 1;
 
 fn rd16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
@@ -77,14 +120,43 @@ impl RawInode {
     pub fn mode(&self) -> u16 { rd16(&self.0, 0) }
     pub fn is_dir(&self) -> bool { self.mode() & S_IFMT == S_IFDIR }
     fn is_reg(&self) -> bool { self.mode() & S_IFMT == S_IFREG }
+    /// i_size, with i_size_high for files and directories (ext4's `largedir`; zero in
+    /// every ext2 directory: it was the never-used i_dir_acl).
     pub fn size(&self) -> u64 {
         let lo = rd32(&self.0, 4) as u64;
-        if self.is_reg() { lo | (rd32(&self.0, 108) as u64) << 32 } else { lo }
+        if self.is_reg() || self.is_dir() { lo | (rd32(&self.0, 108) as u64) << 32 } else { lo }
     }
     fn set_size(&mut self, s: u64) {
         wr32(&mut self.0, 4, s as u32);
-        if self.is_reg() { wr32(&mut self.0, 108, (s >> 32) as u32); }
+        if self.is_reg() || self.is_dir() { wr32(&mut self.0, 108, (s >> 32) as u32); }
     }
+    /// 512-byte sectors in use. With `huge_file`: 48 bits, in filesystem blocks if the
+    /// inode says so.
+    fn blocks512(&self, huge_file: bool, bs: usize) -> u64 {
+        if !huge_file { return self.sectors() as u64; }
+        let n = self.sectors() as u64 | (rd16(&self.0, 116) as u64) << 32;
+        if self.flags() & HUGE_FILE_FL != 0 { n * (bs / 512) as u64 } else { n }
+    }
+    /// Whether an extra (ext4 large-inode) field at byte `off` is present.
+    fn has_extra(&self, off: usize) -> bool {
+        self.0.len() > 128 && 128 + rd16(&self.0, 128) as usize >= off + 4
+    }
+    /// A timestamp: seconds at `off`, and nanoseconds + epoch bits at `extra` if present.
+    fn time(&self, off: usize, extra: usize) -> Timespec {
+        let sec = rd32(&self.0, off) as i32 as i64;
+        if !self.has_extra(extra) { return Timespec { sec, nsec: 0 }; }
+        let x = rd32(&self.0, extra);
+        Timespec { sec: sec + (((x & 3) as i64) << 32), nsec: (x >> 2).min(999_999_999) }
+    }
+    fn set_time(&mut self, off: usize, extra: usize, t: Timespec) {
+        wr32(&mut self.0, off, t.sec as u32);
+        if self.has_extra(extra) {
+            let epoch = ((t.sec - t.sec as i32 as i64) >> 32) as u32 & 3;
+            wr32(&mut self.0, extra, t.nsec << 2 | epoch);
+        }
+    }
+    fn uses_extents(&self) -> bool { self.flags() & EXTENTS_FL != 0 }
+    fn inline_data(&self) -> bool { self.flags() & INLINE_DATA_FL != 0 }
     pub fn links(&self) -> u16 { rd16(&self.0, 26) }
     pub fn mtime(&self) -> u32 { rd32(&self.0, 16) }
     /// i_blocks: 512-byte sectors allocated (data and indirect blocks).
@@ -131,11 +203,16 @@ struct Geometry {
     ipg: u32,
     bpg: u32,
     first_data: u32,
-    blocks_count: u32,
+    blocks_count: u64,
     inodes_count: u32,
     inode_size: usize,
     filetype: bool,
-    gdt_block: u32,
+    /// Where each block of the group descriptor table lives (consecutive after the
+    /// superblock, or spread over the groups with `meta_bg`).
+    gdt_locs: Vec<u64>,
+    /// Group descriptor size: 32, or `s_desc_size` (64) with `64bit`.
+    desc_size: usize,
+    huge_file: bool,
 }
 
 struct State {
@@ -143,19 +220,26 @@ struct State {
     /// buffer cache by `flush_meta`.
     sb: Vec<u8>,
     gdt: Vec<u8>,
+    /// Group descriptor size (as in `Geometry`).
+    ds: usize,
     meta_dirty: bool,
     /// Group the last directory went to (spreading directories out).
     last_dir_group: u32,
 }
 
-/// One mounted ext2 filesystem.
+/// Filesystem blocks replayed from the journal (read-only mounts only): these shadow
+/// the disk's blocks for every read, metadata and file data.
+type Overlay = BTreeMap<u64, Box<[u8]>>;
+
+/// One mounted ext2/3/4 filesystem.
 pub struct Ext2Fs {
     bdev: Arc<Bdev>,
     g: Geometry,
     st: Mutex<State>,
     ro: AtomicBool,
-    /// Can't be mounted read-write (unsupported RO_COMPAT features, a journal).
+    /// Can't be mounted read-write (ext3/ext4 features, a journal).
     ro_only: Option<&'static str>,
+    overlay: Overlay,
 }
 
 /// Per-inode ext2 state, shared by the inode's operations and its page cache.
@@ -164,9 +248,28 @@ pub struct E2Node {
     ino: u32,
     raw: SpinLockNoIrq<RawInode>,
     io: Mutex<()>,
+    /// The extent last found by a lookup (extents.rs): sequential reads don't walk the
+    /// tree for every block.
+    ext_cache: SpinLockNoIrq<Option<extents::Cached>>,
 }
 
+/// A filesystem block (or part of one) read for metadata: from the buffer cache or
+/// from the journal overlay.
+pub enum Blk<'a> { Cache(bdev::Buf), Journal(&'a [u8]) }
+
+impl Blk<'_> {
+    pub fn data(&self) -> &[u8] { match self { Blk::Cache(b) => b.data(), Blk::Journal(s) => s } }
+}
+
+/// A file block's mapping: `len` file blocks from the one asked for are at `phys`,
+/// `phys + 1`, ... (`phys` 0: a hole, or unwritten, of `len` blocks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Map { pub phys: u64, pub len: u64 }
+
 impl E2Node {
+    fn new(fs: Arc<Ext2Fs>, ino: u32, raw: RawInode) -> E2Node {
+        E2Node { fs, ino, raw: SpinLockNoIrq::new(raw), io: Mutex::new(()), ext_cache: SpinLockNoIrq::new(None) }
+    }
     fn raw(&self) -> RawInode { self.raw.lock().clone() }
 }
 
@@ -174,24 +277,46 @@ impl E2Node {
 
 impl Ext2Fs {
     fn bs(&self) -> usize { self.g.bs }
-    fn block_pos(&self, b: u32) -> u64 { b as u64 * self.g.bs as u64 }
+    fn block_pos(&self, b: u64) -> u64 { b * self.g.bs as u64 }
 
-    fn read_block(&self, b: u32) -> Result<bdev::Buf> {
+    fn read_block(&self, b: u64) -> Result<Blk<'_>> {
         if b == 0 || b >= self.g.blocks_count { return Err(EIO); }
-        self.bdev.read(self.block_pos(b), self.g.bs)
+        if let Some(d) = self.overlay.get(&b) { return Ok(Blk::Journal(d)); }
+        Ok(Blk::Cache(self.bdev.read(self.block_pos(b), self.g.bs)?))
     }
-    fn modify_block<R>(&self, b: u32, f: impl FnOnce(&mut [u8]) -> R) -> Result<R> {
+    /// `len` bytes at byte `pos` of the filesystem, within one block.
+    fn read_bytes(&self, pos: u64, len: usize) -> Result<Blk<'_>> {
+        let bs = self.g.bs as u64;
+        if let Some(d) = self.overlay.get(&(pos / bs)) {
+            let o = (pos % bs) as usize;
+            return Ok(Blk::Journal(&d[o..o + len]));
+        }
+        Ok(Blk::Cache(self.bdev.read(pos, len)?))
+    }
+    fn modify_block<R>(&self, b: u64, f: impl FnOnce(&mut [u8]) -> R) -> Result<R> {
         if b == 0 || b >= self.g.blocks_count { return Err(EIO); }
         self.ro_check()?;
         self.bdev.modify(self.block_pos(b), self.g.bs, f)
     }
     fn ro_check(&self) -> Result<()> { if self.ro.load(Ordering::Relaxed) { Err(EROFS) } else { Ok(()) } }
 
-    fn gd(st: &State, g: u32, off: usize) -> u32 { rd32(&st.gdt, g as usize * 32 + off) }
-    fn gd16(st: &State, g: u32, off: usize) -> u16 { rd16(&st.gdt, g as usize * 32 + off) }
+    fn gd(st: &State, g: u32, off: usize) -> u32 { rd32(&st.gdt, g as usize * st.ds + off) }
+    fn gd16(st: &State, g: u32, off: usize) -> u16 { rd16(&st.gdt, g as usize * st.ds + off) }
+    /// A 64-bit group descriptor field: low half at `off`, high half at `off + 0x20`
+    /// (64-byte descriptors only).
+    fn gd64(st: &State, g: u32, off: usize) -> u64 {
+        let hi = if st.ds >= 64 { Self::gd(st, g, off + 0x20) as u64 } else { 0 };
+        Self::gd(st, g, off) as u64 | hi << 32
+    }
+    /// A 32-bit counter split into 16-bit halves (free blocks/inodes).
+    fn gd_count(st: &State, g: u32, off: usize) -> u64 {
+        let hi = if st.ds >= 64 { Self::gd16(st, g, off + 0x20) as u64 } else { 0 };
+        Self::gd16(st, g, off) as u64 | hi << 16
+    }
     fn add_gd16(st: &mut State, g: u32, off: usize, d: i32) {
         let v = (Self::gd16(st, g, off) as i32 + d) as u16;
-        wr16(&mut st.gdt, g as usize * 32 + off, v);
+        let ds = st.ds;
+        wr16(&mut st.gdt, g as usize * ds + off, v);
         st.meta_dirty = true;
     }
     fn add_sb32(st: &mut State, off: usize, d: i64) {
@@ -207,7 +332,7 @@ impl Ext2Fs {
         let sb = st.sb.clone();
         self.bdev.modify(1024, 1024, |b| b.copy_from_slice(&sb))?;
         for (i, chunk) in st.gdt.clone().chunks(self.g.bs).enumerate() {
-            self.bdev.modify(self.block_pos(self.g.gdt_block + i as u32), chunk.len(), |b| b.copy_from_slice(chunk))?;
+            self.bdev.modify(self.block_pos(self.g.gdt_locs[i]), chunk.len(), |b| b.copy_from_slice(chunk))?;
         }
         st.meta_dirty = false;
         Ok(())
@@ -215,7 +340,7 @@ impl Ext2Fs {
 
     /// Find and set a clear bit in a group's bitmap, starting at `start`. Skips full
     /// bytes, so a mostly-full bitmap is scanned 8 bits at a time.
-    fn take_bit(&self, bitmap: u32, start: u32, limit: u32) -> Result<Option<u32>> {
+    fn take_bit(&self, bitmap: u64, start: u32, limit: u32) -> Result<Option<u32>> {
         let buf = self.read_block(bitmap)?;
         let bm = buf.data();
         let find = |from: u32, to: u32| -> Option<u32> {
@@ -233,7 +358,7 @@ impl Ext2Fs {
         Ok(Some(bit))
     }
 
-    fn clear_bit(&self, bitmap: u32, bit: u32) -> Result<bool> {
+    fn clear_bit(&self, bitmap: u64, bit: u32) -> Result<bool> {
         self.modify_block(bitmap, |b| {
             let was = b[(bit / 8) as usize] & (1 << (bit % 8)) != 0;
             b[(bit / 8) as usize] &= !(1 << (bit % 8));
@@ -242,34 +367,37 @@ impl Ext2Fs {
     }
 
     /// Allocate a block, as close after `goal` as possible. `meta`: it will hold
-    /// metadata (initialised to zeros in the buffer cache).
-    fn alloc_block(&self, st: &mut State, goal: u32, meta: bool) -> Result<u32> {
+    /// metadata (initialised to zeros in the buffer cache). Read-write filesystems are
+    /// plain ext2: block numbers fit in 32 bits.
+    fn alloc_block(&self, st: &mut State, goal: u64, meta: bool) -> Result<u64> {
         self.ro_check()?;
         let g = &self.g;
-        let goal = if goal < g.first_data || goal >= g.blocks_count { g.first_data } else { goal };
+        let blocks = g.blocks_count as u32;
+        let goal = if goal < g.first_data as u64 || goal >= g.blocks_count { g.first_data } else { goal as u32 };
         let g0 = (goal - g.first_data) / g.bpg;
         for k in 0..g.groups {
             let grp = (g0 + k) % g.groups;
             if Self::gd16(st, grp, 12) == 0 { continue; }
-            let limit = g.bpg.min(g.blocks_count - g.first_data - grp * g.bpg);
+            let limit = g.bpg.min(blocks - g.first_data - grp * g.bpg);
             let start = if k == 0 { (goal - g.first_data) % g.bpg } else { 0 };
-            let Some(bit) = self.take_bit(Self::gd(st, grp, 0), start, limit)? else { continue };
+            let Some(bit) = self.take_bit(Self::gd(st, grp, 0) as u64, start, limit)? else { continue };
             Self::add_gd16(st, grp, 12, -1);
             Self::add_sb32(st, 12, -1);
-            let b = g.first_data + grp * g.bpg + bit;
+            let b = (g.first_data + grp * g.bpg + bit) as u64;
             if meta { self.bdev.zero(self.block_pos(b), g.bs)?; }
             return Ok(b);
         }
         Err(ENOSPC)
     }
 
-    fn free_block(&self, st: &mut State, b: u32) -> Result<()> {
+    fn free_block(&self, st: &mut State, b: u64) -> Result<()> {
         let g = &self.g;
-        if b < g.first_data || b >= g.blocks_count { return Err(EIO); }
+        if b < g.first_data as u64 || b >= g.blocks_count { return Err(EIO); }
+        let b = b as u32;
         let (grp, bit) = ((b - g.first_data) / g.bpg, (b - g.first_data) % g.bpg);
         // Pending writes of whatever the block held as metadata must not land later.
-        self.bdev.discard(self.block_pos(b), g.bs);
-        if self.clear_bit(Self::gd(st, grp, 0), bit)? {
+        self.bdev.discard(self.block_pos(b as u64), g.bs);
+        if self.clear_bit(Self::gd(st, grp, 0) as u64, bit)? {
             Self::add_gd16(st, grp, 12, 1);
             Self::add_sb32(st, 12, 1);
         }
@@ -294,7 +422,7 @@ impl Ext2Fs {
         for k in 0..g.groups {
             let grp = (start + k) % g.groups;
             if Self::gd16(st, grp, 14) == 0 { continue; }
-            let Some(bit) = self.take_bit(Self::gd(st, grp, 4), 0, g.ipg)? else { continue };
+            let Some(bit) = self.take_bit(Self::gd(st, grp, 4) as u64, 0, g.ipg)? else { continue };
             let ino = grp * g.ipg + bit + 1;
             if ino < self.first_ino(st) { continue; } // reserved (shouldn't be clear)
             Self::add_gd16(st, grp, 14, -1);
@@ -309,7 +437,7 @@ impl Ext2Fs {
 
     fn free_inode(&self, st: &mut State, ino: u32, is_dir: bool) -> Result<()> {
         let grp = (ino - 1) / self.g.ipg;
-        if self.clear_bit(Self::gd(st, grp, 4), (ino - 1) % self.g.ipg)? {
+        if self.clear_bit(Self::gd(st, grp, 4) as u64, (ino - 1) % self.g.ipg)? {
             Self::add_gd16(st, grp, 14, 1);
             Self::add_sb32(st, 16, 1);
             if is_dir { Self::add_gd16(st, grp, 16, -1); }
@@ -323,13 +451,14 @@ impl Ext2Fs {
         if ino == 0 || ino > self.g.inodes_count { return Err(EIO); }
         let grp = (ino - 1) / self.g.ipg;
         let idx = ((ino - 1) % self.g.ipg) as u64;
-        let table = { let st = self.st.lock(); Self::gd(&st, grp, 8) };
+        let table = { let st = self.st.lock(); Self::gd64(&st, grp, 8) };
+        if table == 0 || table >= self.g.blocks_count { return Err(EIO); }
         Ok(self.block_pos(table) + idx * self.g.inode_size as u64)
     }
 
     pub fn load_inode(&self, ino: u32) -> Result<RawInode> {
         let pos = self.inode_pos(ino)?;
-        let b = self.bdev.read(pos, self.g.inode_size)?;
+        let b = self.read_bytes(pos, self.g.inode_size)?;
         Ok(RawInode(b.data().to_vec()))
     }
 
@@ -354,30 +483,44 @@ impl Ext2Fs {
         Err(EFBIG)
     }
 
+    /// Where file block `idx` and the blocks after it are (extent trees or block maps).
+    /// Not for inline-data inodes (they have no blocks).
+    fn map(&self, node: &E2Node, idx: u64) -> Result<Map> {
+        let (extents, inline) = { let r = node.raw.lock(); (r.uses_extents(), r.inline_data()) };
+        if inline { return Err(EIO); }
+        if extents { return extents::lookup(self, node, idx); }
+        Ok(Map { phys: self.bmap(node, idx, None)?.0, len: 1 })
+    }
+
     /// Physical block of file block `idx` (0: a hole). With `alloc`, fills the hole
     /// (allocating indirect blocks as needed) near `goal` and returns (block, new).
-    fn bmap(&self, node: &E2Node, idx: u64, alloc: Option<(&mut State, u32)>) -> Result<(u32, bool)> {
+    /// Extent-mapped files are read-only: they can only be looked up.
+    fn bmap(&self, node: &E2Node, idx: u64, alloc: Option<(&mut State, u64)>) -> Result<(u64, bool)> {
+        if node.raw.lock().uses_extents() {
+            if alloc.is_some() { return Err(EROFS); }
+            return Ok((extents::lookup(self, node, idx)?.phys, false));
+        }
         let (slot, depth, mut rel) = self.path(idx)?;
         let per = (self.g.bs / 4) as u64;
         let spb = (self.g.bs / 512) as i64;
-        let mut blk = node.raw.lock().ptr(slot);
+        let mut blk = node.raw.lock().ptr(slot) as u64;
         let mut alloc = alloc;
         let mut fresh = false;
         if blk == 0 {
             let Some((st, goal)) = alloc.as_mut() else { return Ok((0, false)) };
             blk = self.alloc_block(st, *goal, depth > 0)?;
-            { let mut r = node.raw.lock(); r.set_ptr(slot, blk); r.add_sectors(spb); }
+            { let mut r = node.raw.lock(); r.set_ptr(slot, blk as u32); r.add_sectors(spb); }
             fresh = depth == 0;
         }
         for level in (0..depth).rev() {
             let span = per.pow(level);
             let i = (rel / span) as usize;
             rel %= span;
-            let next = rd32(self.read_block(blk)?.data(), i * 4);
+            let next = rd32(self.read_block(blk)?.data(), i * 4) as u64;
             if next != 0 { blk = next; continue; }
             let Some((st, goal)) = alloc.as_mut() else { return Ok((0, false)) };
             let nb = self.alloc_block(st, *goal, level > 0)?;
-            self.modify_block(blk, |t| wr32(t, i * 4, nb))?;
+            self.modify_block(blk, |t| wr32(t, i * 4, nb as u32))?;
             node.raw.lock().add_sectors(spb);
             blk = nb;
             fresh = level == 0;
@@ -388,7 +531,7 @@ impl Ext2Fs {
     /// Free the blocks of the subtree rooted at `blk` (depth levels of indirection)
     /// that map file blocks >= `first` (relative to the subtree's first block).
     /// Returns (sectors freed, subtree now empty).
-    fn free_from(&self, st: &mut State, blk: u32, depth: u32, first: u64) -> Result<(i64, bool)> {
+    fn free_from(&self, st: &mut State, blk: u64, depth: u32, first: u64) -> Result<(i64, bool)> {
         let spb = (self.g.bs / 512) as i64;
         if depth == 0 {
             if first == 0 { self.free_block(st, blk)?; return Ok((spb, true)); }
@@ -396,7 +539,7 @@ impl Ext2Fs {
         }
         let per = (self.g.bs / 4) as u64;
         let span = per.pow(depth - 1);
-        let table: Vec<u32> = { let b = self.read_block(blk)?; (0..per as usize).map(|i| rd32(b.data(), i * 4)).collect() };
+        let table: Vec<u64> = { let b = self.read_block(blk)?; (0..per as usize).map(|i| rd32(b.data(), i * 4) as u64).collect() };
         let mut freed = 0;
         let mut all_empty = true;
         for (i, &e) in table.iter().enumerate() {
@@ -424,7 +567,7 @@ impl Ext2Fs {
             let (depth, base) = if slot < 12 { (0, slot as u64) } else { (slot as u32 - 11, starts[slot - 11]) };
             let span_end = if slot < 12 { base + 1 } else { starts[slot - 10] };
             if span_end <= first { continue; }
-            let b = node.raw.lock().ptr(slot);
+            let b = node.raw.lock().ptr(slot) as u64;
             if b == 0 { continue; }
             let (f, empty) = self.free_from(&mut st, b, depth, first.saturating_sub(base))?;
             freed += f;
@@ -437,9 +580,14 @@ impl Ext2Fs {
     // ---------------- directories ----------------
 
     /// The physical blocks of a directory.
-    fn dir_blocks(&self, node: &E2Node) -> Result<Vec<u32>> {
+    fn dir_blocks(&self, node: &E2Node) -> Result<Vec<u64>> {
         let n = node.raw().size().div_ceil(self.g.bs as u64);
-        (0..n).map(|i| self.bmap(node, i, None).map(|r| r.0)).collect()
+        let mut v = Vec::with_capacity(n as usize);
+        while (v.len() as u64) < n {
+            let m = self.map(node, v.len() as u64)?;
+            for k in 0..m.len.min(n - v.len() as u64) { v.push(if m.phys == 0 { 0 } else { m.phys + k }); }
+        }
+        Ok(v)
     }
 
     fn entry_name_len(&self, blk: &[u8], pos: usize) -> usize {
@@ -448,27 +596,36 @@ impl Ext2Fs {
 
     /// Every entry: (name, inode, type, byte position in the directory, record length).
     fn for_entries(&self, node: &E2Node, from: u64, mut f: impl FnMut(&str, u32, u8, u64, usize) -> bool) -> Result<()> {
+        let raw = node.raw();
+        if raw.inline_data() { return inline::for_entries(self, node.ino, &raw, from, f); }
         let bs = self.g.bs;
         for (bi, b) in self.dir_blocks(node)?.into_iter().enumerate() {
             if ((bi + 1) * bs) as u64 <= from || b == 0 { continue; }
             let buf = self.read_block(b)?;
-            let blk = buf.data();
-            let mut pos = 0;
-            while pos + 8 <= bs {
-                let ino = rd32(blk, pos);
-                let rec = rd16(blk, pos + 4) as usize;
-                if rec < 8 || pos + rec > bs { break; } // corrupt: stop here
-                let nlen = self.entry_name_len(blk, pos);
-                let at = (bi * bs + pos) as u64;
-                if ino != 0 && at >= from && pos + 8 + nlen <= bs {
-                    let name = core::str::from_utf8(&blk[pos + 8..pos + 8 + nlen]).unwrap_or("?");
-                    let t = if self.g.filetype { blk[pos + 7] } else { 0 };
-                    if !f(name, ino, t, at, rec) { return Ok(()); }
-                }
-                pos += rec;
-            }
+            if !self.walk_entries(buf.data(), (bi * bs) as u64, from, &mut f) { return Ok(()); }
         }
         Ok(())
+    }
+
+    /// The entries of one directory block (or inline region) that starts at directory
+    /// position `base`. Returns false if `f` asked to stop.
+    fn walk_entries(&self, blk: &[u8], base: u64, from: u64, f: &mut impl FnMut(&str, u32, u8, u64, usize) -> bool) -> bool {
+        let len = blk.len();
+        let mut pos = 0;
+        while pos + 8 <= len {
+            let ino = rd32(blk, pos);
+            let rec = rd16(blk, pos + 4) as usize;
+            if rec < 8 || pos + rec > len { break; } // corrupt: stop here
+            let nlen = self.entry_name_len(blk, pos);
+            let at = base + pos as u64;
+            if ino != 0 && at >= from && pos + 8 + nlen <= len {
+                let name = core::str::from_utf8(&blk[pos + 8..pos + 8 + nlen]).unwrap_or("?");
+                let t = if self.g.filetype { blk[pos + 7] } else { 0 };
+                if !f(name, ino, t, at, rec) { return false; }
+            }
+            pos += rec;
+        }
+        true
     }
 
     fn find_entry(&self, dir: &E2Node, name: &str) -> Result<Option<(u32, u8)>> {
@@ -625,26 +782,49 @@ impl AddressSpaceOps for E2Aops {
         let bs = fs.bs();
         let bpp = PAGE / bs;
         let _io = node.io.lock();
-        // (file block, physical block) for every block of these pages.
-        let mut map: Vec<u32> = Vec::with_capacity(bufs.len() * bpp);
-        for i in 0..bufs.len() * bpp {
-            map.push(fs.bmap(node, start * bpp as u64 + i as u64, None)?.0);
+        let raw = node.raw();
+        if raw.flags() & ENCRYPT_FL != 0 { return Err(ENOKEY); }
+        if raw.inline_data() {
+            // At most one page of data, all in the inode.
+            let data = inline::data(fs, &raw)?;
+            for (p, b) in bufs.iter_mut().enumerate() {
+                b.fill(0);
+                let off = (start as usize + p) * PAGE;
+                if off < data.len() { let n = (data.len() - off).min(PAGE); b[..n].copy_from_slice(&data[off..off + n]); }
+            }
+            return Ok(());
         }
-        // Runs of physically contiguous blocks: one disk read each.
+        // Physical block for every block of these pages, from as few lookups as the
+        // mapping allows (one per extent).
+        let total = bufs.len() * bpp;
+        let mut map: Vec<u64> = Vec::with_capacity(total);
+        while map.len() < total {
+            let m = fs.map(node, start * bpp as u64 + map.len() as u64)?;
+            for k in 0..m.len.min((total - map.len()) as u64) { map.push(if m.phys == 0 { 0 } else { m.phys + k }); }
+        }
+        // Runs of physically contiguous blocks: one disk read each. Blocks replayed from
+        // the journal come from there.
         let spb = (bs / 512) as u64;
         let mut i = 0;
         let mut tmp: Vec<u8> = Vec::new();
         while i < map.len() {
-            if map[i] == 0 {
-                let (p, o) = (i / bpp, (i % bpp) * bs);
+            let (p, o) = (i / bpp, (i % bpp) * bs);
+            if map[i] == 0 || map[i] >= fs.g.blocks_count {
+                if map[i] != 0 { return Err(EIO); }
                 bufs[p][o..o + bs].fill(0);
                 i += 1;
                 continue;
             }
+            if let Some(d) = fs.overlay.get(&map[i]) {
+                bufs[p][o..o + bs].copy_from_slice(d);
+                i += 1;
+                continue;
+            }
             let mut n = 1;
-            while i + n < map.len() && map[i + n] == map[i] + n as u32 && n < 256 { n += 1; }
+            while i + n < map.len() && map[i + n] == map[i] + n as u64 && n < 256 && !fs.overlay.contains_key(&map[i + n]) { n += 1; }
+            if map[i] + n as u64 > fs.g.blocks_count { return Err(EIO); }
             tmp.resize(n * bs, 0);
-            fs.bdev.dev.read(map[i] as u64 * spb, &mut tmp[..n * bs]).map_err(|_| EIO)?;
+            fs.bdev.dev.read(map[i] * spb, &mut tmp[..n * bs]).map_err(|_| EIO)?;
             for k in 0..n {
                 let (p, o) = ((i + k) / bpp, ((i + k) % bpp) * bs);
                 bufs[p][o..o + bs].copy_from_slice(&tmp[k * bs..(k + 1) * bs]);
@@ -705,7 +885,7 @@ impl AddressSpaceOps for E2Aops {
             if fs.bmap(node, idx, None)?.0 != 0 { continue; }
             // Goal: right after the previous block of the file, else the inode's group.
             let prev = if idx > 0 { fs.bmap(node, idx - 1, None)?.0 } else { 0 };
-            let goal = if prev != 0 { prev + 1 } else { fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg };
+            let goal = if prev != 0 { prev + 1 } else { (fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg) as u64 };
             let (_, new) = fs.bmap(node, idx, Some((&mut st, goal)))?;
             if new {
                 let off = ((idx * bs) % PAGE as u64) as usize;
@@ -732,13 +912,13 @@ impl Ext2Fs {
 
     fn make_inode(self: &Arc<Self>, sb: &Arc<SuperBlock>, ino: u32, raw: RawInode) -> InodeRef {
         let mode = raw.mode() as u32;
-        let t = |o: usize| Timespec::from_secs(rd32(&raw.0, o) as i64);
         let meta = InodeMeta {
             mode, uid: raw.uid(), gid: raw.gid(), nlink: raw.links() as u32, size: raw.size(),
-            blocks: raw.sectors() as u64, atime: t(8), ctime: t(12), mtime: t(16),
+            blocks: raw.blocks512(self.g.huge_file, self.g.bs),
+            atime: raw.time(8, 140), ctime: raw.time(12, 132), mtime: raw.time(16, 136),
             rdev: if matches!(mode & vfs::S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK) { raw.rdev() } else { 0 },
         };
-        let node = Arc::new(E2Node { fs: self.clone(), ino, raw: SpinLockNoIrq::new(raw), io: Mutex::new(()) });
+        let node = Arc::new(E2Node::new(self.clone(), ino, raw));
         let mapping = vfs::is_reg(mode).then(|| AddressSpace::new(sb, Box::new(E2Aops { node: node.clone() })));
         Inode::new(sb, ino as u64, meta, Box::new(E2Ops { node }), mapping)
     }
@@ -782,15 +962,15 @@ impl E2Ops {
             wr16(&mut r.0, 2, m.uid as u16); wr16(&mut r.0, 120, (m.uid >> 16) as u16);
             wr16(&mut r.0, 24, m.gid as u16); wr16(&mut r.0, 122, (m.gid >> 16) as u16);
             if r.is_reg() || vfs::is_lnk(m.mode) { r.set_size(m.size); }
-            wr32(&mut r.0, 8, m.atime.sec as u32);
-            wr32(&mut r.0, 12, m.ctime.sec as u32);
-            wr32(&mut r.0, 16, m.mtime.sec as u32);
+            r.set_time(8, 140, m.atime);
+            r.set_time(12, 132, m.ctime);
+            r.set_time(16, 136, m.mtime);
             wr16(&mut r.0, 26, m.nlink.min(65000) as u16);
             r.clone()
         };
         // Directories' sizes are the fs's business (blocks added), keep VFS in step.
         if raw.is_dir() { i.meta.lock().size = raw.size(); }
-        i.meta.lock().blocks = raw.sectors() as u64;
+        i.meta.lock().blocks = raw.blocks512(fs.g.huge_file, fs.g.bs);
         fs.store_inode(self.node.ino, &raw)
     }
 
@@ -839,7 +1019,7 @@ impl InodeOps for E2Ops {
             let i = fs.new_inode(&dir.sb, dir.ino as u32, mode, |r| r.set_size(target.len() as u64))?;
             let node = node_of(&i).clone();
             let res = (|| {
-                let goal = fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg;
+                let goal = (fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg) as u64;
                 let b = { let mut st = fs.st.lock(); let b = fs.bmap(&node, 0, Some((&mut st, goal)))?.0; fs.flush_meta(&mut st)?; b };
                 fs.bdev.zero(fs.block_pos(b), bs)?;
                 fs.modify_block(b, |blk| blk[..target.len()].copy_from_slice(target.as_bytes()))?;
@@ -857,11 +1037,15 @@ impl InodeOps for E2Ops {
         let fs = self.fs();
         let raw = self.node.raw();
         if raw.mode() as u32 & vfs::S_IFMT != vfs::S_IFLNK { return Err(EINVAL); }
+        if raw.flags() & ENCRYPT_FL != 0 { return Err(ENOKEY); }
         let len = (raw.size() as usize).min(fs.bs());
-        let bytes = if raw.fast_symlink(fs.bs()) {
+        let bytes = if raw.inline_data() {
+            let d = inline::data(fs, &raw)?;
+            d[..len.min(d.len())].to_vec()
+        } else if raw.fast_symlink(fs.bs()) {
             raw.0[40..40 + len.min(60)].to_vec()
         } else {
-            let b = fs.bmap(&self.node, 0, None)?.0;
+            let b = fs.map(&self.node, 0)?.phys;
             if b == 0 { return Err(EIO); }
             fs.read_block(b)?.data()[..len].to_vec()
         };
@@ -875,7 +1059,7 @@ impl InodeOps for E2Ops {
         let i = fs.new_inode(&dir.sb, dir.ino as u32, vfs::S_IFDIR | (mode & 0o7777), |r| wr16(&mut r.0, 26, 2))?;
         let node = node_of(&i).clone();
         let res = (|| {
-            let goal = fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg;
+            let goal = (fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg) as u64;
             let b = { let mut st = fs.st.lock(); let b = fs.bmap(&node, 0, Some((&mut st, goal)))?.0; fs.flush_meta(&mut st)?; b };
             fs.bdev.zero(fs.block_pos(b), bs)?;
             let (me, parent) = (node.ino, dir.ino as u32);
@@ -976,7 +1160,7 @@ impl InodeOps for E2Ops {
 
     fn getattr(&self, inode: &InodeRef) -> Result<vfs::Stat> {
         let mut st = inode.stat_from_meta();
-        st.blocks = self.node.raw.lock().sectors() as u64;
+        st.blocks = self.node.raw.lock().blocks512(self.fs().g.huge_file, self.fs().bs());
         st.blksize = self.fs().bs() as u64;
         Ok(st)
     }
@@ -1054,12 +1238,16 @@ struct Ext2Sb { fs: Arc<Ext2Fs> }
 impl FileSystem for Ext2Sb {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs> {
         let st = self.fs.st.lock();
-        let reserved = rd32(&st.sb, 8) as u64;
-        let free = rd32(&st.sb, 12) as u64;
+        let hi = |o: usize| if self.fs.g.desc_size >= 64 { (rd32(&st.sb, o) as u64) << 32 } else { 0 };
+        let reserved = rd32(&st.sb, 8) as u64 | hi(0x154);
+        let (free, ffree) = if self.fs.ro_only.is_some() {
+            // ext4 keeps only the group descriptors' counts exact.
+            (0..self.fs.g.groups).fold((0, 0), |(b, i), g| (b + Ext2Fs::gd_count(&st, g, 12), i + Ext2Fs::gd_count(&st, g, 14)))
+        } else { (rd32(&st.sb, 12) as u64, rd32(&st.sb, 16) as u64) };
         Ok(StatFs {
-            fs_type: EXT2_MAGIC as u64, bsize: self.fs.bs() as u64, blocks: self.fs.g.blocks_count as u64,
+            fs_type: EXT2_MAGIC as u64, bsize: self.fs.bs() as u64, blocks: self.fs.g.blocks_count,
             bfree: free, bavail: free.saturating_sub(reserved), files: self.fs.g.inodes_count as u64,
-            ffree: rd32(&st.sb, 16) as u64, namelen: 255, flags: 0,
+            ffree, namelen: 255, flags: 0,
         })
     }
 
@@ -1113,20 +1301,111 @@ impl Ext2Fs {
     }
 }
 
-/// Mount the ext2 filesystem on `dev`. `MS_RDONLY` in `flags` mounts it read-only;
+/// Whether block group `g` holds a superblock backup (and so a copy of the group
+/// descriptors): all with no `sparse_super`; else 0, 1 and powers of 3, 5 and 7; with
+/// `sparse_super2`, 0 and the (up to) two groups the superblock names.
+fn group_has_super(sb: &[u8], g: u32) -> bool {
+    if g == 0 { return true; }
+    let (compat, ro_compat) = (rd32(sb, 92), rd32(sb, 100));
+    if compat & COMPAT_SPARSE_SUPER2 != 0 { return g == rd32(sb, 0x24C) || g == rd32(sb, 0x250); }
+    if ro_compat & RO_COMPAT_SPARSE_SUPER == 0 || g == 1 { return true; }
+    [3u32, 5, 7].iter().any(|&b| { let mut p = b; while p < g { p = p.saturating_mul(b); } p == g })
+}
+
+/// Read the superblock and group descriptors (through `overlay`) and set up the
+/// filesystem's geometry.
+fn open_fs(bdev: Arc<Bdev>, overlay: Overlay, ro: bool, ro_only: Option<&'static str>) -> Result<Ext2Fs> {
+    let disk_sb = bdev.read(1024, 1024)?.data().to_vec();
+    let log = rd32(&disk_sb, 24);
+    if log > 2 { return Err(EINVAL); } // 1, 2 or 4 KiB: a block never straddles a page
+    let bs = 1024usize << log;
+    let get = |pos: u64, len: usize| -> Result<Vec<u8>> {
+        match overlay.get(&(pos / bs as u64)) {
+            Some(d) => { let o = (pos % bs as u64) as usize; Ok(d[o..o + len].to_vec()) }
+            None => Ok(bdev.read(pos, len)?.data().to_vec()),
+        }
+    };
+    let sb = get(1024, 1024)?; // the journal may hold a newer superblock
+    if rd16(&sb, 56) != EXT2_MAGIC || rd32(&sb, 24) != log { return Err(EINVAL); }
+    let rev = rd32(&sb, 76);
+    let incompat = if rev >= 1 { rd32(&sb, 96) } else { 0 };
+    let is64 = incompat & INCOMPAT_64BIT != 0;
+    let blocks_count = rd32(&sb, 4) as u64 | if is64 { (rd32(&sb, 0x150) as u64) << 32 } else { 0 };
+    let first_data = rd32(&sb, 20);
+    let bpg = rd32(&sb, 32);
+    let ipg = rd32(&sb, 40);
+    if bpg == 0 || ipg == 0 || bpg as usize > bs * 8 || blocks_count <= first_data as u64 { return Err(EINVAL); }
+    if blocks_count > dev_blocks(&bdev, bs) {
+        crate::serial_println!("[ext2] filesystem ({} blocks) is larger than its device", blocks_count);
+        return Err(EINVAL);
+    }
+    let inode_size = if rev >= 1 { rd16(&sb, 88) as usize } else { 128 };
+    if inode_size < 128 || inode_size > bs || !inode_size.is_power_of_two() { return Err(EINVAL); }
+    let desc_size = if is64 { rd16(&sb, 0xFE) as usize } else { 32 };
+    if desc_size < 32 || desc_size > bs || !desc_size.is_power_of_two() { return Err(EINVAL); }
+    let groups = (blocks_count - first_data as u64).div_ceil(bpg as u64);
+    if groups > u32::MAX as u64 || (groups as u64) * (ipg as u64) < rd32(&sb, 0) as u64 { return Err(EINVAL); }
+    let groups = groups as u32;
+    // Where the descriptor blocks are: after the superblock, or with meta_bg, from
+    // block s_first_meta_bg on, each in the first group of its "meta group" (after
+    // that group's superblock backup, if it has one).
+    let per_block = (bs / desc_size) as u64;
+    let first_meta_bg = if incompat & INCOMPAT_META_BG != 0 { rd32(&sb, 0x104) as u64 } else { u64::MAX };
+    let gdt_locs: Vec<u64> = (0..(groups as u64).div_ceil(per_block)).map(|i| {
+        if i < first_meta_bg { return first_data as u64 + 1 + i; }
+        let g = i * per_block;
+        first_data as u64 + g * bpg as u64 + group_has_super(&sb, g as u32) as u64
+    }).collect();
+    let mut gdt = Vec::with_capacity(gdt_locs.len() * bs);
+    for &b in &gdt_locs {
+        if b >= blocks_count { return Err(EINVAL); }
+        gdt.extend_from_slice(&get(b * bs as u64, bs)?);
+    }
+    gdt.truncate(groups as usize * desc_size);
+    let ro_compat = if rev >= 1 { rd32(&sb, 100) } else { 0 };
+    let g = Geometry { bs, groups, ipg, bpg, first_data, blocks_count, inodes_count: rd32(&sb, 0), inode_size,
+                       filetype: incompat & INCOMPAT_FILETYPE != 0, gdt_locs, desc_size,
+                       huge_file: ro_compat & RO_COMPAT_HUGE_FILE != 0 };
+    Ok(Ext2Fs {
+        bdev, g, st: Mutex::new(State { sb, gdt, ds: desc_size, meta_dirty: false, last_dir_group: 0 }),
+        ro: AtomicBool::new(ro), ro_only, overlay,
+    })
+}
+
+fn dev_blocks(bdev: &Bdev, bs: usize) -> u64 { bdev.dev.sectors() * 512 / bs as u64 }
+
+/// "ext2", "ext3" or "ext4", by the features the filesystem uses.
+fn flavour(compat: u32, incompat: u32, ro_compat: u32) -> &'static str {
+    if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_META_BG) != 0
+        || ro_compat & !(RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE | 0x4 /* btree_dir */) != 0 { "ext4" }
+    else if compat & COMPAT_HAS_JOURNAL != 0 { "ext3" }
+    else { "ext2" }
+}
+
+/// Mount the ext2/3/4 filesystem on `dev`. `MS_RDONLY` in `flags` mounts it read-only;
 /// read-write fails with EROFS if the device is read-only or the filesystem has
-/// features we can only read.
+/// features we can only read (anything ext3 or ext4).
 pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
     let bdev = bdev::get(dev);
     let sb = bdev.read(1024, 1024)?.data().to_vec();
     if rd16(&sb, 56) != EXT2_MAGIC { return Err(EINVAL); }
     let rev = rd32(&sb, 76);
     let (compat, incompat, ro_compat) = if rev >= 1 { (rd32(&sb, 92), rd32(&sb, 96), rd32(&sb, 100)) } else { (0, 0, 0) };
-    if incompat & !INCOMPAT_FILETYPE != 0 {
-        crate::serial_println!("[ext2] {}: unsupported incompatible features {:#x} (ext3 needing recovery / ext4?)", source, incompat);
+    if incompat & INCOMPAT_JOURNAL_DEV != 0 {
+        crate::serial_println!("[ext2] {}: this is an external journal, not a filesystem", source);
         return Err(EINVAL);
     }
-    let ro_only = if ro_compat & !RO_COMPAT_SUPPORTED != 0 {
+    if incompat & !INCOMPAT_READABLE != 0 {
+        crate::serial_println!("[ext2] {}: unsupported incompatible features {:#x}", source, incompat & !INCOMPAT_READABLE);
+        return Err(EINVAL);
+    }
+    if ro_compat & RO_COMPAT_METADATA_CSUM != 0 && crc32c::raw(!0, &sb[..0x3FC]) != rd32(&sb, 0x3FC) {
+        crate::serial_println!("[ext2] {}: bad superblock checksum", source);
+        return Err(EINVAL);
+    }
+    let ro_only = if incompat & !INCOMPAT_FILETYPE != 0 {
+        Some("ext4 features (read-only here)")
+    } else if ro_compat & !RO_COMPAT_SUPPORTED != 0 {
         Some("unsupported read-only-compatible features")
     } else if compat & COMPAT_HAS_JOURNAL != 0 {
         Some("has a journal (ext3): no journalling here")
@@ -1134,45 +1413,39 @@ pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str) -> Result<(Ar
     let ro = flags & MS_RDONLY != 0;
     if !ro {
         if let Some(why) = ro_only {
-            crate::serial_println!("[ext2] {}: refusing read-write mount: {} (RO_COMPAT {:#x})", source, why, ro_compat);
+            crate::serial_println!("[ext2] {}: refusing read-write mount: {} (INCOMPAT {:#x}, RO_COMPAT {:#x})", source, why, incompat, ro_compat);
             return Err(EROFS);
         }
         if dev.read_only() { return Err(EROFS); }
     }
-    let bs = 1024usize << rd32(&sb, 24);
-    if bs > PAGE { return Err(EINVAL); }
-    let blocks_count = rd32(&sb, 4);
-    let first_data = rd32(&sb, 20);
-    let bpg = rd32(&sb, 32);
-    let ipg = rd32(&sb, 40);
-    if bpg == 0 || ipg == 0 || blocks_count <= first_data { return Err(EINVAL); }
-    let inode_size = if rev >= 1 { rd16(&sb, 88) as usize } else { 128 };
-    let groups = (blocks_count - first_data).div_ceil(bpg);
-    let gdt_block = first_data + 1;
-    let mut gdt = Vec::new();
-    for i in 0..(groups as usize * 32).div_ceil(bs) {
-        gdt.extend_from_slice(bdev.read((gdt_block as u64 + i as u64) * bs as u64, bs)?.data());
+    // A journal that needs recovery: replay it into memory, then read everything
+    // (superblock included) through the replayed blocks.
+    let mut overlay = Overlay::new();
+    if incompat & INCOMPAT_RECOVER != 0 {
+        let jino = rd32(&sb, 0xE0);
+        if compat & COMPAT_HAS_JOURNAL == 0 || jino == 0 {
+            crate::serial_println!("[ext2] {}: needs recovery from an external journal: not supported", source);
+            return Err(EINVAL);
+        }
+        let plain = Arc::new(open_fs(bdev.clone(), Overlay::new(), true, ro_only)?);
+        overlay = journal::replay(&plain, jino, source)?;
     }
-    gdt.truncate(groups as usize * 32);
-    let g = Geometry { bs, groups, ipg, bpg, first_data, blocks_count, inodes_count: rd32(&sb, 0), inode_size,
-                       filetype: incompat & INCOMPAT_FILETYPE != 0, gdt_block };
-    let fs = Arc::new(Ext2Fs {
-        bdev, g, st: Mutex::new(State { sb, gdt, meta_dirty: false, last_dir_group: 0 }),
-        ro: AtomicBool::new(ro), ro_only,
-    });
-    let vsb = SuperBlock::new(bdev::devno_of(dev), "ext2", EXT2_MAGIC as u64, bs as u32, flags & MS_RDONLY, source, Box::new(Ext2Sb { fs: fs.clone() }));
+    let fs = Arc::new(open_fs(bdev, overlay, ro, ro_only)?);
+    let kind = flavour(compat, incompat, ro_compat);
+    let vsb = SuperBlock::new(bdev::devno_of(dev), kind, EXT2_MAGIC as u64, fs.g.bs as u32, flags & MS_RDONLY, source, Box::new(Ext2Sb { fs: fs.clone() }));
     let root = fs.iget(&vsb, ROOT_INO)?;
     if !root.is_dir() { return Err(EINVAL); }
     if !ro { fs.set_clean(false)?; }
     Ok((vsb, root))
 }
 
-/// The "ext2" filesystem type for mount(2): the source is a block device path
+/// The "ext2", "ext3" and "ext4" filesystem types for mount(2) (all the same driver,
+/// which takes whichever of the three it finds): the source is a block device path
 /// (/dev/sdb) or name (sdb).
-pub struct Ext2Type;
+pub struct Ext2Type(&'static str);
 
 impl FileSystemType for Ext2Type {
-    fn name(&self) -> &'static str { "ext2" }
+    fn name(&self) -> &'static str { self.0 }
     fn mount(&self, source: &str, flags: u64, _data: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
         let dev = if source.starts_with('/') {
             let p = vfs::namei::lookup_path(&vfs::current_root(), &vfs::current_cwd(), source, vfs::namei::FOLLOW)?;
@@ -1191,7 +1464,9 @@ impl FileSystemType for Ext2Type {
     }
 }
 
-pub static EXT2_TYPE: Ext2Type = Ext2Type;
+pub static EXT2_TYPE: Ext2Type = Ext2Type("ext2");
+pub static EXT3_TYPE: Ext2Type = Ext2Type("ext3");
+pub static EXT4_TYPE: Ext2Type = Ext2Type("ext4");
 
 // ---------------- an inode-number API (tests, the kernel itself) ----------------
 
@@ -1224,7 +1499,7 @@ impl Ext2 {
     pub fn block_size(&self) -> usize { self.fs.bs() }
     pub fn read_only(&self) -> bool { self.fs.ro.load(Ordering::Relaxed) }
     pub fn free_blocks(&self) -> u32 { rd32(&self.fs.st.lock().sb, 12) }
-    pub fn total_blocks(&self) -> u32 { self.fs.g.blocks_count }
+    pub fn total_blocks(&self) -> u64 { self.fs.g.blocks_count }
     /// (inodes, free inodes)
     pub fn inodes(&self) -> (u32, u32) { let st = self.fs.st.lock(); (rd32(&st.sb, 0), rd32(&st.sb, 16)) }
     pub fn label(&self) -> String {
@@ -1427,6 +1702,8 @@ pub fn init() -> core::result::Result<String, &'static str> {
     crate::block::probe();
     vfs::devfs::add_block_devices();
     mount::register_fs(&EXT2_TYPE);
+    mount::register_fs(&EXT3_TYPE);
+    mount::register_fs(&EXT4_TYPE);
     let devs = crate::block::devices();
     for d in &devs {
         if mount_source(d).is_none() && has_ext2(d) {

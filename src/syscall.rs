@@ -256,6 +256,7 @@ pub mod errno {
     pub const EFBIG: i64 = 27;
     pub const EMLINK: i64 = 31;
     pub const EOVERFLOW: i64 = 75;
+    pub const ENOKEY: i64 = 126;
     /// Kernel-internal (never seen by user space): a sleep was interrupted by a signal
     /// with a handler. Restart the call after the handler if it has SA_RESTART, else EINTR.
     pub const ERESTARTSYS: i64 = 512;

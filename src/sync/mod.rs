@@ -58,7 +58,7 @@
 //!     do I/O).
 //! 14. leaf VFS spinlocks, never nested with each other or held across I/O:
 //!     `SuperBlock::icache`, `Inode::meta`, `Inode::private`, `File::private`,
-//!     `ext2::E2Node::raw`, tmpfs directory maps, `vfs::mount::{MOUNTS, TYPES,
+//!     `ext2::E2Node::{raw, ext_cache}`, tmpfs directory maps, `vfs::mount::{MOUNTS, TYPES,
 //!     DEFERRED}`, `chrdev::DRIVERS`, `bdev::BDEVS`, `devfs::{ROOT, BLOCK_NODES}`,
 //!     `ext2::{DISK, KEEP}`, `pipe` buffers, `usb` per-controller `Xhci`
 //!
