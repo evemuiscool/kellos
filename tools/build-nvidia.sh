@@ -2,6 +2,7 @@
 # Build the OS-independent core of NVIDIA's open GPU kernel driver for rust-os:
 #   tools/build-nvidia.sh  ->  target/nvidia/nv-kernel.o     (link with RUSTOS_NVIDIA=that path)
 #                              target/nvidia/undefined.txt   (symbols our glue must provide)
+#                              target/nvidia/nv-modeset-kernel.o + modeset-undefined.txt (display core)
 #                              target/nvidia/gsp_tu10x.bin   (GSP firmware, Turing; and ucodes)
 # The version is pinned: nv-kernel.o, the GSP firmware and NVIDIA's user-space GL/Vulkan
 # libraries must all be the same release. 610.43.02 is what the development host runs.
@@ -24,6 +25,16 @@ mkdir -p "$out"
 cp "$src/src/nvidia/_out/Linux_x86_64/nv-kernel.o" "$out/nv-kernel.o"
 nm -u "$out/nv-kernel.o" | awk '{print $2}' | sort >"$out/undefined.txt"
 
+# Display core (nvidia-modeset.ko's binary part). On Linux it is a separate module, so it
+# may define the same symbols as nv-kernel.o; we link both into one kernel, so weaken
+# its copy of every such duplicate (today only nvstatusToString, identical code).
+make -C "$src/src/nvidia-modeset" -j"$(nproc)" >"$src/build-modeset.log" 2>&1 || { grep -E "error|\*\*\*" "$src/build-modeset.log" | head -30; exit 1; }
+ms=$src/src/nvidia-modeset/_out/Linux_x86_64/nv-modeset-kernel.o
+dups=$(comm -12 <(nm --defined-only -g "$ms" | awk '{print $3}' | sort) \
+                <(nm --defined-only -g "$out/nv-kernel.o" | awk '{print $3}' | sort))
+objcopy $(for s in $dups; do printf -- '-W %s ' "$s"; done) "$ms" "$out/nv-modeset-kernel.o"
+nm -u "$out/nv-modeset-kernel.o" | awk '{print $2}' | sort >"$out/modeset-undefined.txt"
+
 # GSP firmware: from the host's driver install if it is the same version, else from
 # NVIDIA's .run package (the firmware is not in the open-source repository).
 fw=/lib/firmware/nvidia/$NV_VERSION
@@ -36,4 +47,4 @@ if [ ! -f "$fw/gsp_tu10x.bin" ]; then
 fi
 cp "$fw/gsp_tu10x.bin" "$fw/ucodes_tu10x.bin" "$out/"
 echo "$NV_VERSION" >"$out/VERSION"
-echo "nv-kernel.o $NV_VERSION: $(wc -l <"$out/undefined.txt") undefined symbols -> $out"
+echo "nv-kernel.o $NV_VERSION: $(wc -l <"$out/undefined.txt") undefined symbols, nv-modeset-kernel.o: $(wc -l <"$out/modeset-undefined.txt") -> $out"

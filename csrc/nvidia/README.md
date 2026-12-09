@@ -92,3 +92,30 @@ unmapped, mapped again and checked.
 Not supported (they fail as on a Linux kernel without the feature): `nv_register_sgt`
 (dma-buf imports), NUMA-onlined GPU memory, runtime power management (so RM never
 revokes mappings in practice).
+
+## nvidia-modeset (display core, not linked yet)
+
+`tools/build-nvidia.sh` also builds NVIDIA's display core (the binary part of
+`nvidia-modeset.ko`, with the DisplayPort library and NVKMS) into
+`target/nvidia/nv-modeset-kernel.o`. Like `nv-kernel.o`, it has only
+`.text/.data/.rodata/.bss`: no constructors, TLS or exception tables, even though
+the DisplayPort library is C++ (its `new`/`delete` go through `nvkms_alloc`). Its
+relocations fit `-mcmodel=kernel`. One symbol, `nvstatusToString`, is defined in both
+objects; the script weakens the modeset copy (the code is the same). The undefined
+symbols are listed in `target/nvidia/modeset-undefined.txt`.
+
+On Linux, `kernel-open/nvidia-modeset/nvidia-modeset-linux.c` (2.3k lines) provides
+these 70 symbols. Our glue will be a port of it:
+
+| Group | Count | Symbols | Plan |
+|---|---|---|---|
+| Already provided | 14 | retpoline thunks, `memcpy` | same as for `nv-kernel.o` |
+| libc-like | 17 | `nvkms_mem*`, `str*`, `[v]snprintf`, `alloc/free`, `usleep`, `get_usec`, `yield`, `log`, `copyin/out` | thin wrappers over the C API |
+| Module parameters | 13 | `nvkms_output_rounding_fix`, `disable_hdmi_frl`, `hdmi_deepcolor`, `enable_overlay_layers`, `debug_logging`, ... | constants: Linux's defaults |
+| Sync and timers | 11 | `nvkms_sema_*`, `*_ref_ptr`, `inc/dec_ref`, `alloc_timer[_with_ref_ptr]`, `free_timer` | semaphores + `rk_timer_setup`; timer callbacks run on an `nvq` kthread queue, as Linux runs them on `nvkms_kthread_q` |
+| RM bridge | 4 | `nvkms_call_rm`, `open_gpu`, `close_gpu`, `enumerate_gpus` | needs our equivalent of `nvidia_get_rm_ops` (`kernel-open/nvidia/nv-modeset-interface.c`): `nvidia_dev_get/put` as functions, `rm_kernel_rmapi_op` (in `nv-kernel.o`), GPU list from `nv-pci.c`, probe/remove callbacks |
+| User interface | 7 | `nvkms_open/close/ioctl_from_kapi[_try_pmlock]`, `get_per_open_data`, `event_queue_changed`, `fd_is_nvidia_chardev` | `/dev/nvidia-modeset` (major 195, minor 254): open, ioctl, poll, events |
+| Stubbed | 4 | `nvkms_kernel_supports_syncpts`, `syncpt_op`, `register/unregister_backlight` | Tegra host1x sync points: false. ACPI/platform backlight: NULL, as on a desktop GPU |
+
+Kernel features still missing: none. Timers use `rk_timer_setup` + `mod_timer_ns`.
+Procfs files and `dma_fence` (only used with Tegra sync points) are left out.
