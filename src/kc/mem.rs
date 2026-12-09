@@ -107,6 +107,11 @@ pub extern "C" fn rk_virt_to_phys(p: *const c_void) -> u64 {
     crate::memory::kernel_virt_to_phys(p as u64).unwrap_or(0)
 }
 
+/// Does `[phys, phys+len)` overlap RAM (anything in the boot memory map that isn't a
+/// device or a hole: free, kernel, firmware)?
+#[no_mangle]
+pub extern "C" fn rk_is_ram(phys: u64, len: u64) -> bool { crate::frame::overlaps_ram(phys, phys.saturating_add(len.max(1))) }
+
 #[no_mangle]
 pub extern "C" fn rk_phys_to_virt(p: u64) -> *mut c_void { (crate::memory::phys_offset() + p) as *mut c_void }
 

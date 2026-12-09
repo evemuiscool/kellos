@@ -31,6 +31,105 @@ static int contains(const char *s, const char *w) {
     return 0;
 }
 
+static void vmstats(int fd, struct edu_vmstats *s) { CHECK(ioctl(fd, EDU_IOC_VMSTATS, s) == 0, 0); }
+
+/* A mapping whose pages come from the driver's fault hook: lazily, again after the
+ * driver revokes them, in pieces after munmap splits it, shared with a fork. */
+static void fault_hook_mappings(int fd) {
+    struct edu_vmstats s0, s;
+    vmstats(fd, &s0);
+    volatile unsigned int *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, EDU_MMAP_FAULT);
+    CHECK((long)m > 0, (long)m);
+    if ((long)m <= 0) return;
+    vmstats(fd, &s);
+    CHECK(s.maps == s0.maps + 1 && s.faults == s0.faults, s.faults); /* nothing mapped yet */
+
+    m[0] = 0xcafe0001;                      /* page 0: the driver's uncached RAM page */
+    CHECK(m[1024] == 0x010000ed, m[1024]);  /* page 1: BAR0 (the ID register) */
+    vmstats(fd, &s);
+    CHECK(s.faults == s0.faults + 2, s.faults);
+    CHECK(m[0] == 0xcafe0001, m[0]);        /* no third fault */
+    vmstats(fd, &s);
+    CHECK(s.faults == s0.faults + 2, s.faults);
+
+    /* follow_pfn: the BAR page through this mapping (and through remap_pfn_range). */
+    struct edu_follow fo = { .addr = (unsigned long)&m[1024] };
+    CHECK(ioctl(fd, EDU_IOC_FOLLOW, &fo) == 0 && fo.ret == 0 && fo.pfn == fo.bar0_pfn, fo.ret);
+    volatile unsigned int *mmio = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, EDU_MMAP_MMIO);
+    struct edu_follow fo2 = { .addr = (unsigned long)mmio };
+    CHECK(ioctl(fd, EDU_IOC_FOLLOW, &fo2) == 0 && fo2.ret == 0 && fo2.pfn == fo.bar0_pfn, fo2.ret);
+    munmap((void *)mmio, 4096);
+
+    /* Revoked: both pages fault in again, and the RAM page kept its contents. */
+    CHECK(ioctl(fd, EDU_IOC_REVOKE, 0) == 0, 0);
+    CHECK(m[0] == 0xcafe0001, m[0]);
+    CHECK(m[1024] == 0x010000ed, m[1024]);
+    vmstats(fd, &s);
+    CHECK(s.faults == s0.faults + 4, s.faults);
+
+    /* A fork shares the pages (copy: open), and its exit drops its copy (close). */
+    long pid = fork();
+    if (pid == 0) {
+        m[1] = 0xcafe0002;
+        exit(m[1024] == 0x010000ed ? 0 : 1);
+    }
+    int st = -1;
+    CHECK(wait4(pid, &st, 0, 0) == pid && st == 0, st);
+    CHECK(m[1] == 0xcafe0002, m[1]);
+    vmstats(fd, &s);
+    CHECK(s.opens == s0.opens + 1 && s.closes == s0.closes + 1, s.closes);
+
+    /* munmap of one page splits the VMA (open for the new piece, close for the gone
+     * one); the other page still works; unmapping it closes the last piece. */
+    CHECK(munmap((void *)&m[1024], 4096) == 0, 0);
+    CHECK(m[0] == 0xcafe0001, m[0]);
+    CHECK(munmap((void *)m, 4096) == 0, 0);
+    vmstats(fd, &s);
+    CHECK(s.opens == s0.opens + 2, s.opens);
+    CHECK(s.closes == s0.closes + 3, s.closes);
+    CHECK(s.maps + s.opens == s.closes, s.closes); /* every VMA gone */
+
+    /* Too big for the hook's two pages. */
+    CHECK((long)mmap(0, 3 * 4096, PROT_READ, MAP_SHARED, fd, EDU_MMAP_FAULT) == -22, 0);
+}
+
+/* Pinned user pages: the driver writes them through the kernel's view of the frames,
+ * and a pinned frame outlives the process's mapping of it. */
+static void pinning(int fd) {
+    unsigned char *b = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK((long)b > 0, (long)b);
+    if ((long)b <= 0) return;
+    b[4096] = 1; /* page 0 and 2 untouched: pinning faults them in */
+    struct edu_pin p = { (unsigned long)b, 3, 0 };
+    CHECK(ioctl(fd, EDU_IOC_PIN, &p) == 0, 0);
+    for (int i = 0; i < 3; i++) CHECK(*(unsigned int *)(b + i * 4096) == (0xED000000u | i), *(unsigned int *)(b + i * 4096));
+    munmap(b, 3 * 4096);
+
+    /* Held across munmap, with memory churned meanwhile. */
+    unsigned char *h = mmap(0, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct edu_pin ph = { (unsigned long)h, 2, 1 };
+    CHECK(ioctl(fd, EDU_IOC_PIN, &ph) == 0, 0);
+    munmap(h, 2 * 4096);
+    unsigned char *churn = mmap(0, 1 << 22, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (long i = 0; i < (1 << 22); i += 4096) churn[i] = 0x55;
+    munmap(churn, 1 << 22);
+    CHECK(ioctl(fd, EDU_IOC_UNPIN, 0) == 0, 0); /* both words intact */
+
+    /* Device memory can't be pinned; unaligned or unmapped buffers fail. */
+    void *mmio = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, EDU_MMAP_MMIO);
+    struct edu_pin pm = { (unsigned long)mmio, 1, 0 };
+    CHECK(ioctl(fd, EDU_IOC_PIN, &pm) == -14, 0);  /* EFAULT */
+    munmap(mmio, 4096);
+    struct edu_pin pu = { 0x7000, 1, 0 };
+    CHECK(ioctl(fd, EDU_IOC_PIN, &pu) == -14, 0);
+    struct edu_pin pa = { (unsigned long)b + 1, 1, 0 };
+    CHECK(ioctl(fd, EDU_IOC_PIN, &pa) == -22, 0);  /* EINVAL */
+    /* follow_pfn refuses ordinary memory. */
+    static unsigned int plain;
+    struct edu_follow fo = { .addr = (unsigned long)&plain };
+    CHECK(ioctl(fd, EDU_IOC_FOLLOW, &fo) == 0 && fo.ret == -22, fo.ret);
+}
+
 int main(void) {
     int fd = open("/dev/edu", O_RDWR, 0);
     if (fd < 0) { fail("open /dev/edu", fd); return 1; }
@@ -114,6 +213,9 @@ int main(void) {
     CHECK(st.fact_irqs >= 2 && st.dma_irqs >= 4 && st.raised >= 1, st.irqs);
     CHECK(st.irqs >= st.fact_irqs + st.dma_irqs, st.irqs);
     CHECK(st.msi == 1, st.msi);
+
+    fault_hook_mappings(fd);
+    pinning(fd);
 
     /* Errors. */
     CHECK(ioctl(fd, 0x1234, 0) == -25, 0);                       /* ENOTTY */

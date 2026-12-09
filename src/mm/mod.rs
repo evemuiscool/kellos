@@ -105,8 +105,13 @@ pub const STACK_GAP: u64 = STACK_LIMIT + (1 << 20);
 pub enum FaultPage {
     /// A frame with a `struct Page` (RAM): the mapping takes its own reference.
     Page(PhysAddr),
-    /// A raw frame number (device memory): mapped SPECIAL, no reference.
+    /// A raw frame number (device memory, or RAM the driver keeps alive until the
+    /// VMA's `close`): mapped SPECIAL, no reference.
     Pfn(u64),
+    /// Nothing mapped now: return and let the access fault again (Linux's
+    /// VM_FAULT_NOPAGE without an inserted page). For a driver that would otherwise
+    /// wait on a lock its own unmapping code holds while taking `Mm::vm`.
+    Retry,
 }
 
 /// Why a fault couldn't be resolved, as the signal the process gets.
@@ -136,6 +141,8 @@ pub trait VmOps: Send + Sync {
     fn close(&self, vma: &Vma) {}
     /// What /proc/<pid>/maps shows instead of the file name.
     fn name(&self) -> Option<String> { None }
+    /// For finding a driver's own VMAs (`zap_vmas`).
+    fn as_any(&self) -> Option<&dyn core::any::Any> { None }
 }
 
 /// MAP_SHARED VMAs that may dirty page-cache pages behind the page cache's back (their
@@ -196,7 +203,9 @@ impl Vma {
         f |= if self.flags & VM_ACCESS == 0 { pt::PROTNONE } else { pt::PRESENT };
         if self.flags & VM_EXEC == 0 { f |= pt::NX; }
         if self.is_shared() { f |= pt::SHARED; }
-        if self.pfn.is_some() { f |= pt::SPECIAL | cache_bits(self.cache); }
+        if self.pfn.is_some() { f |= pt::SPECIAL; }
+        // PFN mappings, and driver (`ops`) mappings of device or uncached memory.
+        f |= cache_bits(self.cache);
         f
     }
 
@@ -477,6 +486,19 @@ pub fn populate_pfn(mm: &Mm, vma: &Vma) -> Result<(), i64> {
 }
 
 // ---------------- other address spaces ----------------
+
+/// Unmap every page of every VMA `pred` picks, in every address space (Linux's
+/// unmap_mapping_range on a driver's file: the VMAs stay, later accesses fault and the
+/// driver's `fault` decides). Takes each `Mm::vm`, so don't hold one.
+pub fn zap_vmas(pred: impl Fn(&Vma) -> bool) {
+    if !process::sched_running() { return; }
+    for mm in all_mms() {
+        let vm = mm.vm.lock();
+        let ranges: Vec<(u64, u64)> = vm.vmas.values().filter(|v| pred(v)).map(|v| (v.start, v.end)).collect();
+        for (s, e) in ranges { mm.zap(s, e); }
+        drop(vm);
+    }
+}
 
 /// Every user address space (with an extra reference each: drop them outside locks).
 fn all_mms() -> Vec<MmRef> {

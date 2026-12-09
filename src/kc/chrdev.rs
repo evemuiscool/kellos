@@ -79,6 +79,81 @@ unsafe extern "C" fn strncpy_from_user(dst: *mut c_char, src: *const c_char, cou
     count
 }
 
+// ---------------- pinning user pages ----------------
+
+/// Linux's pin_user_pages (FOLL_LONGTERM): fault in `n` pages of the current process
+/// from `uaddr` (writable ones if `write`: copy-on-write is broken first) and pin each
+/// frame, which then stays allocated and in place until `rk_unpin_user_page`. Device
+/// mappings (no `struct Page`) can't be pinned. Returns the number pinned (all `n`) or
+/// -errno with nothing left pinned. Sleeps.
+///
+/// Limitation: a later fork marks the pinned page copy-on-write in both processes, and
+/// the first write after that moves the writer to a copy (Linux copies pinned pages at
+/// fork instead). Drivers pin buffers of processes that don't fork meanwhile.
+#[no_mangle]
+unsafe extern "C" fn rk_pin_user_pages(uaddr: c_ulong, n: c_ulong, write: bool, phys: *mut u64) -> c_long {
+    crate::sync::percpu::might_sleep();
+    if uaddr % 4096 != 0 { return -EINVAL as c_long; }
+    let Some(len) = n.checked_mul(4096) else { return -EINVAL as c_long };
+    if !matches!(space(uaddr, len), Space::User) { return -EFAULT as c_long; }
+    let Some(mm) = mm::current_mm() else { return -EFAULT as c_long };
+    let mut done = 0u64;
+    let undo = |done: u64| for j in 0..done { crate::page::unpin_page(x86_64::PhysAddr::new(unsafe { *phys.add(j as usize) })) };
+    while done < n {
+        let va = uaddr + done * 4096;
+        if let Err(e) = mm::fault::fault_in(va, va + 4096, write) { undo(done); return -e as c_long; }
+        // Read the entry and pin under the memory lock, which unmapping also takes: the
+        // frame can't go away in between. If it went before, fault it in again.
+        let got = crate::memory::with(|m| {
+            let e = mm::pt::get(m, mm.l4, va);
+            if e & mm::pt::PRESENT == 0 || (write && e & mm::pt::WRITABLE == 0) { return Ok(None); }
+            if e & mm::pt::SPECIAL != 0 { return Err(EFAULT); }
+            let pa = mm::pt::frame_of(e);
+            crate::page::pin_page(x86_64::PhysAddr::new(pa));
+            Ok(Some(pa))
+        });
+        match got {
+            Ok(Some(pa)) => { unsafe { *phys.add(done as usize) = pa }; done += 1; }
+            Ok(None) => continue,
+            Err(e) => { undo(done); return -e as c_long; }
+        }
+    }
+    n as c_long
+}
+
+/// Drop a pin taken by `rk_pin_user_pages`. `dirty`: the device wrote the page (a
+/// page-cache page is then written back).
+#[no_mangle]
+extern "C" fn rk_unpin_user_page(phys: u64, dirty: bool) {
+    let pa = x86_64::PhysAddr::new(phys);
+    if dirty {
+        crate::page::get_page(pa); // mark_dirty_pages consumes one reference
+        mm::mark_dirty_pages(alloc::vec![phys]);
+    }
+    crate::page::unpin_page(pa);
+}
+
+/// Linux's follow_pfn: the frame number mapped at `uaddr` of the current process, if
+/// that is a device mapping (VM_IO or VM_PFNMAP); a driver mapping is faulted in
+/// first. 0 or -errno.
+#[no_mangle]
+unsafe extern "C" fn rk_follow_pfn(uaddr: c_ulong, pfn: *mut c_ulong) -> c_int {
+    crate::sync::percpu::might_sleep();
+    let Some(mm) = mm::current_mm() else { return -EFAULT as c_int };
+    let page = uaddr & !0xFFF;
+    let io = mm.vm.lock().find(page).is_some_and(|v| v.flags & (mm::VM_IO | mm::VM_PFNMAP) != 0);
+    if !io { return -EINVAL as c_int; }
+    for _ in 0..1000 {
+        let e = crate::memory::with(|m| mm::pt::get(m, mm.l4, page));
+        if e & mm::pt::PRESENT != 0 {
+            unsafe { *pfn = mm::pt::frame_of(e) / 4096 };
+            return 0;
+        }
+        if mm::fault::handle(&mm, page, mm::fault::Access::default()).is_err() { return -EFAULT as c_int; }
+    }
+    -EFAULT as c_int
+}
+
 #[no_mangle]
 extern "C" fn access_ok(p: *const c_void, n: c_ulong) -> bool { n == 0 || matches!(space(p as u64, n), Space::User) }
 
@@ -105,7 +180,72 @@ pub struct CVma {
     pub vm_flags: c_ulong,
     pub vm_page_prot: c_ulong,
     pub vm_private_data: *mut c_void,
+    pub vm_ops: *const CVmOps,
     pub rk: *mut Vma,
+}
+
+/// A C driver's vm_operations_struct.
+#[repr(C)]
+pub struct CVmOps {
+    pub open: Option<unsafe extern "C" fn(*mut CVma)>,
+    pub close: Option<unsafe extern "C" fn(*mut CVma)>,
+    pub fault: Option<unsafe extern "C" fn(*mut CVma, c_ulong, bool, *mut c_ulong) -> c_int>,
+}
+
+/// fault's results (rustos/fs.h).
+const RK_FAULT_PFN: c_int = 0;
+const RK_FAULT_RETRY: c_int = 1;
+
+/// The hooks a C driver's mmap left on a VMA: every piece and copy of the VMA shares
+/// this (`open` runs for each new one, `close` for each that goes).
+pub struct CMapping {
+    ops: *const CVmOps,
+    private: *mut c_void,
+    prot: c_ulong,
+}
+
+// The driver's hooks and private data are its business to make thread-safe (as in Linux).
+unsafe impl Send for CMapping {}
+unsafe impl Sync for CMapping {}
+
+impl CMapping {
+    fn cvma(&self, v: &Vma) -> CVma {
+        CVma {
+            vm_start: v.start, vm_end: v.end, vm_pgoff: v.pgoff, vm_flags: v.flags as c_ulong,
+            vm_page_prot: self.prot, vm_private_data: self.private, vm_ops: self.ops, rk: core::ptr::null_mut(),
+        }
+    }
+    fn ops(&self) -> &CVmOps { unsafe { &*self.ops } }
+}
+
+impl mm::VmOps for CMapping {
+    fn fault(&self, vma: &Vma, addr: u64, write: bool) -> core::result::Result<mm::FaultPage, mm::FaultError> {
+        let Some(f) = self.ops().fault else { return Err(mm::FaultError::Bus(mm::BUS_ADRERR)) };
+        let mut cv = self.cvma(vma);
+        let mut pfn: c_ulong = 0;
+        match unsafe { f(&mut cv, vma.index_of(addr), write, &mut pfn) } {
+            RK_FAULT_PFN => Ok(mm::FaultPage::Pfn(pfn)),
+            RK_FAULT_RETRY => Ok(mm::FaultPage::Retry),
+            _ => Err(mm::FaultError::Bus(mm::BUS_ADRERR)),
+        }
+    }
+    fn open(&self, vma: &Vma) {
+        if let Some(f) = self.ops().open { let mut cv = self.cvma(vma); unsafe { f(&mut cv) }; }
+    }
+    fn close(&self, vma: &Vma) {
+        if let Some(f) = self.ops().close { let mut cv = self.cvma(vma); unsafe { f(&mut cv) }; }
+    }
+    fn as_any(&self) -> Option<&dyn core::any::Any> { Some(self) }
+}
+
+/// Unmap every page of the VMAs a C driver mapped with `ops` (and, unless NULL,
+/// `private`) in every process. The VMAs stay; touching them runs `fault` again.
+#[no_mangle]
+extern "C" fn rk_unmap_vmas(ops: *const CVmOps, private: *mut c_void) {
+    mm::zap_vmas(|v| {
+        v.ops.as_ref().and_then(|o| o.as_any()).and_then(|a| a.downcast_ref::<CMapping>())
+            .is_some_and(|c| c.ops == ops && (private.is_null() || c.private == private))
+    });
 }
 
 type Isize = isize;
@@ -178,15 +318,24 @@ impl FileOps for CDevFile {
         let Some(mm_hook) = self.ops().mmap else { return Err(ENODEV) };
         let mut cv = CVma {
             vm_start: vma.start, vm_end: vma.end, vm_pgoff: vma.pgoff, vm_flags: vma.flags as c_ulong,
-            vm_page_prot: 0, vm_private_data: core::ptr::null_mut(), rk: vma,
+            vm_page_prot: 0, vm_private_data: core::ptr::null_mut(), vm_ops: core::ptr::null(), rk: vma,
         };
         let r = unsafe { mm_hook(self.file(f), &mut cv) };
         if r < 0 { return Err(-r as i64); }
-        // The driver may add "don't copy/expand" or I/O bits and drop MAY* bits; nothing else.
-        let add = (mm::VM_DONTCOPY | mm::VM_DONTEXPAND | mm::VM_IO) as c_ulong;
-        let may = (mm::VM_MAYREAD | mm::VM_MAYWRITE | mm::VM_MAYEXEC | mm::VM_MAYSHARE) as c_ulong;
+        // The driver may add "don't copy/expand", I/O and PFN-map bits, and drop access
+        // and MAY* bits (a read-only mapping); nothing else.
+        let add = (mm::VM_DONTCOPY | mm::VM_DONTEXPAND | mm::VM_IO | mm::VM_PFNMAP) as c_ulong;
+        let narrow = (mm::VM_WRITE | mm::VM_EXEC | mm::VM_MAYREAD | mm::VM_MAYWRITE | mm::VM_MAYEXEC | mm::VM_MAYSHARE) as c_ulong;
         vma.flags |= (cv.vm_flags & add) as u32;
-        vma.flags &= !((may & !cv.vm_flags) as u32);
+        vma.flags &= !((narrow & !cv.vm_flags) as u32);
+        // As on Linux, the driver may rebase the offset its fault hook sees.
+        vma.pgoff = cv.vm_pgoff;
+        if !cv.vm_ops.is_null() {
+            // Pages come from the driver's fault hook, with the cache type it set.
+            let Some(cache) = super::mem::cache_type(cv.vm_page_prot as u32) else { return Err(EINVAL) };
+            vma.cache = cache;
+            vma.ops = Some(Arc::new(CMapping { ops: cv.vm_ops, private: cv.vm_private_data, prot: cv.vm_page_prot }));
+        }
         if vma.pfn.is_none() && vma.ops.is_none() {
             crate::serial_println!("[kc] C mmap hook mapped nothing; the mapping is anonymous memory");
         }

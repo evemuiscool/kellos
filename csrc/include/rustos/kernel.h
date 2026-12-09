@@ -144,6 +144,8 @@ static inline unsigned int get_order(unsigned long size) {
     return size <= PAGE_SIZE ? 0 : 64 - __builtin_clzl((size - 1) >> PAGE_SHIFT);
 }
 
+/* Does [phys, phys+len) overlap RAM (as opposed to device memory or a hole)? */
+bool rk_is_ram(u64 phys, u64 len);
 /* Physical address of any mapped kernel address (direct map, heap, image, vmalloc). 0 if unmapped. */
 phys_addr_t rk_virt_to_phys(const volatile void *p);
 /* Direct-map address of RAM (or anything below the end of the physical map). */

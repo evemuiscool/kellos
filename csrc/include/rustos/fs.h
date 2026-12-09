@@ -15,6 +15,17 @@ unsigned long clear_user(void __user *dst, unsigned long n);
 /* Length copied (without the NUL), or -EFAULT. */
 long strncpy_from_user(char *dst, const char __user *src, long count);
 bool access_ok(const void __user *p, unsigned long n);
+
+/* Linux's pin_user_pages(FOLL_LONGTERM): fault in `n` pages from page-aligned `uaddr`
+ * of the calling process (writable if `write`) and pin them; their physical addresses
+ * go to phys[]. Returns n, or -errno with nothing pinned. Device mappings can't be
+ * pinned. Sleeps. */
+long rk_pin_user_pages(unsigned long uaddr, unsigned long n, bool write, u64 *phys);
+/* Undo one page of it; `dirty` if the device wrote it. */
+void rk_unpin_user_page(u64 phys, bool dirty);
+/* Linux's follow_pfn: the frame mapped at `uaddr` of the calling process, which must be
+ * a device mapping (VM_IO/VM_PFNMAP; a driver's fault hook runs if needed). 0 or -errno. */
+int rk_follow_pfn(unsigned long uaddr, unsigned long *pfn);
 #define get_user(x, ptr) ({ __typeof__(*(ptr)) __v; int __e = copy_from_user(&__v, ptr, sizeof(__v)) ? -EFAULT : 0; if (!__e) (x) = __v; __e; })
 #define put_user(x, ptr) ({ __typeof__(*(ptr)) __v = (x); copy_to_user(ptr, &__v, sizeof(__v)) ? -EFAULT : 0; })
 
@@ -86,16 +97,41 @@ static inline pgprot_t pgprot_noncached(pgprot_t p) { (void)p; return (pgprot_t)
 static inline pgprot_t pgprot_writecombine(pgprot_t p) { (void)p; return (pgprot_t){ 1 }; }
 static inline pgprot_t pgprot_cached(pgprot_t p) { (void)p; return (pgprot_t){ 0 }; }
 
+struct vm_operations_struct;
+
 /* The mapping being created by mmap(). vm_flags may be changed by the driver (the
- * VM_DONT* / VM_IO bits are kept; access bits are not widened). */
+ * VM_DONT* / VM_IO / VM_PFNMAP bits are kept; access bits may be dropped, not added).
+ * Inside mmap, vm_start is not known yet (it is 0): map with remap_pfn_range or set
+ * vm_ops and let the fault hook provide pages, rather than computing addresses. */
 struct vm_area_struct {
     unsigned long vm_start, vm_end;
     unsigned long vm_pgoff;     /* the mmap offset in pages */
     unsigned long vm_flags;
     pgprot_t vm_page_prot;      /* write-back unless the driver changes it */
     void *vm_private_data;
-    void *rk;
+    const struct vm_operations_struct *vm_ops;
+    void *rk;                   /* NULL in the vm_ops hooks */
 };
+
+/* A driver's hooks for a mapping (set vma->vm_ops in mmap). They get a copy of the VMA
+ * (vm_private_data and vm_page_prot as mmap left them); changes to it are ignored. */
+#define RK_FAULT_PFN 0     /* *pfn is mapped (no page reference: the driver keeps it alive until close) */
+#define RK_FAULT_RETRY 1   /* nothing mapped now; the access faults again (Linux's VM_FAULT_NOPAGE) */
+#define RK_FAULT_SIGBUS -1
+struct vm_operations_struct {
+    /* A new VMA shares the mapping: a fork's copy, or a piece split off by munmap or
+     * mprotect. Not called for the VMA mmap made. */
+    void (*open)(struct vm_area_struct *vma);
+    /* A VMA (or piece) went away; its pages were unmapped before. May sleep. */
+    void (*close)(struct vm_area_struct *vma);
+    /* Page `pgoff` of the mapping (vm_pgoff at mmap + page index, so stable across
+     * splits) was touched. Runs with the process's VMA lock held: a lock that is also
+     * held around rk_unmap_vmas must only be try-locked here (RK_FAULT_RETRY on failure). */
+    int (*fault)(struct vm_area_struct *vma, unsigned long pgoff, bool write, unsigned long *pfn);
+};
+/* Unmap the pages of every VMA mapped with `ops` (and `private`, unless NULL) in every
+ * process (Linux's unmap_mapping_range): the next access runs the fault hook again. */
+void rk_unmap_vmas(const struct vm_operations_struct *ops, void *private);
 /* Map physical pages `pfn`.. over the whole VMA (addr must be vm_start, size cover it). */
 int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn, unsigned long size, pgprot_t prot);
 int io_remap_pfn_range(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn, unsigned long size, pgprot_t prot);

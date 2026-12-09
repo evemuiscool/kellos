@@ -64,6 +64,7 @@ pub fn handle(mm: &Mm, addr: u64, acc: Access) -> Result<(), FaultError> {
         if vma.flags & VM_WRITE != 0 { flags |= pt::WRITABLE; }
         return match fp {
             FaultPage::Pfn(pfn) => install(mm, page, pfn * PAGE | flags | pt::SPECIAL),
+            FaultPage::Retry => Ok(()),
             FaultPage::Page(pa) => {
                 take_map_ref(pa.as_u64());
                 install(mm, page, pa.as_u64() | flags).inspect_err(|_| drop_map_ref(pa.as_u64()))
@@ -334,10 +335,23 @@ pub fn fault_in(start: u64, end: u64, write: bool) -> Result<(), i64> {
     }
     let mm = current_mm().ok_or(EFAULT)?;
     let mut page = page_down(start);
+    let mut retries = 0;
     while page < end {
         let e = memory::with(|m| pt::get(m, mm.l4, page));
         let ok = e & pt::PRESENT != 0 && e & pt::USER != 0 && (!write || e & pt::WRITABLE != 0);
-        if !ok { handle(&mm, page, Access { write, ..Default::default() }).map_err(|_| EFAULT)?; }
+        if !ok {
+            handle(&mm, page, Access { write, ..Default::default() }).map_err(|_| EFAULT)?;
+            // A driver's fault may ask for a retry (FaultPage::Retry): look again, for
+            // a while (a GPU waking from a power-down takes milliseconds).
+            let e = memory::with(|m| pt::get(m, mm.l4, page));
+            if e & pt::PRESENT == 0 || (write && e & pt::WRITABLE == 0) {
+                retries += 1;
+                if retries > 100_000 { return Err(EFAULT); }
+                crate::process::schedule();
+                continue;
+            }
+        }
+        retries = 0;
         page += PAGE;
     }
     Ok(())

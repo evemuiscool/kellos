@@ -46,6 +46,11 @@ BUILD_BUG_ON(EDU_IOC_DMA_TO_DEVICE != _IOW('E', 2, struct edu_dma));
 BUILD_BUG_ON(EDU_IOC_DMA_FROM_DEVICE != _IOW('E', 3, struct edu_dma));
 BUILD_BUG_ON(EDU_IOC_STATS != _IOR('E', 4, struct edu_stats));
 BUILD_BUG_ON(EDU_IOC_RAISE != _IO('E', 5));
+BUILD_BUG_ON(EDU_IOC_VMSTATS != _IOR('E', 6, struct edu_vmstats));
+BUILD_BUG_ON(EDU_IOC_REVOKE != _IO('E', 7));
+BUILD_BUG_ON(EDU_IOC_PIN != _IOW('E', 8, struct edu_pin));
+BUILD_BUG_ON(EDU_IOC_UNPIN != _IO('E', 9));
+BUILD_BUG_ON(EDU_IOC_FOLLOW != _IOWR('E', 10, struct edu_follow));
 
 struct edu {
     struct pci_dev *pdev;
@@ -58,6 +63,10 @@ struct edu {
     void *dma_cpu;
     dma_addr_t dma_handle;
     atomic64_t irqs, fact_irqs, dma_irqs, raised;
+    atomic64_t vm_faults, vm_maps, vm_opens, vm_closes;
+    u64 uc_page;              /* EDU_MMAP_FAULT page 0: RAM with an uncached physical-map alias */
+    u64 held[16];             /* EDU_IOC_PIN with hold */
+    unsigned int nheld;
 };
 
 /* One instance (QEMU gives at most one in our setups). */
@@ -128,6 +137,50 @@ out:
     return r;
 }
 
+#define EDU_PIN_MAGIC 0xED000000u
+
+static long edu_unpin_held(struct edu *e) {
+    long bad = 0;
+    for (unsigned int i = 0; i < e->nheld; i++) {
+        if (*(u32 *)phys_to_virt(e->held[i]) != (EDU_PIN_MAGIC | i)) bad++;
+        rk_unpin_user_page(e->held[i], true);
+    }
+    e->nheld = 0;
+    return bad;
+}
+
+static long edu_pin(struct edu *e, const struct edu_pin __user *arg) {
+    struct edu_pin p;
+    u64 phys[16];
+    if (copy_from_user(&p, arg, sizeof p)) return -EFAULT;
+    if (!p.pages || p.pages > 16) return -EINVAL;
+    long n = rk_pin_user_pages(p.buf, p.pages, true, phys);
+    if (n < 0) return n;
+    for (unsigned int i = 0; i < p.pages; i++) *(u32 *)phys_to_virt(phys[i]) = EDU_PIN_MAGIC | i;
+    if (!p.hold) {
+        for (unsigned int i = 0; i < p.pages; i++) rk_unpin_user_page(phys[i], true);
+        return 0;
+    }
+    mutex_lock(&e->lock);
+    edu_unpin_held(e);
+    memcpy(e->held, phys, p.pages * sizeof phys[0]);
+    e->nheld = p.pages;
+    mutex_unlock(&e->lock);
+    return 0;
+}
+
+static long edu_follow(struct edu *e, struct edu_follow __user *arg) {
+    struct edu_follow fo;
+    unsigned long pfn = 0;
+    if (copy_from_user(&fo, arg, sizeof fo)) return -EFAULT;
+    fo.ret = rk_follow_pfn(fo.addr, &pfn);
+    fo.pfn = pfn;
+    fo.bar0_pfn = pci_resource_start(e->pdev, 0) >> PAGE_SHIFT;
+    return copy_to_user(arg, &fo, sizeof fo) ? -EFAULT : 0;
+}
+
+static const struct vm_operations_struct edu_vm_ops;
+
 static long edu_ioctl(struct file *f, unsigned int cmd, unsigned long arg) {
     struct edu_file *ef = f->private_data;
     struct edu *e = ef->edu;
@@ -144,6 +197,22 @@ static long edu_ioctl(struct file *f, unsigned int cmd, unsigned long arg) {
         };
         return copy_to_user((void __user *)arg, &s, sizeof s) ? -EFAULT : 0;
     }
+    case EDU_IOC_VMSTATS: {
+        struct edu_vmstats s = {
+            .faults = atomic64_read(&e->vm_faults), .maps = atomic64_read(&e->vm_maps),
+            .opens = atomic64_read(&e->vm_opens), .closes = atomic64_read(&e->vm_closes),
+        };
+        return copy_to_user((void __user *)arg, &s, sizeof s) ? -EFAULT : 0;
+    }
+    case EDU_IOC_REVOKE: rk_unmap_vmas(&edu_vm_ops, e); return 0;
+    case EDU_IOC_PIN: return edu_pin(e, (const struct edu_pin __user *)arg);
+    case EDU_IOC_UNPIN: {
+        mutex_lock(&e->lock);
+        long bad = edu_unpin_held(e);
+        mutex_unlock(&e->lock);
+        return bad;
+    }
+    case EDU_IOC_FOLLOW: return edu_follow(e, (struct edu_follow __user *)arg);
     default: return -ENOTTY;
     }
 }
@@ -184,6 +253,25 @@ static __poll_t edu_poll(struct file *f, poll_table *pt) {
     return atomic64_read(&ef->edu->raised) != ef->seen ? (EPOLLIN | EPOLLRDNORM) : 0;
 }
 
+/* EDU_MMAP_FAULT: page 0 is uc_page (RAM made uncached, as GPU drivers do with
+ * memory the device reads without snooping), page 1 BAR0's first page. Both live as
+ * long as the device, so the mapping needs no reference to them. */
+static int edu_vm_fault(struct vm_area_struct *vma, unsigned long pgoff, bool write, unsigned long *pfn) {
+    struct edu *e = vma->vm_private_data;
+    atomic64_inc(&e->vm_faults);
+    if (pgoff == 0) *pfn = e->uc_page >> PAGE_SHIFT;
+    else if (pgoff == 1) *pfn = pci_resource_start(e->pdev, 0) >> PAGE_SHIFT;
+    else return RK_FAULT_SIGBUS;
+    return RK_FAULT_PFN;
+}
+static void edu_vm_open(struct vm_area_struct *vma) { atomic64_inc(&((struct edu *)vma->vm_private_data)->vm_opens); }
+static void edu_vm_close(struct vm_area_struct *vma) { atomic64_inc(&((struct edu *)vma->vm_private_data)->vm_closes); }
+static const struct vm_operations_struct edu_vm_ops = {
+    .open = edu_vm_open,
+    .close = edu_vm_close,
+    .fault = edu_vm_fault,
+};
+
 static int edu_mmap(struct file *f, struct vm_area_struct *vma) {
     struct edu *e = ((struct edu_file *)f->private_data)->edu;
     unsigned long len = vma->vm_end - vma->vm_start, off = vma->vm_pgoff << PAGE_SHIFT;
@@ -197,6 +285,16 @@ static int edu_mmap(struct file *f, struct vm_area_struct *vma) {
         if (len > EDU_BUF_SIZE) return -EINVAL;
         vma->vm_pgoff = 0;
         return dma_mmap_coherent(&e->pdev->dev, vma, e->dma_cpu, e->dma_handle, EDU_BUF_SIZE);
+    }
+    if (off == EDU_MMAP_FAULT) {
+        if (len > 2 * PAGE_SIZE) return -EINVAL;
+        vma->vm_pgoff = 0;
+        vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+        vma->vm_private_data = e;
+        vma->vm_ops = &edu_vm_ops;
+        vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND;
+        atomic64_inc(&e->vm_maps);
+        return 0;
     }
     return -EINVAL;
 }
@@ -231,6 +329,10 @@ static int edu_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
     dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(28));
     e->dma_cpu = dma_alloc_coherent(&pdev->dev, EDU_BUF_SIZE, &e->dma_handle, GFP_KERNEL);
     if (!e->dma_cpu) { r = -ENOMEM; goto fail_unmap; }
+    e->uc_page = rk_alloc_contig(1, 0);
+    if (!e->uc_page) { r = -ENOMEM; goto fail_dma; }
+    memset(phys_to_virt(e->uc_page), 0, PAGE_SIZE);
+    rk_set_memory_cache(e->uc_page, 1, RK_CACHE_UC);
     if ((r = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX)) < 0) goto fail_dma;
     e->irq = pci_irq_vector(pdev, 0);
     if ((r = request_irq(e->irq, edu_irq, 0, "edu", e))) goto fail_vectors;
@@ -251,6 +353,10 @@ fail_irq:
 fail_vectors:
     pci_free_irq_vectors(pdev);
 fail_dma:
+    if (e->uc_page) {
+        rk_set_memory_cache(e->uc_page, 1, RK_CACHE_WB);
+        rk_free_contig(e->uc_page, 1);
+    }
     dma_free_coherent(&pdev->dev, EDU_BUF_SIZE, e->dma_cpu, e->dma_handle);
 fail_unmap:
     pci_iounmap(pdev, e->mmio);
@@ -265,6 +371,13 @@ static void edu_remove(struct pci_dev *pdev) {
     unregister_chrdev(e->major, "edu");
     free_irq(e->irq, e);
     pci_free_irq_vectors(pdev);
+    /* Like the rest of remove, this assumes nobody has the device open any more
+     * (unbinding is a test hook); unmapping first keeps any stale page table entry
+     * from reaching freed memory. */
+    rk_unmap_vmas(&edu_vm_ops, e);
+    edu_unpin_held(e);
+    rk_set_memory_cache(e->uc_page, 1, RK_CACHE_WB);
+    rk_free_contig(e->uc_page, 1);
     dma_free_coherent(&pdev->dev, EDU_BUF_SIZE, e->dma_cpu, e->dma_handle);
     pci_iounmap(pdev, e->mmio);
     pci_clear_master(pdev);

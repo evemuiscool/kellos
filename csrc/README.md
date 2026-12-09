@@ -89,6 +89,14 @@ naturally. Where Linux uses jiffies, the names say the unit: `mod_timer_ns`,
   with `pgprot_noncached`/`pgprot_writecombine`, `poll_wait`, `_IOWR` & co.
   `fget(fd)`/`fput` turn an fd the caller passed in an ioctl into the `struct file`
   of a C character device (NULL for any other kind of file).
+- **Mappings with a fault hook**: mmap may set `vma->vm_ops` (`open`/`close`/`fault`)
+  instead of mapping up front: `fault` returns a frame number per page (or
+  `RK_FAULT_RETRY`), with the cache type from `vm_page_prot`; `open`/`close` run for
+  each fork copy, split piece and unmap. `rk_unmap_vmas` unmaps a driver's pages in
+  every process (Linux's `unmap_mapping_range`: revocation).
+- **User pages**: `rk_pin_user_pages`/`rk_unpin_user_page` (Linux's
+  `pin_user_pages(FOLL_LONGTERM)`: pinned frames outlive the process's mapping),
+  `rk_follow_pfn` (the frame behind a device mapping), `rk_is_ram`.
 - **Init calls**: `module_init(fn)` (and `core_`/`subsys_`/`device_`/`late_initcall`)
   run from `kc::init()` at boot, after the scheduler, PCI and the VFS are up.
 
@@ -117,6 +125,8 @@ spinlocks an IRQ handler takes use `spin_lock_irqsave`. A C stack overrun panics
 
 `tests/kernel_c.rs` (4 CPUs) and `kernel_c_up` (1 CPU): the C self-tests, then the edu
 driver driven from user space by `user/c/edutest.c` (factorial and DMA completed by
-MSI interrupts, MMIO and DMA buffer mmap, poll, errors), then remove + probe again.
+MSI interrupts, MMIO and DMA buffer mmap, a fault-hook mapping (refault after
+revocation, fork, munmap splits), pinned user pages, `follow_pfn`, poll, errors), then
+remove + probe again.
 `tests/kernel_c_canary.rs`: a C buffer overrun is caught by the stack protector.
 `tests/kernel_c_might_sleep.rs`: a C sleep under a spinlock panics.
