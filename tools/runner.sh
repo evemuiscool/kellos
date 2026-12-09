@@ -21,7 +21,10 @@
 # exit code into pass/fail. Part B tests by name: nvme* (NVMe scratch disks + a GPT
 # disk), ramdisk* (bootloader ramdisk), xhci* (xHCI, USB keyboards, a hub, and key
 # presses injected over QMP), igb* (82576 instead of e1000), nohw* (no PS/2, PIT,
-# HPET, VGA or NIC).
+# HPET, VGA or NIC), fsck* (256 MiB of RAM and, instead of the test disk, a fresh
+# writable scratch ext2 image, target/test-fsck.img, checked with the host's
+# `e2fsck -fn` after QEMU exits: fsck_clean* fails unless it is clean, fsck_crash*
+# only saves the report to target/fsck_crash.log).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -59,7 +62,19 @@ fi
 # ---- QEMU command line ----
 serial=stdio
 $test_mode || serial="${RUSTOS_SERIAL:-stdio}"
-q=(qemu-system-x86_64 -m 1G -serial "$serial" -no-reboot)
+mem=1G
+fsck_img=""
+if $test_mode; then
+  case "$name" in
+    fsck*)
+      mem=256M
+      fsck_img="$ROOT/target/test-fsck.img"
+      rm -f "$fsck_img"
+      truncate -s 512M "$fsck_img"
+      PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
+  esac
+fi
+q=(qemu-system-x86_64 -m "$mem" -serial "$serial" -no-reboot)
 case "$MACHINE" in
   q35) q+=(-machine q35) ;;
   pc)  q+=(-machine pc) ;;
@@ -78,8 +93,10 @@ q+=(-drive "format=raw,file=$img,if=ide,index=0")
 
 qmp=""
 if $test_mode; then
+  if [ -n "$fsck_img" ]; then data="file=$fsck_img,format=raw,if=ide,index=1"
+  else data="file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"; fi
   q+=(-device isa-debug-exit,iobase=0xf4,iosize=0x04 -display none
-      -drive "file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"
+      -drive "$data"
       # edu (PCI 1234:11e8) raises MSIs on command; nvme (1b36:0010, no namespace) is
       # the MSI-X test device. See tests/msi.rs.
       -device edu -device nvme,serial=rustos-msix)
@@ -155,6 +172,18 @@ timeout --foreground "${RUSTOS_TEST_TIMEOUT:-300}" "${q[@]}"
 rc=$?
 [ -n "$keys_pid" ] && { kill "$keys_pid" 2>/dev/null; wait "$keys_pid" 2>/dev/null; }
 set -e
+if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
+  log="$ROOT/target/${name%%-*}.log"
+  set +e
+  PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$fsck_img" > "$log" 2>&1
+  frc=$?
+  set -e
+  echo "runner: e2fsck -fn exit code $frc (report: $log)"
+  cat "$log"
+  case "$name" in
+    fsck_clean*) [ "$frc" = 0 ] || { echo "runner: $name: e2fsck found problems" >&2; exit 1; } ;;
+  esac
+fi
 case $rc in
   33) exit 0 ;;
   124) echo "runner: $name timed out after ${RUSTOS_TEST_TIMEOUT:-300}s" >&2; exit 1 ;;

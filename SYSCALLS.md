@@ -27,26 +27,51 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 103 | syslog | kernel log ring (actions 0-10: read, read-all, read-clear, clear, console level, size); used by `dmesg` |
 
 ## Files
+
+All of these go through the VFS (`src/vfs/`, see `src/vfs/syscalls.rs`): every `*at`
+call takes a real `dirfd` (or `AT_FDCWD`), relative paths start at it, absolute ones
+at the process root. Paths resolve `.`/`..` (across mount points both ways), symlinks
+(40 at most: `ELOOP`), trailing slashes. Up to 1024 descriptors per process; `dup*`,
+`F_DUPFD` and fork share the open file description (offset, status flags), `open`
+makes a new one. Permission bits, owners and times are stored and reported, but not
+enforced: everyone is root.
+
 | # | Name | Notes |
 |---|------|-------|
-| 0, 1, 20 | read, write, writev | files, directories (EISDIR), the tty |
-| 2, 257 | open, openat | `O_CREAT O_EXCL O_TRUNC O_APPEND O_DIRECTORY O_CLOEXEC`; `*at` needs `AT_FDCWD` or an absolute path |
-| 3 | close | |
-| 4, 5, 6, 262 | stat, fstat, lstat, newfstatat | `AT_EMPTY_PATH` supported |
-| 8 | lseek | |
-| 217 | getdents64 | |
-| 21 | access | existence check only |
+| 0, 1, 19, 20 | read, write, readv, writev | files, directories (`EISDIR`), ttys, pipes, FIFOs, sockets, devices |
+| 17, 18, 295, 296 | pread64, pwrite64, preadv, pwritev | |
+| 2, 85, 257 | open, creat, openat | `O_CREAT O_EXCL O_TRUNC O_APPEND O_DIRECTORY O_NOFOLLOW O_CLOEXEC O_NONBLOCK O_PATH`; `O_APPEND` writes are atomic |
+| 3 | close | an unlinked file lives until its last descriptor closes |
+| 4, 5, 6, 262, 332 | stat, fstat, lstat, newfstatat, statx | `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`; real `st_dev`, `st_ino`, `st_nlink`, `st_blocks`, times |
+| 8 | lseek | `SEEK_SET/CUR/END/DATA/HOLE` |
+| 217 | getdents64 | offsets stay valid while the directory changes |
+| 21, 269, 439 | access, faccessat, faccessat2 | existence (everyone is root) |
 | 32, 33, 292 | dup, dup2, dup3 | |
-| 72 | fcntl | `F_DUPFD(_CLOEXEC) F_GETFD F_SETFD F_GETFL F_SETFL`; record locks (`F_GETLK/F_SETLK(W)`, OFD variants) succeed but aren't enforced |
-| 79, 80 | getcwd, chdir | |
-| 83, 258 | mkdir, mkdirat | |
-| 84, 87, 263 | rmdir, unlink, unlinkat | |
-| 16 | ioctl | tty: `TCGETS TCSETS TIOCGWINSZ TIOCGPGRP TIOCSPGRP` |
+| 72 | fcntl | `F_DUPFD(_CLOEXEC) F_GETFD F_SETFD F_GETFL F_SETFL F_GETPIPE_SZ`; record locks (`F_GETLK/F_SETLK(W)`, OFD variants) succeed but are **not enforced** |
+| 73 | flock | succeeds, **not enforced** |
+| 79, 80, 81, 161 | getcwd, chdir, fchdir, chroot | the cwd and root are (mount, dentry) references: getcwd follows renames |
+| 83, 258, 84 | mkdir, mkdirat, rmdir | |
+| 87, 263 | unlink, unlinkat | `AT_REMOVEDIR` |
+| 82, 264, 316 | rename, renameat, renameat2 | atomic within a filesystem, `EXDEV` across; `RENAME_NOREPLACE`, `RENAME_EXCHANGE` |
+| 86, 265 | link, linkat | `AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`; `EXDEV` across filesystems |
+| 88, 266, 89, 267 | symlink, symlinkat, readlink, readlinkat | |
+| 133, 259 | mknod, mknodat | FIFOs, character and block device nodes, sockets, regular files |
+| 90, 91, 268 | chmod, fchmod, fchmodat | stored |
+| 92, 93, 94, 260 | chown, fchown, lchown, fchownat | stored |
+| 132, 235, 261, 280 | utime, utimes, futimesat, utimensat | `UTIME_NOW`, `UTIME_OMIT` |
+| 76, 77, 285 | truncate, ftruncate, fallocate | fallocate: mode 0 only (extends the file) |
+| 74, 75, 162, 306 | fsync, fdatasync, sync, syncfs | write back the page cache and filesystem metadata |
+| 137, 138 | statfs, fstatfs | |
+| 165, 166 | mount, umount2 | types `ext2`, `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
+| 22, 293 | pipe, pipe2 | |
+| 40 | sendfile | |
+| 16 | ioctl | tty: `TCGETS TCSETS[WF] TIOCGWINSZ TIOCSWINSZ TIOCGPGRP TIOCSPGRP FIONREAD TCFLSH ...`; any fd: `FIONBIO FIOCLEX FIONCLEX` |
+| 169 | reboot | `RESTART`, `POWER_OFF` (exits QEMU), `HALT`: all sync and unmount first |
 
 ## Memory
 | # | Name | Notes |
 |---|------|-------|
-| 9 | mmap | `MAP_PRIVATE\|MAP_ANONYMOUS` only (no file mappings), `MAP_FIXED` |
+| 9 | mmap | `MAP_PRIVATE\|MAP_ANONYMOUS` only, `MAP_FIXED`; file mappings go to the file's `mmap` hook, which nothing implements yet (`ENODEV`) |
 | 10 | mprotect | accepted, not enforced |
 | 11 | munmap | |
 | 12 | brk | |
@@ -123,13 +148,10 @@ browse with `debugfs -R 'ls -l /' disk.img`.
   console is a VT100/ANSI terminal (cursor addressing, erase, insert/delete, scroll regions,
   16 colors, alternate screen, cursor reports). Keys send Linux console sequences.
 - **I/O multiplexing**: `poll`, `ppoll`, `select`, `pselect6` over ttys, pipes, sockets, files.
-- **Also**: `readv`, `pread64`, `pwrite64`, `sendfile`, `sendmsg`, `recvmsg`, `ftruncate`,
-  `truncate`, `rename`/`renameat`/`renameat2`, `readlink(at)` (only `/proc/<pid>/exe`),
-  `fchdir`, real `dirfd` support in the `*at` calls, `faccessat`, `statfs`/`fstatfs`,
-  `sysinfo`, `umask`, `getrlimit`/`prlimit64`, `getrusage`, `times`, `gettimeofday`, `time`,
+- **Also**: `sendmsg`, `recvmsg`, `sysinfo`, `umask`, `getrlimit`/`prlimit64`, `getrusage`, `times`, `gettimeofday`, `time`,
   `clock_nanosleep`, `clock_getres`, `sched_getaffinity`, `setsid`/`getsid`, `getgroups`,
-  `getresuid`/`getresgid`. Permission and ownership calls (`chmod`, `chown`, `utimensat`,
-  `setuid`, ...) succeed without effect: everything runs as root. `execve` runs `#!` scripts.
+  `getresuid`/`getresgid`. `setuid` and friends succeed without effect: everything runs
+  as root. `execve` runs `#!` scripts.
 
 ## BusyBox
 
@@ -140,8 +162,10 @@ kernel embeds it: `/bin/<applet>` for all ~400 applets, `/bin/sh` is ash (the in
 rust-os's own C/Rust programs are in `/usr/bin` (and in `/bin` where BusyBox has no
 equivalent). Without a BusyBox build everything still works with rust-os's own shell.
 
-Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console}`,
-`/proc/<pid>/{stat,status,cmdline,comm,exe}`, `/proc/self`, `/proc/{stat,loadavg,mounts}`,
+Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console,kmsg}`
+and `/dev/sd*` (devfs, nodes open through a character-device registry by major/minor),
+`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/}`, `/proc/self`,
+`/proc/{stat,loadavg,mounts,devices,filesystems,meminfo,...}`,
 `/etc/{passwd,group,hostname,shells,profile}`.
 
 ## Python
@@ -150,8 +174,8 @@ CPython 3.13 (static musl, `sqlite3`, `curses`, `zlib`, no `ctypes`/`ssl`/thread
 disk: `/disk/bin/python3` (on `PATH`), stdlib in `/disk/lib/python313.zip`, your own packages in
 `/disk/lib/python3.13/site-packages`. Build with `tools/build-python.sh` (downloads CPython,
 zlib, ncurses, SQLite; needs host python3.13), install with `tools/install-python.sh [image]`
-(default `disk.img`; safe to re-run). Executables run from the disk are cached in memory
-(`fs::EXEC_CACHE`), so only the first start pays for reading the 9 MB binary.
+(default `disk.img`; safe to re-run). Executables are read through the page cache, so
+only the first start pays for reading the 9 MB binary from the disk.
 `threading.Thread.start()` fails until `clone(CLONE_VM)`/futex exist.
 
 ## Job control
@@ -161,8 +185,9 @@ SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU stop a process (default action), SIGCONT resumes
 `WCONTINUED` report. With `ISIG`, ^C/^\\/^Z (keyboard or input bytes) send
 SIGINT/SIGQUIT/SIGTSTP to the foreground process group; a background group reading
 the terminal gets SIGTTIN (or `EIO` if it ignores it). When a parent exits, its stopped
-children get SIGHUP + SIGCONT. `/dev/fd/N`, `/proc/self/fd/N` and `/dev/std{in,out,err}`
-open (or stat) the caller's own descriptor N, which bash's `<(cmd)` relies on.
+children get SIGHUP + SIGCONT. `/proc/<pid>/fd/N` are "magic" links: opening one
+opens the same file as descriptor N (a pipe too), which bash's `<(cmd)` relies on;
+`/dev/fd` -> `/proc/self/fd` and `/dev/std{in,out,err}` -> `/proc/self/fd/{0,1,2}`.
 
 ## Shells
 

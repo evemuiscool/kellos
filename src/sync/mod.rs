@@ -26,33 +26,54 @@
 //! A lock may only be taken while holding locks that come *earlier* in this list.
 //! (Locks on the same line are never held together.) Keep this list accurate.
 //!
-//! Sleeping locks (outermost; never taken under a spinlock):
-//! 1. `ext2::DISK` (Mutex<Ext2>)
-//! 2. `fs::FileRef` (Mutex<OpenFile>): taken alone, or after `ext2::DISK` is *not* held
-//!    (file I/O takes the file, then the filesystem)
-//! 3. `ahci::AhciDisk::mem`, `nvme::Controller::st` (Mutex): held across a command,
+//! Sleeping locks (outermost; never taken under a spinlock), in order:
+//! 1. `vfs::mount::NAMESPACE` (mount/umount: changes to the mount tree)
+//! 2. `SuperBlock::rename_lock` (cross-directory rename and RENAME_EXCHANGE, per fs)
+//! 3. `File::pos` (an open file's offset: held across one read/write/lseek/getdents)
+//! 4. `Inode::lock` (directory operations on that directory: parent before child,
+//!    and for rename the two parents in address order; a regular file's writes and
+//!    truncate, which makes O_APPEND atomic)
+//! 5. `AddressSpace::wb_lock` (one writeback of a mapping at a time)
+//! 6. page locks (`PG_LOCKED` in `page::Page`, sleeping on `page::PAGE_WQ`): file
+//!    pages, held while a page is read in, written to, written back or truncated.
+//!    Two page locks are taken only in ascending index order, on one mapping.
+//! 7. `ext2::E2Node::io` (one file's block map; held across data I/O and freeing)
+//! 8. `ext2::Ext2Fs::st` (allocation: superblock, group descriptors, bitmaps)
+//! 9. buffer-cache page locks (`vfs::bdev`, the block device's mapping: held only
+//!    inside `Bdev::modify`/reads of one block, never two at once)
+//! 10. `ahci::AhciDisk::mem`, `nvme::Controller::st` (Mutex): held across a command,
 //!    including the sleep waiting for its completion
 //!
-//! Spinlocks, process/softirq context only (`SpinLockNoIrq`):
-//! 4. `net::NET` (the whole network stack)
-//! 5. `usb` per-controller `Xhci`; `pipe` buffers; `fs` RAM inodes (`Node`)
+//! Spinlocks, process/softirq context only (`SpinLockNoIrq`), in order:
+//! 11. `net::NET` (the whole network stack)
+//! 12. `vfs::pagecache::LRU` (global page LRU) -> `AddressSpace::pages` (page tree)
+//!     -> `AddressSpace::dirty`; `pagecache::DIRTY_MAPPINGS`
+//! 13. `vfs::dentry::LRU`, `Dentry::inner`: one at a time (never nested, also not one
+//!     dentry's `inner` inside another's). Dentries and inodes are never *dropped*
+//!     under them: victims are collected and dropped after unlocking (dropping can
+//!     do I/O).
+//! 14. leaf VFS spinlocks, never nested with each other or held across I/O:
+//!     `SuperBlock::icache`, `Inode::meta`, `Inode::private`, `File::private`,
+//!     `ext2::E2Node::raw`, tmpfs directory maps, `vfs::mount::{MOUNTS, TYPES,
+//!     DEFERRED}`, `chrdev::DRIVERS`, `bdev::BDEVS`, `devfs::{ROOT, BLOCK_NODES}`,
+//!     `ext2::{DISK, KEEP}`, `pipe` buffers, `usb` per-controller `Xhci`
 //!
 //! IRQ-saving spinlocks (`SpinLock`), in order:
-//! 6. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one):
+//! 15. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one):
 //!    `net::NET_WQ`, `tty::TTY_WQ`, pipe `readq`/`writeq`, process `child_wq`, futex waiters,
 //!    `workqueue::{WORK_WQ, DONE_WQ}`, `tasklet::KSOFTIRQD_WQ`, `ahci`/`nvme` `COMPLETION_WQ`, ...
 //!    Wait conditions run with no queue lock held, so they may take any lock.
-//! 7. `process::SCHED` (process table, run state). Never wake a `WaitQueue` under it.
-//! 8. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
+//! 16. `process::SCHED` (process table, run state). Never wake a `WaitQueue` under it.
+//! 17. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
 //!    except `TERMIOS` -> others in `set_termios`), `keyboard::{DECODER, RAW, QUEUE}` (the
-//!    xHCI event work holds its `Xhci` (5) while feeding `RAW`)
-//! 9. `vga::WRITER` -> `fbcon::FB`
-//! 10. `serial::SERIAL1` -> `klog::RING`
-//! 11. `memory::MEMORY` -> heap `allocator::ALLOCATOR` -> `frame::BUDDY`, `vmm::{VMALLOC, IOREMAP}`
+//!    xHCI event work holds its `Xhci` (14) while feeding `RAW`)
+//! 18. `vga::WRITER` -> `fbcon::FB`
+//! 19. `serial::SERIAL1` -> `klog::RING`
+//! 20. `memory::MEMORY` -> heap `allocator::ALLOCATOR` -> `frame::BUDDY`, `vmm::{VMALLOC, IOREMAP}`
 //!     (MEMORY's users allocate; heap growth takes the frame allocator and vmalloc)
-//! 12. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
+//! 21. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
 //!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `nvme::CONTROLLERS`,
-//!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS, ACK_REGS}`, `fs::EXEC_CACHE`, `hw::SKIPPED`,
+//!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS, ACK_REGS}`, `hw::SKIPPED`,
 //!     `workqueue::Q` (queue, item state and flush sequence numbers; wakes happen after
 //!     it is dropped), `tasklet::LIST`,
 //!     `time::TSC_SOURCE`, `timer::BASE` (the timer heap; callbacks run without it, so a
@@ -64,6 +85,10 @@
 //! ordered like process context, minus anything that sleeps. The NET tasklet only
 //! `try_lock`s `net::NET`. Work items run in kworker threads with nothing held, like
 //! any task, and may sleep.
+//!
+//! Process-table rule: `SCHED` (16) is held by `with_current`/`with_sched`, so nothing
+//! that holds a dentry, inode, file or mount reference may *drop the last one* inside
+//! those closures (exit, execve, dup2 and close take them out and drop them after).
 //!
 //! Any lock may be held while calling the heap allocator (`ALLOCATOR` and below are leaves
 //! with respect to everything above them), and `serial_println!` may be used under any
