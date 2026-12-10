@@ -248,8 +248,8 @@ pub struct Process {
     /// Kernel threads: stop flag and exit notification.
     pub kthread: Option<Arc<crate::kthread::KthreadInfo>>,
     /// Log this process's syscalls (see `syscall::strace`): set by execve when the
-    /// environment has RUSTOS_STRACE=1, inherited by fork.
-    pub strace: bool,
+    /// environment has RUSTOS_STRACE=1 (2: every syscall), inherited by fork. 0: off.
+    pub strace: u8,
     /// set_tid_address / CLONE_CHILD_CLEARTID: at exit, write 0 there and futex-wake it
     /// (pthread_join waits on it).
     pub clear_child_tid: u64,
@@ -280,7 +280,7 @@ impl Process {
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
-            strace: false, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
+            strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
         }
     }
@@ -1329,15 +1329,15 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     let (tid, clear_tid, robust) = with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list)));
     if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
     if clear_tid != 0 && syscall::write_user(clear_tid, 0u32).is_ok() { crate::futex::wake_any(clear_tid, 1); }
-    let strace = envp.iter().any(|e| e == "RUSTOS_STRACE=1");
-    if strace { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
+    let strace = envp.iter().find_map(|e| match e.as_str() { "RUSTOS_STRACE=1" => Some(1u8), "RUSTOS_STRACE=2" => Some(2), _ => None }).unwrap_or(0);
+    if strace != 0 { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
     let new_l4 = loaded.mm.l4;
     let (old, fx_init, _closed, _old_exe, _old_fds, vfork) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
-        p.strace |= strace;
+        p.strace = p.strace.max(strace);
         p.sig.exec_reset();
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();

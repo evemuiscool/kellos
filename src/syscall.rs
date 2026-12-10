@@ -358,7 +358,8 @@ pub static STRACE_USED: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// metal, where the kernel log on the USB stick is all there is): run a program with
 /// RUSTOS_STRACE=1 in its environment and the kernel logs, for it and its children,
 /// every syscall that takes a path (with the path), every ioctl, and every call that
-/// fails: `[strace] pid name nr(args) [path] = result`.
+/// fails: `[strace] pid name nr(args) [path] = result`. RUSTOS_STRACE=2 logs every
+/// syscall.
 mod strace {
     use super::nr;
     /// The argument holding a path, for syscalls that take one.
@@ -446,7 +447,8 @@ mod strace {
 extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
     let (a0, a1, a2, a3, a4, a5) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
-    let traced = STRACE_USED.load(Ordering::Relaxed) && process::with_current(|p| p.strace);
+    let trace_level = if STRACE_USED.load(Ordering::Relaxed) { process::with_current(|p| p.strace) } else { 0 };
+    let traced = trace_level != 0;
     let (nr_in, args) = (f.rax, [a0, a1, a2, a3, a4, a5]);
     let path = if traced { strace::path_arg(nr_in, &args).map(|p| read_cstr(p, 4096).unwrap_or_else(|e| alloc::format!("<bad path {}>", e))) } else { None };
     if traced && nr_in == nr::EXECVE {
@@ -613,7 +615,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         Ok(v) => v,
         Err(e) => (-e) as u64,
     };
-    if traced && (path.is_some() || strace::wanted(nr_in, ret)) {
+    if traced && (trace_level >= 2 || path.is_some() || strace::wanted(nr_in, ret)) {
         let name = process::with_current(|p| p.name.clone());
         let r = if (ret as i64) < 0 && (ret as i64) > -4096 { alloc::format!("-{}", -(ret as i64)) } else { alloc::format!("{:#x}", ret) };
         match &path {
