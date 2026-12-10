@@ -208,11 +208,23 @@ int main(int argc, char **argv) {
         out("usage: nvkms VERSION\n");
         return 2;
     }
-    /* The GPU's node exists once nvidia probed one (csrc/nvidia/nv-pci.c). Not
-     * opened: that would bring the GPU up (and the close shut it down again). */
+    /* The GPU's node exists once nvidia probed one (csrc/nvidia/nv-pci.c). NVKMS only
+     * opens GPUs RM already has attached (nvkms-rm.c OpenDevice walks
+     * GPU_GET_ATTACHED_IDS), so like X or nvidia-persistenced we hold /dev/nvidia0
+     * open for the whole run: the first open brings the GPU up (rm_init_adapter),
+     * the last close shuts it down. */
     kmsg = open("/dev/kmsg", O_WRONLY, 0);
     struct stat st;
     int have_gpu = stat("/dev/nvidia0", &st) == 0;
+    int gfd = -1;
+    if (have_gpu) {
+        out("nvkms: opening /dev/nvidia0 (GPU bring-up)...\n");
+        gfd = open("/dev/nvidia0", O_RDWR, 0);
+        if (gfd < 0) {
+            fail("open /dev/nvidia0 (see the kernel log for rm_init_adapter)", gfd);
+            return 1;
+        }
+    }
 
     fd = open("/dev/nvidia-modeset", O_RDWR, 0);
     if (fd < 0) {
@@ -249,6 +261,8 @@ int main(int argc, char **argv) {
     }
     if (r != 0 || alloc.reply.status != NVKMS_ALLOC_DEVICE_STATUS_SUCCESS) {
         fail("ALLOC_DEVICE status", alloc.reply.status);
+        close(fd);
+        close(gfd);
         return 1;
     }
     NvKmsDeviceHandle dev = alloc.reply.deviceHandle;
@@ -313,6 +327,7 @@ int main(int argc, char **argv) {
     r = nvkms(NVKMS_IOCTL_FREE_DEVICE, &fr, sizeof fr);
     if (r != 0) fail("FREE_DEVICE", r);
     close(fd);
+    close(gfd);
 
     out("nvkms: ");
     out_num(connected);

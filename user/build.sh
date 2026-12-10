@@ -23,6 +23,7 @@ for src in c/*.c; do
     extra=()
     [ "$name" = nvctl ] && extra=("${NVINC[@]}")
     [ "$name" = nvkms ] && extra=("${NVKMSINC[@]}")
+    [ "$name" = nvscan ] && extra=("${NVINC[@]}" "${NVKMSINC[@]}")
     gcc "${CFLAGS[@]}" "${extra[@]}" c/crt.c "$src" -o "bin/$name"
 done
 

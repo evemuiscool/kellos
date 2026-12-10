@@ -4,7 +4,8 @@
 //! QEMU has no NVIDIA GPU: this covers what RM does without one: its core init, and
 //! the control device /dev/nvidiactl, driven from user space by user/c/nvctl.c the way
 //! NVIDIA's libraries start (version check, RM client, build-version control call),
-//! and NVKMS (nvidia-modeset) through /dev/nvidia-modeset, driven by user/c/nvkms.c.
+//! and NVKMS (nvidia-modeset) through /dev/nvidia-modeset, driven by user/c/nvkms.c
+//! (and user/c/nvscan.c, which sets a mode on bare metal).
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
@@ -75,6 +76,17 @@ mod nv {
         assert!(out.contains("nvkms: no GPU (ALLOC_DEVICE status"), "{}", out);
         // ...and the same line in the kernel log, through /dev/kmsg.
         assert!(log().lines().any(|l| l.ends_with("] nvkms: no GPU (ALLOC_DEVICE status 4)")), "{}", log());
+    }
+
+    /// user/c/nvscan.c: with no GPU it stops before touching NVKMS or RM.
+    #[cfg(rustos_nvidia_modeset)]
+    pub fn nvscan() {
+        let (st, out) = run(&["/usr/bin/nvscan", VERSION]);
+        serial_println!("{}", out.trim_end());
+        assert_eq!(st, exited(0), "nvscan:\n{}", out);
+        assert!(out.contains("nvscan: no GPU"), "{}", out);
+        assert_eq!(run(&["/usr/bin/nvscan"]).0, exited(2), "nvscan without a version must print its usage");
+        assert_eq!(run(&["/usr/bin/nvscan", VERSION, "12x"]).0, exited(2), "a bad size must be refused");
     }
 
     pub fn log() -> String { String::from_utf8_lossy(&rust_os::klog::snapshot()).into_owned() }
@@ -165,6 +177,7 @@ fn modeset_from_user_space() {
     #[cfg(rustos_nvidia_modeset)]
     {
         nv::nvkms();
+        nv::nvscan();
         nv::nvctl();
     }
     #[cfg(not(rustos_nvidia_modeset))]
