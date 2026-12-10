@@ -549,43 +549,60 @@ pub fn user_phys(ptr: u64) -> Result<u64, i64> {
     })
 }
 
-pub fn user_slice<'a>(ptr: u64, len: u64) -> Result<&'a [u8], i64> {
-    if len == 0 { return Ok(&[]); } // the pointer may be anything (even null) when empty
-    check_user(ptr, len, false)?;
-    Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+/// Read `dst.len()` bytes of the current process's memory at `ptr`. Survives the
+/// memory being unmapped meanwhile (EFAULT; see uaccess.rs).
+pub fn copy_from_user(dst: &mut [u8], ptr: u64) -> Result<(), i64> {
+    if dst.is_empty() { return Ok(()); } // the pointer may be anything (even null) when empty
+    check_user(ptr, dst.len() as u64, false)?;
+    crate::uaccess::copy_from_user(dst, ptr)
 }
 
-pub fn user_slice_mut<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], i64> {
-    if len == 0 { return Ok(&mut []); }
-    check_user(ptr, len, true)?;
-    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+/// Write `src` to the current process's memory at `ptr`.
+pub fn copy_to_user(ptr: u64, src: &[u8]) -> Result<(), i64> {
+    if src.is_empty() { return Ok(()); }
+    check_user(ptr, src.len() as u64, true)?;
+    crate::uaccess::copy_to_user(ptr, src)
+}
+
+/// A copy of `len` bytes of user memory (callers bound `len`).
+pub fn user_bytes(ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
+    if len == 0 { return Ok(Vec::new()); }
+    check_user(ptr, len, false)?; // before allocating: `len` may be absurd
+    let mut v = alloc::vec![0u8; len as usize];
+    crate::uaccess::copy_from_user(&mut v, ptr)?;
+    Ok(v)
 }
 
 pub fn write_user<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
-    check_user(ptr, core::mem::size_of::<T>() as u64, true)?;
-    unsafe { (ptr as *mut T).write_unaligned(value) };
-    Ok(())
+    let b = unsafe { core::slice::from_raw_parts(&value as *const T as *const u8, core::mem::size_of::<T>()) };
+    copy_to_user(ptr, b)
 }
 
+/// `T` must be valid for any bit pattern (integers, arrays and structs of them).
 pub fn read_user<T: Copy>(ptr: u64) -> Result<T, i64> {
-    check_user(ptr, core::mem::size_of::<T>() as u64, false)?;
-    Ok(unsafe { (ptr as *const T).read_unaligned() })
+    let mut v = core::mem::MaybeUninit::<T>::zeroed();
+    let b = unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, core::mem::size_of::<T>()) };
+    copy_from_user(b, ptr)?;
+    Ok(unsafe { v.assume_init() })
 }
 
 /// Copy a NUL-terminated string out of user memory.
 pub fn read_cstr(ptr: u64, max: usize) -> Result<String, i64> {
     let mut out = Vec::new();
     let mut p = ptr;
+    let mut chunk = [0u8; 256];
     loop {
+        // Never past the end of a page: the string may end just before an unmapped one.
         let page_end = (p & !0xFFF) + 0x1000;
-        let chunk = user_slice(p, page_end - p)?;
-        if let Some(i) = chunk.iter().position(|&b| b == 0) {
+        let n = ((page_end - p) as usize).min(chunk.len());
+        copy_from_user(&mut chunk[..n], p)?;
+        if let Some(i) = chunk[..n].iter().position(|&b| b == 0) {
             out.extend_from_slice(&chunk[..i]);
             break;
         }
-        out.extend_from_slice(chunk);
+        out.extend_from_slice(&chunk[..n]);
         if out.len() > max { return Err(ENAMETOOLONG); }
-        p = page_end;
+        p += n as u64;
     }
     if out.len() > max { return Err(ENAMETOOLONG); }
     String::from_utf8(out).map_err(|_| EINVAL)
@@ -681,7 +698,7 @@ fn sys_clone3(f: &SyscallFrame, args: u64, size: u64) -> SysResult {
     let a: [u64; 8] = read_user(args)?;
     if size > 64 {
         // Fields we don't know must be zero.
-        let rest = user_slice(args + 64, size - 64)?;
+        let rest = user_bytes(args + 64, size - 64)?;
         if rest.iter().any(|&b| b != 0) { return Err(E2BIG); }
     }
     let [flags, _pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls] = a;
@@ -762,10 +779,10 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
 }
 
 fn sys_uname(buf: u64) -> SysResult {
-    let out = user_slice_mut(buf, 65 * 6)?;
-    out.fill(0);
+    let mut out = [0u8; 65 * 6];
     let fields: [&[u8]; 6] = [b"rust-os", b"rust-os", b"0.2.0", b"#1 rust-os", b"x86_64", b"(none)"];
     for (i, f) in fields.iter().enumerate() { out[i * 65..i * 65 + f.len()].copy_from_slice(f); }
+    copy_to_user(buf, &out)?;
     Ok(0)
 }
 
@@ -814,11 +831,12 @@ pub fn rand_u64() -> u64 {
 }
 
 fn sys_getrandom(buf: u64, len: u64) -> SysResult {
-    let out = user_slice_mut(buf, len.min(1 << 20))?;
+    let mut out = alloc::vec![0u8; len.min(1 << 20) as usize];
     for chunk in out.chunks_mut(8) {
         let r = rand_u64().to_le_bytes();
         chunk.copy_from_slice(&r[..chunk.len()]);
     }
+    copy_to_user(buf, &out)?;
     Ok(out.len() as u64)
 }
 
@@ -863,7 +881,7 @@ fn write_sockaddr(addr: u64, lenp: u64, ip: crate::net::Ip, port: u16) -> Result
     b[4..8].copy_from_slice(&ip);
     let avail: u32 = if lenp != 0 { read_user(lenp)? } else { 16 };
     let n = (avail as usize).min(16);
-    user_slice_mut(addr, n as u64)?.copy_from_slice(&b[..n]);
+    copy_to_user(addr, &b[..n])?;
     if lenp != 0 { write_user(lenp, 16u32)?; }
     Ok(())
 }
@@ -910,19 +928,21 @@ pub(crate) fn sock_recv(id: u32, out: &mut [u8]) -> Result<(usize, crate::net::I
 fn sys_sendto(fd: u64, buf: u64, len: u64, addr: u64, alen: u64) -> SysResult {
     let id = socket_of(fd)?;
     let to = if addr != 0 { Some(read_sockaddr(addr, alen)?) } else { None };
-    sock_send(id, user_slice(buf, len)?, to)
+    crate::vfs::syscalls::write_from_user(buf, len, |k, _| sock_send(id, k, to).map(|n| n as usize))
 }
 
 fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, alen: u64) -> SysResult {
     const MSG_DONTWAIT: u64 = 0x40;
     let id = socket_of(fd)?;
-    let out = user_slice_mut(buf, len)?;
+    check_user(buf, len, true)?;
+    let mut out = alloc::vec![0u8; len.min(1 << 20) as usize];
     let (n, ip, port) = if flags & MSG_DONTWAIT != 0 {
         crate::net::poll();
-        crate::net::recv(id, out)?.ok_or(EAGAIN)?
+        crate::net::recv(id, &mut out)?.ok_or(EAGAIN)?
     } else {
-        sock_recv(id, out)?
+        sock_recv(id, &mut out)?
     };
+    copy_to_user(buf, &out[..n])?;
     write_sockaddr(addr, alen, ip, port)?;
     Ok(n as u64)
 }
@@ -1044,7 +1064,7 @@ fn sys_sysinfo(buf: u64) -> SysResult {
     b[40..48].copy_from_slice(&total.saturating_sub(used).to_le_bytes()); // freeram
     b[80..82].copy_from_slice(&(process::process_count() as u16).to_le_bytes());
     b[104..108].copy_from_slice(&1u32.to_le_bytes());                    // mem_unit
-    user_slice_mut(buf, 112)?.copy_from_slice(&b);
+    copy_to_user(buf, &b)?;
     Ok(0)
 }
 
@@ -1055,7 +1075,7 @@ fn sys_syslog(action: u64, buf: u64, len: u64) -> SysResult {
         crate::klog::SyslogResult::Value(v) => Ok(v as u64),
         crate::klog::SyslogResult::Data(d) => {
             if d.is_empty() { return Ok(0); }
-            user_slice_mut(buf, d.len() as u64)?.copy_from_slice(&d);
+            copy_to_user(buf, &d)?;
             Ok(d.len() as u64)
         }
     }
@@ -1092,7 +1112,8 @@ fn sys_sendmsg(fd: u64, msg: u64) -> SysResult {
     let (name, namelen, iov) = read_msghdr(msg)?;
     let to = if name != 0 && namelen > 0 { Some(read_sockaddr(name, namelen)?) } else { None };
     let mut data = Vec::new();
-    for (base, len) in iov { data.extend_from_slice(user_slice(base, len)?); }
+    if iov.iter().map(|v| v.1).sum::<u64>() > 1 << 24 { return Err(EMSGSIZE); }
+    for (base, len) in iov { data.extend_from_slice(&user_bytes(base, len)?); }
     sock_send(id, &data, to)
 }
 
@@ -1112,7 +1133,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     for (base, len) in iov {
         if off >= n { break; }
         let k = (len as usize).min(n - off);
-        user_slice_mut(base, k as u64)?.copy_from_slice(&buf[off..off + k]);
+        copy_to_user(base, &buf[off..off + k])?;
         off += k;
     }
     if name != 0 { write_sockaddr(name, msg + 8, ip, port)?; }

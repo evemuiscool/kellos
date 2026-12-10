@@ -19,7 +19,7 @@ use crate::syscall::errno::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
@@ -111,10 +111,17 @@ fn wait(uaddr: u64, private: bool, val: u32, bitset: u32, deadline: Option<u64>)
     let k = key(uaddr, private)?;
     let w = Arc::new(Waiter { pid: process::current_pid(), bitset, woken: AtomicBool::new(false), key: SpinLock::new(k), wq: WaitQueue::new() });
     {
-        let mut t = TABLE.lock();
         // The word can't change under us in a way that matters: a waker must take TABLE.
-        let cur = unsafe { core::ptr::read_volatile(uaddr as *const u32) };
-        if cur != val { return Err(EAGAIN); }
+        // It may have gone since `key` faulted it in (reclaimed, or unmapped by another
+        // thread): then fault it in again outside the lock (EFAULT if it's gone for good).
+        let mut t = loop {
+            let t = TABLE.lock();
+            match crate::uaccess::load_u32(uaddr) {
+                Ok(cur) if cur != val => return Err(EAGAIN),
+                Ok(_) => break t,
+                Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, false)?; }
+            }
+        };
         t.entry(k).or_default().push_back(w.clone());
     }
     // Restartable only without a timeout (a restart would start the timeout again).
@@ -179,12 +186,16 @@ fn requeue(uaddr: u64, uaddr2: u64, private: bool, n: u32, n2: u32, cmp: Option<
     let mut woken = Vec::new();
     let mut moved = 0u64;
     {
-        let mut t = TABLE.lock();
-        if let Some(c) = cmp {
-            // Checked (made present) by `key` just above.
-            let cur = unsafe { core::ptr::read_volatile(uaddr as *const u32) };
-            if cur != c { return Err(EAGAIN); }
-        }
+        // As in `wait`: refault and retry if the word went away.
+        let mut t = loop {
+            let t = TABLE.lock();
+            let Some(c) = cmp else { break t };
+            match crate::uaccess::load_u32(uaddr) {
+                Ok(cur) if cur != c => return Err(EAGAIN),
+                Ok(_) => break t,
+                Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, false)?; }
+            }
+        };
         take_waiters(&mut t, k1, n, BITSET_MATCH_ANY, &mut woken);
         if k1 != k2 {
             let mut movers = Vec::new();
@@ -223,16 +234,22 @@ fn wake_op(uaddr: u64, uaddr2: u64, private: bool, n: u32, n2: u32, encoded: u32
     if shift { if oparg > 31 { return Err(EINVAL); } oparg = 1 << oparg; }
     let mut woken = Vec::new();
     {
-        let mut t = TABLE.lock();
-        let word = unsafe { &*(uaddr2 as *const AtomicU32) };
-        let old = match op {
-            0 => word.swap(oparg, Ordering::SeqCst),          // SET
-            1 => word.fetch_add(oparg, Ordering::SeqCst),     // ADD
-            2 => word.fetch_or(oparg, Ordering::SeqCst),      // OR
-            3 => word.fetch_and(!oparg, Ordering::SeqCst),    // ANDN
-            4 => word.fetch_xor(oparg, Ordering::SeqCst),     // XOR
-            _ => return Err(ENOSYS),
-        } as i32;
+        if op > 4 { return Err(ENOSYS); }
+        let apply = |v: u32| match op {
+            0 => oparg,                // SET
+            1 => v.wrapping_add(oparg), // ADD
+            2 => v | oparg,            // OR
+            3 => v & !oparg,           // ANDN
+            _ => v ^ oparg,            // XOR
+        };
+        // As in `wait`: refault and retry if the word went away.
+        let (mut t, old) = loop {
+            let t = TABLE.lock();
+            match crate::uaccess::update_u32(uaddr2, apply) {
+                Ok(old) => break (t, old as i32),
+                Err(_) => { drop(t); crate::syscall::check_user(uaddr2, 4, true)?; }
+            }
+        };
         let hit = match cmp {
             0 => old == cmparg, 1 => old != cmparg, 2 => old < cmparg,
             3 => old <= cmparg, 4 => old > cmparg, 5 => old >= cmparg,
@@ -287,14 +304,14 @@ pub fn exit_robust_list(head: u64, tid: u32) {
 
 fn futex_died(uaddr: u64, tid: u32) {
     if uaddr % 4 != 0 || crate::syscall::check_user(uaddr, 4, true).is_err() { return; }
-    let word = unsafe { &*(uaddr as *const AtomicU32) };
-    let mut v = word.load(Ordering::SeqCst);
+    let Ok(mut v) = crate::uaccess::load_u32(uaddr) else { return };
     loop {
         if v & FUTEX_TID_MASK != tid { return; }
         let new = (v & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-        match word.compare_exchange(v, new, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(cur) => v = cur,
+        match crate::uaccess::cmpxchg_u32(uaddr, v, new) {
+            Ok(cur) if cur == v => break,
+            Ok(cur) => v = cur,
+            Err(_) => return,
         }
     }
     if v & FUTEX_WAITERS != 0 { wake_any(uaddr, 1); }

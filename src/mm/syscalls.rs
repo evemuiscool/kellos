@@ -452,7 +452,7 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> SysResult {
             }
         }
     }
-    crate::syscall::user_slice_mut(vec, out.len() as u64)?.copy_from_slice(&out);
+    crate::syscall::copy_to_user(vec, &out)?;
     Ok(0)
 }
 

@@ -330,7 +330,16 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         crate::serial_println!("[proc] pid {}: no stack room for signal {}", process::current_pid(), sig);
         process::exit_current(process::signaled(SIGSEGV));
     }
-    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx_addr, options(nostack)) };
+    // FPU state goes through a kernel buffer: the stack may be unmapped under us.
+    #[repr(C, align(16))]
+    struct Fx([u8; 512]);
+    let mut fx = Fx([0; 512]);
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack)) };
+    let no_room = || -> ! {
+        crate::serial_println!("[proc] pid {}: signal {} frame unwritable", process::current_pid(), sig);
+        process::exit_current(process::signaled(SIGSEGV))
+    };
+    if syscall::copy_to_user(fx_addr, &fx.0).is_err() { no_room(); }
 
     let old_mask = process::with_current(|p| {
         let old = p.sig.saved_mask.take().unwrap_or(p.sig.blocked);
@@ -350,7 +359,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         sigmask: old_mask,
         info,
     };
-    unsafe { (frame_addr as *mut SigFrame).write_unaligned(fr) };
+    if syscall::write_user(frame_addr, fr).is_err() { no_room(); }
 
     let uc = frame_addr + 8;
     let info_addr = frame_addr + core::mem::offset_of!(SigFrame, info) as u64;
@@ -368,17 +377,16 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
 pub fn sigreturn(f: &mut SyscallFrame) -> Result<u64, i64> {
     let addr = f.user_rsp - 8;
     let kill = || -> ! { process::exit_current(process::signaled(SIGSEGV)) };
-    if syscall::check_user(addr, core::mem::size_of::<SigFrame>() as u64, false).is_err() { kill(); }
-    let fr = unsafe { (addr as *const SigFrame).read_unaligned() };
+    let Ok(fr) = syscall::read_user::<SigFrame>(addr) else { kill() };
     let g = fr.gregs;
     let rip = g[16];
     if !(process::USER_START..process::USER_END).contains(&rip) { kill(); } // sysret needs a sane rip
     // FPU state: copy into a kernel buffer, sanitize MXCSR (reserved bits would #GP), restore.
-    if syscall::check_user(fr.fpstate, 512, false).is_err() || fr.fpstate % 16 != 0 { kill(); }
+    if fr.fpstate % 16 != 0 { kill(); }
     #[repr(C, align(16))]
     struct Fx([u8; 512]);
     let mut fx = Fx([0; 512]);
-    unsafe { core::ptr::copy_nonoverlapping(fr.fpstate as *const u8, fx.0.as_mut_ptr(), 512) };
+    if syscall::copy_from_user(&mut fx.0, fr.fpstate).is_err() { kill(); }
     let mxcsr = u32::from_le_bytes(fx.0[24..28].try_into().unwrap()) & 0xFFFF;
     fx.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
     fx.0[28..32].copy_from_slice(&0u32.to_le_bytes());

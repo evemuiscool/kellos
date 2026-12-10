@@ -363,7 +363,7 @@ extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, code: u64) {
     panic!("EXCEPTION: GENERAL PROTECTION FAULT (code {:#x})\n{:#?}", code, frame);
 }
 
-extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: PageFaultErrorCode) {
+extern "x86-interrupt" fn page_fault_handler(mut frame: InterruptStackFrame, code: PageFaultErrorCode) {
     use x86_64::registers::control::Cr2;
     let addr = Cr2::read_raw();
     let write = code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
@@ -397,6 +397,14 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: P
         let r = crate::mm::fault::user_fault(addr, write, false);
         x86_64::instructions::interrupts::disable();
         if r.is_ok() { return; }
+    }
+    // A user access (uaccess.rs) whose memory went away, e.g. unmapped by another thread
+    // after `check_user`: resume at its fixup, which returns EFAULT. (Not for kernel
+    // addresses: C's copy_*_user also take kernel pointers, and a bad one is a bug.)
+    let fix = if addr < process::USER_END { crate::uaccess::fixup(frame.instruction_pointer.as_u64()) } else { None };
+    if let Some(fix) = fix {
+        unsafe { frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fix)) };
+        return;
     }
     serial_println!("EXCEPTION: PAGE FAULT at {:#x} accessing {:#x} ({:?})", frame.instruction_pointer.as_u64(), addr, code);
     println!("EXCEPTION: PAGE FAULT");

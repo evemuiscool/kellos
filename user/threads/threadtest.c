@@ -405,6 +405,56 @@ static void t_cancel(void) {
     ok();
 }
 
+/* ---- unmap: a syscall copying to or from a buffer that another thread unmaps fails
+ * with EFAULT (or returns short); the kernel must not fault ---- */
+#define UBUF (1 << 20)
+static _Atomic(char *) ubuf;
+static atomic_int unmap_stop, unmap_bad;
+static atomic_long unmap_calls, unmap_faults;
+static void *unmap_copier(void *a) {
+    int zero = open("/dev/zero", O_RDONLY), null = open("/dev/null", O_WRONLY);
+    unsigned k = 0;
+    while (!atomic_load(&unmap_stop)) {
+        char *b = atomic_load(&ubuf);
+        if (!b) continue;
+        long r;
+        switch (k++ % 3) {
+        case 0: r = read(zero, b, UBUF); break;
+        case 1: r = write(null, b, UBUF); break;
+        default: r = syscall(SYS_getrandom, b, UBUF, 0); break;
+        }
+        atomic_fetch_add(&unmap_calls, 1);
+        if (r < 0 && errno == EFAULT) atomic_fetch_add(&unmap_faults, 1);
+        else if (r < 0) atomic_store(&unmap_bad, errno);
+    }
+    close(zero);
+    close(null);
+    return 0;
+}
+static void t_unmap(void) {
+    atomic_store(&unmap_stop, 0);
+    pthread_t t[2];
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], 0, unmap_copier, 0);
+    long t0 = now_ms();
+    unsigned spin = 1;
+    while (now_ms() - t0 < 1500) {
+        char *b = mmap(0, UBUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(b != MAP_FAILED, "mmap");
+        atomic_store(&ubuf, b);
+        spin = spin * 1103515245 + 12345;
+        if ((spin >> 16) % 4 == 0) sleep_ms(3); /* long enough for whole copies to finish */
+        else for (volatile unsigned i = 0; i < (spin >> 16) % 20000; i++) {}
+        atomic_store(&ubuf, (char *)0);
+        munmap(b, UBUF);
+    }
+    atomic_store(&unmap_stop, 1);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+    printf("unmap: %ld calls, %ld EFAULT\n", atomic_load(&unmap_calls), atomic_load(&unmap_faults));
+    CHECK(atomic_load(&unmap_bad) == 0, "errno %d (want EFAULT)", atomic_load(&unmap_bad));
+    CHECK(atomic_load(&unmap_calls) > atomic_load(&unmap_faults), "no call succeeded");
+    ok();
+}
+
 /* ---- cases that end the process (run on their own) ---- */
 /* exit() from a thread ends every thread; the status is the exit code. */
 static void *exiter(void *a) { sleep_ms(30); exit(7); }
@@ -460,7 +510,7 @@ struct { const char *name; void (*fn)(void); int in_all; } cases[] = {
     { "basic", t_basic, 1 }, { "tls", t_tls, 1 }, { "condvar", t_condvar, 1 }, { "barrier", t_barrier, 1 },
     { "many", t_many, 1 }, { "signal_thread", t_signal_thread, 1 }, { "signal_process", t_signal_process, 1 },
     { "fds", t_fds, 1 }, { "proc", t_proc, 1 }, { "robust", t_robust, 1 }, { "tlb", t_tlb, 1 },
-    { "fork", t_fork, 1 }, { "stop", t_stop, 1 }, { "spawn", t_spawn, 1 }, { "cancel", t_cancel, 1 },
+    { "fork", t_fork, 1 }, { "stop", t_stop, 1 }, { "spawn", t_spawn, 1 }, { "cancel", t_cancel, 1 }, { "unmap", t_unmap, 1 },
     { "exitgroup", t_exitgroup, 0 }, { "mainexit", t_mainexit, 0 }, { "segv", t_segv, 0 }, { "exec", t_exec, 0 },
 };
 

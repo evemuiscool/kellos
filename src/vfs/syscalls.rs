@@ -15,7 +15,7 @@ use super::{FileRef, InodeRef, Result, SetAttr, Stat, Timespec};
 use super::{O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 use crate::process::{self, Fd};
 use crate::syscall::errno::*;
-use crate::syscall::{check_user, nr, read_cstr, read_user, user_slice, user_slice_mut, write_user};
+use crate::syscall::{check_user, copy_from_user, copy_to_user, nr, read_cstr, read_user, user_bytes, write_user};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -217,21 +217,63 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
 }
 
 fn put(ptr: u64, bytes: &[u8]) -> SysResult {
-    user_slice_mut(ptr, bytes.len() as u64)?.copy_from_slice(bytes);
+    copy_to_user(ptr, bytes)?;
     Ok(0)
 }
 
 // ---------------- read / write ----------------
 
+/// The kernel never holds a reference into user memory (another thread may unmap it):
+/// reads and writes go through a kernel buffer of at most this much at a time.
+const CHUNK: usize = 256 * 1024;
+
+/// Read up to `len` bytes to user memory at `buf` by calling `read(kbuf, done)` a
+/// chunk at a time. Only `more` files (regular files and block devices, where reading
+/// again can't block) are read past a first full chunk; others return short.
+pub(crate) fn read_to_user(buf: u64, len: u64, more: bool, mut read: impl FnMut(&mut [u8], u64) -> Result<usize>) -> SysResult {
+    check_user(buf, len, true)?;
+    let mut k = alloc::vec![0u8; (len as usize).min(CHUNK)];
+    let mut done = 0u64;
+    loop {
+        let want = ((len - done) as usize).min(k.len());
+        let n = match read(&mut k[..want], done) { Ok(n) => n, Err(e) if done == 0 => return Err(e), Err(_) => break };
+        if let Err(e) = copy_to_user(buf + done, &k[..n]) { return if done == 0 { Err(e) } else { Ok(done) }; }
+        done += n as u64;
+        if n < want || done == len || !more { break; }
+    }
+    Ok(done)
+}
+
+/// Write `len` bytes of user memory at `buf` by calling `write(kbuf, done)` a chunk
+/// at a time, stopping at a short write.
+pub(crate) fn write_from_user(buf: u64, len: u64, mut write: impl FnMut(&[u8], u64) -> Result<usize>) -> SysResult {
+    check_user(buf, len, false)?;
+    let mut k = alloc::vec![0u8; (len as usize).min(CHUNK)];
+    let mut done = 0u64;
+    loop {
+        let want = ((len - done) as usize).min(k.len());
+        if let Err(e) = copy_from_user(&mut k[..want], buf + done) { return if done == 0 { Err(e) } else { Ok(done) }; }
+        let n = match write(&k[..want], done) { Ok(n) => n, Err(e) if done == 0 => return Err(e), Err(_) => break };
+        done += n as u64;
+        if n < want || done == len { break; }
+    }
+    Ok(done)
+}
+
+/// Reading `f` again after a full read can't block.
+fn rereadable(f: &File) -> bool {
+    let fmt = f.inode.meta.lock().mode & super::S_IFMT;
+    f.fops.seekable() && (fmt == super::S_IFREG || fmt == super::S_IFBLK)
+}
+
 fn sys_read(fd: u64, buf: u64, len: u64) -> SysResult {
     let f = get_file(fd)?;
-    let out = user_slice_mut(buf, len)?;
-    f.read(out).map(|n| n as u64)
+    read_to_user(buf, len, rereadable(&f), |k, _| f.read(k))
 }
 
 fn sys_write(fd: u64, buf: u64, len: u64) -> SysResult {
     let f = get_file(fd)?;
-    f.write(user_slice(buf, len)?).map(|n| n as u64)
+    write_from_user(buf, len, |k, _| f.write(k))
 }
 
 fn iovecs(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>> {
@@ -244,9 +286,9 @@ fn sys_readv(fd: u64, iov: u64, cnt: u64, off: Option<u64>) -> SysResult {
     let mut total = 0u64;
     for (base, len) in iovecs(iov, cnt)? {
         if len == 0 { continue; }
-        let out = user_slice_mut(base, len)?;
-        let r = match off { Some(o) => f.pread(out, o + total), None => f.read(out) };
-        let n = match r { Ok(n) => n as u64, Err(e) if total == 0 => return Err(e), Err(_) => break };
+        let more = rereadable(&f);
+        let r = read_to_user(base, len, more, |k, d| match off { Some(o) => f.pread(k, o + total + d), None => f.read(k) });
+        let n = match r { Ok(n) => n, Err(e) if total == 0 => return Err(e), Err(_) => break };
         total += n;
         if n < len { break; }
     }
@@ -260,14 +302,13 @@ fn sys_writev(fd: u64, iov: u64, cnt: u64, off: Option<u64>) -> SysResult {
     let total_len: u64 = v.iter().map(|x| x.1).sum();
     if v.len() > 1 && total_len <= 64 * 1024 {
         let mut data = Vec::with_capacity(total_len as usize);
-        for (b, l) in &v { data.extend_from_slice(user_slice(*b, *l)?); }
+        for (b, l) in &v { data.extend_from_slice(&user_bytes(*b, *l)?); }
         return match off { Some(o) => f.pwrite(&data, o), None => f.write(&data) }.map(|n| n as u64);
     }
     let mut total = 0u64;
     for (base, len) in v {
-        let data = user_slice(base, len)?;
-        let r = match off { Some(o) => f.pwrite(data, o + total), None => f.write(data) };
-        let n = match r { Ok(n) => n as u64, Err(e) if total == 0 => return Err(e), Err(_) => break };
+        let r = write_from_user(base, len, |k, d| match off { Some(o) => f.pwrite(k, o + total + d), None => f.write(k) });
+        let n = match r { Ok(n) => n, Err(e) if total == 0 => return Err(e), Err(_) => break };
         total += n;
         if n < len { break; }
     }
@@ -277,13 +318,13 @@ fn sys_writev(fd: u64, iov: u64, cnt: u64, off: Option<u64>) -> SysResult {
 fn sys_pread(fd: u64, buf: u64, len: u64, off: u64) -> SysResult {
     if (off as i64) < 0 { return Err(EINVAL); }
     let f = get_file(fd)?;
-    f.pread(user_slice_mut(buf, len)?, off).map(|n| n as u64)
+    read_to_user(buf, len, rereadable(&f), |k, d| f.pread(k, off + d))
 }
 
 fn sys_pwrite(fd: u64, buf: u64, len: u64, off: u64) -> SysResult {
     if (off as i64) < 0 { return Err(EINVAL); }
     let f = get_file(fd)?;
-    f.pwrite(user_slice(buf, len)?, off).map(|n| n as u64)
+    write_from_user(buf, len, |k, d| f.pwrite(k, off + d))
 }
 
 fn sys_sendfile(out_fd: u64, in_fd: u64, offp: u64, count: u64) -> SysResult {
@@ -346,7 +387,8 @@ fn sys_faccessat(dirfd: i64, path: u64, flags: u64) -> SysResult {
 fn sys_getdents64(fd: u64, buf: u64, len: u64) -> SysResult {
     let f = get_file(fd)?;
     if !f.inode.is_dir() { return Err(ENOTDIR); }
-    let out = user_slice_mut(buf, len)?;
+    check_user(buf, len, true)?;
+    let mut out = alloc::vec![0u8; (len as usize).min(CHUNK)];
     let mut used = 0usize;
     let mut too_small = false;
     let mut pos = f.pos.lock();
@@ -364,6 +406,7 @@ fn sys_getdents64(fd: u64, buf: u64, len: u64) -> SysResult {
         true
     })?;
     if too_small { return Err(EINVAL); }
+    copy_to_user(buf, &out[..used])?;
     Ok(used as u64)
 }
 
@@ -417,9 +460,9 @@ fn sys_ioctl(fd: u64, cmd: u64, arg: u64) -> SysResult {
 fn sys_getcwd(buf: u64, size: u64) -> SysResult {
     let c = namei::getcwd()?;
     if (c.len() + 1) as u64 > size { return Err(ERANGE); }
-    let out = user_slice_mut(buf, c.len() as u64 + 1)?;
+    let mut out = alloc::vec![0u8; c.len() + 1];
     out[..c.len()].copy_from_slice(c.as_bytes());
-    out[c.len()] = 0;
+    copy_to_user(buf, &out)?;
     Ok(c.len() as u64 + 1)
 }
 
@@ -483,7 +526,7 @@ fn sys_readlinkat(dirfd: i64, path: u64, buf: u64, size: u64) -> SysResult {
     if !i.is_lnk() { return Err(EINVAL); }
     let target = i.ops.readlink(&i)?;
     let n = target.len().min(size as usize);
-    user_slice_mut(buf, n as u64)?.copy_from_slice(&target.as_bytes()[..n]);
+    copy_to_user(buf, &target.as_bytes()[..n])?;
     Ok(n as u64)
 }
 

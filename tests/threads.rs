@@ -18,7 +18,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::process::{self, exited};
 use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, programs, serial_println, tty, vfs};
+use rust_os::{ext2, programs, serial_println, tty, uaccess, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
@@ -37,7 +37,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 
 const CASES: &[&str] = &["basic", "tls", "condvar", "barrier", "many", "signal_thread", "signal_process", "fds",
-                         "proc", "robust", "tlb", "fork", "stop", "spawn", "cancel"];
+                         "proc", "robust", "tlb", "fork", "stop", "spawn", "cancel", "unmap"];
 
 fn have_musl() -> bool {
     let ok = programs::ROOT_FILES.iter().any(|(p, _, _)| *p == "/usr/bin/threadtest");
@@ -72,6 +72,7 @@ fn run_all(prog: &str) {
     let tasks = process::process_count();
     let kstacks = process::KSTACK_BYTES.load(Ordering::Relaxed);
     let (st, out) = sh(&format!("{} all; echo \"exit=$?\"\nexit 0\n", prog));
+    serial_println!("{}: {} user accesses recovered by a fixup", prog, uaccess::FIXUPS.load(Ordering::Relaxed));
     let wants: Vec<String> = CASES.iter().map(|c| format!("ok {}", c)).collect();
     let wants: Vec<&str> = wants.iter().map(|s| s.as_str()).collect();
     expect(&out, &wants);
@@ -111,4 +112,33 @@ fn glibc_threads() {
 fn glibc_thread_endings() {
     if !have_glibc() { return; }
     run_endings("gthreads");
+}
+
+// The test task has no user memory: every user access faults, and the fault handler
+// must resume at the uaccess.rs fixup (also with a spinlock held, where it can't
+// try to fault the page in).
+#[test_case]
+fn unmapped_user_memory_is_efault() {
+    let addr = rust_os::process::USER_START + 0x4000_0000;
+    let mut b = [1u8; 64];
+    assert_eq!(uaccess::copy_from_user(&mut b, addr), Err(rust_os::syscall::errno::EFAULT));
+    assert!(b.iter().all(|&x| x == 0), "not zero-filled");
+    assert_eq!(uaccess::copy_to_user(addr, &b), Err(rust_os::syscall::errno::EFAULT));
+    assert_eq!(uaccess::clear_user(addr, 10), Err(rust_os::syscall::errno::EFAULT));
+    assert_eq!(uaccess::cmpxchg_u32(addr, 0, 1), Err(rust_os::syscall::errno::EFAULT));
+    assert_eq!(uaccess::load_u32(addr), Err(rust_os::syscall::errno::EFAULT));
+    let lock = rust_os::sync::SpinLock::new(());
+    let _g = lock.lock();
+    assert_eq!(uaccess::copy_to_user(addr + 0x1000, &b), Err(rust_os::syscall::errno::EFAULT));
+    assert_eq!(unsafe { uaccess::copy_raw(b.as_mut_ptr(), (addr + 7) as *const u8, 50) }, 50);
+}
+
+#[test_case]
+fn kernel_copies_still_work() {
+    let src = [7u8; 100];
+    let mut dst = [0u8; 100];
+    assert_eq!(unsafe { uaccess::copy_raw(dst.as_mut_ptr(), src.as_ptr(), 100) }, 0);
+    assert_eq!(dst, src);
+    assert_eq!(unsafe { uaccess::clear_raw(dst.as_mut_ptr(), 40) }, 0);
+    assert!(dst[..40].iter().all(|&x| x == 0) && dst[40..].iter().all(|&x| x == 7));
 }

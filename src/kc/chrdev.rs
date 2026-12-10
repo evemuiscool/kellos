@@ -1,6 +1,7 @@
 //! Character devices, user memory and mmap for C: `register_chrdev` makes a major
 //! whose files call the C `file_operations`; `copy_to_user` & co. check and fault in
-//! user memory like the kernel's own syscalls do.
+//! user memory like the kernel's own syscalls do, and copy with the fault-safe routines
+//! of uaccess.rs (the memory may be unmapped by another thread meanwhile).
 use crate::mm::{self, Vma};
 use crate::process::{USER_END, USER_START};
 use crate::syscall::check_user;
@@ -39,8 +40,7 @@ fn prepare(addr: u64, n: u64, write: bool) -> bool {
 #[no_mangle]
 unsafe extern "C" fn copy_to_user(dst: *mut c_void, src: *const c_void, n: c_ulong) -> c_ulong {
     if !prepare(dst as u64, n, true) { return n; }
-    unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, n as usize) };
-    0
+    unsafe { crate::uaccess::copy_raw(dst as *mut u8, src as *const u8, n) }
 }
 
 #[no_mangle]
@@ -49,15 +49,15 @@ unsafe extern "C" fn copy_from_user(dst: *mut c_void, src: *const c_void, n: c_u
         unsafe { core::ptr::write_bytes(dst as *mut u8, 0, n as usize) }; // Linux zero-fills what wasn't copied
         return n;
     }
-    unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, n as usize) };
-    0
+    let left = unsafe { crate::uaccess::copy_raw(dst as *mut u8, src as *const u8, n) };
+    unsafe { core::ptr::write_bytes((dst as *mut u8).add((n - left) as usize), 0, left as usize) };
+    left
 }
 
 #[no_mangle]
 unsafe extern "C" fn clear_user(dst: *mut c_void, n: c_ulong) -> c_ulong {
     if !prepare(dst as u64, n, true) { return n; }
-    unsafe { core::ptr::write_bytes(dst as *mut u8, 0, n as usize) };
-    0
+    unsafe { crate::uaccess::clear_raw(dst as *mut u8, n) }
 }
 
 #[no_mangle]
@@ -69,10 +69,10 @@ unsafe extern "C" fn strncpy_from_user(dst: *mut c_char, src: *const c_char, cou
         // A page at a time, so a string ending just before an unmapped page works.
         let chunk = ((a & !0xFFF) + 0x1000 - a).min((count - i) as u64);
         if !prepare(a, chunk, false) { return -EFAULT as c_long; }
+        let d = unsafe { dst.add(i as usize) } as *mut u8;
+        if unsafe { crate::uaccess::copy_raw(d, a as *const u8, chunk) } != 0 { return -EFAULT as c_long; }
         for j in 0..chunk as c_long {
-            let c = unsafe { *src.add((i + j) as usize) };
-            unsafe { *dst.add((i + j) as usize) = c };
-            if c == 0 { return i + j; }
+            if unsafe { *dst.add((i + j) as usize) } == 0 { return i + j; }
         }
         i += chunk as c_long;
     }

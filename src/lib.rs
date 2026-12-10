@@ -56,6 +56,7 @@ pub mod task;
 pub mod time;
 pub mod tlb;
 pub mod tty;
+pub mod uaccess;
 pub mod vga;
 pub mod vfs;
 pub mod vmm;
