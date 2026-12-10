@@ -1,6 +1,7 @@
 //! xHCI + USB HID keyboards (QEMU qemu-xhci with usb-kbd on root port 1 and another
 //! usb-kbd behind a usb-hub on port 2; tools/qmp-keys.py types 'a' on the first, 'b' on
-//! the second, and holds 'c' on the first now and then).
+//! the second, and holds 'c' on the first now and then). They are evdev devices too:
+//! user/c/mousetest reads their keys from /dev/input/eventN.
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
@@ -13,18 +14,23 @@ use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 use rust_os::task::keyboard;
 use rust_os::drivers::usb::{self, hid, xhci};
-use rust_os::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
+use rust_os::drivers::input;
+use rust_os::process::{self, exited};
+use rust_os::{entry_point, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
+    vfs::rootfs::init(programs::PROGRAMS);
     keyboard::init();
     serial_println!("[test] usb: {}", usb::init());
     // The event ring is serviced by a work item (the interrupt only acks), so the
     // workers, hence the scheduler, must be running.
-    rust_os::process::init();
+    process::init();
     test_main();
     rust_os::hlt_loop();
 }
@@ -79,4 +85,45 @@ fn held_keys_repeat() {
     });
     serial_println!("[test] {} repeats, {} x 'c'", hid::REPEATS.load(Ordering::Relaxed) - before, c);
     assert!(ok, "holding 'c' for 800 ms repeats it (500 ms delay, then every 30 ms)");
+}
+
+/// Run mousetest; returns (wait status, output). It opens a second file on event`m` when
+/// it is reading.
+fn mousetest(args: &[&str], m: u32) -> (i32, String) {
+    let mut argv = alloc::vec!["mousetest"];
+    argv.extend_from_slice(args);
+    x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
+    let pid = process::spawn_foreground("/usr/bin/mousetest", &argv).expect("spawn mousetest");
+    assert!(wait_for(15, || input::clients(m) >= 2), "mousetest never got ready");
+    let st = process::wait_blocking(pid);
+    let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+    let out = String::from_utf8(out).unwrap();
+    serial_println!("mousetest {:?}: status {:#x}\n{}", args, st, out.trim_end());
+    (st, out)
+}
+
+fn keyboard_minor(phys: &str) -> u32 {
+    input::flush_nodes();
+    input::devices().iter().find(|d| d.2 == phys && d.1.starts_with("USB HID boot keyboard")).map(|d| d.0)
+        .unwrap_or_else(|| panic!("no keyboard at {}: {:?}", phys, input::devices()))
+}
+
+#[test_case]
+fn keyboards_on_evdev_with_their_own_keys_and_repeats() {
+    // QEMU's xHCI puts its 4 USB 3 ports first: USB port 1 is root port 5.
+    let k0 = keyboard_minor("usb-xhci0-5/input0");
+    let k1 = keyboard_minor("usb-xhci0-6.1/input0");
+    // kbd0 types 'a' (KEY_A 30) and now and then holds 'c' (KEY_C 46): repeats are 2.
+    let dev = alloc::format!("/dev/input/event{}", k0);
+    let (st, out) = mousetest(&["keys", &dev, "60"], k0);
+    assert_eq!(st, exited(0), "{}", out);
+    for want in ["key=30:1 ", "key=30:0 ", "key=46:1 ", "key=46:2 ", "key=46:0 "] {
+        assert!(out.contains(want), "want {}: {}", want, out);
+    }
+    assert!(!out.contains("key=48:"), "'b' is the other keyboard's: {}", out);
+    // kbd1 types 'b' (KEY_B 48) only.
+    let dev = alloc::format!("/dev/input/event{}", k1);
+    let (st, out) = mousetest(&["keys", &dev, "4"], k1);
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(out.contains("key=48:1 ") && out.contains("key=48:0 ") && !out.contains("key=30:"), "{}", out);
 }

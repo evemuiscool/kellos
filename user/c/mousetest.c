@@ -9,6 +9,8 @@
  *   mousetest poll DEV     O_NONBLOCK reads (EAGAIN), poll and select with and without
  *                          events, a too-small read (EINVAL), /dev/input/mice nonblocking
  *   mousetest hup DEV      block in read until the device is unplugged: ENODEV, POLLHUP
+ *   mousetest keys DEV N [grab]  a keyboard: checks its bits, then reads until N key events
+ *                          (EVIOCGRAB first with grab); prints them as key=CODE:VALUE
  *
  * The kernel knows a step is reached by counting open files on the device, so the modes
  * open a second file when they are ready for input. Exit status: number of failures. */
@@ -235,6 +237,42 @@ static int pollmode(const char *dev) {
     return fails;
 }
 
+static long num(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return v; }
+
+static int keys(const char *dev, long want, int grab) {
+    int fd = open(dev, O_RDONLY, 0);
+    if (fd < 0) { print("open failed\n"); return 1; }
+    unsigned char evbits[8] = { 0 }, kb[96] = { 0 };
+    ioctl(fd, EVIOCGBIT(0, sizeof evbits), evbits);
+    check("keyboard: EV_KEY, no EV_REL", bit(evbits, EV_KEY) && !bit(evbits, EV_REL));
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof kb), kb);
+    check("KEY_A, KEY_UP, KEY_F12; no BTN_LEFT", bit(kb, 30) && bit(kb, 103) && bit(kb, 88) && !bit(kb, BTN_LEFT));
+    if (grab) check("EVIOCGRAB", ioctl(fd, EVIOCGRAB, (void *)1) == 0);
+    int ready = open(dev, O_RDONLY, 0);
+    long got = 0;
+    int in_frame = 0;
+    struct input_event e[8];
+    while (got < want) {
+        if (!wait_in(fd)) { fails++; break; }
+        long n = read(fd, e, sizeof e);
+        if (n <= 0) { print("bad read\n"); fails++; break; }
+        for (long i = 0; i < n / (long)sizeof(struct input_event); i++) {
+            if (e[i].type == EV_SYN) { in_frame = 0; continue; }
+            in_frame = 1;
+            if (e[i].type == EV_KEY && got < want) {
+                print("key="); print_num(e[i].code); print(":"); print_num(e[i].value); print(" ");
+                got++;
+            }
+        }
+    }
+    print("\n");
+    check("whole frames", !in_frame);
+    if (grab) check("ungrab", ioctl(fd, EVIOCGRAB, (void *)0) == 0);
+    close(ready);
+    close(fd);
+    return fails;
+}
+
 static int hup(const char *dev) {
     int fd = open(dev, O_RDONLY, 0);
     if (fd < 0) { print("open failed\n"); return 1; }
@@ -259,6 +297,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && streq(argv[1], "mice")) return mice(argc >= 3 && streq(argv[2], "imps"));
     if (argc >= 3 && streq(argv[1], "poll")) return pollmode(argv[2]);
     if (argc >= 3 && streq(argv[1], "hup")) return hup(argv[2]);
-    print("usage: mousetest info|ev|poll|hup DEV, mousetest mice [imps]\n");
+    if (argc >= 4 && streq(argv[1], "keys")) return keys(argv[2], num(argv[3]), argc >= 5 && streq(argv[4], "grab"));
+    print("usage: mousetest info|ev|poll|hup DEV, mousetest mice [imps], mousetest keys DEV N [grab]\n");
     return 2;
 }

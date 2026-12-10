@@ -1,4 +1,5 @@
-//! USB HID boot-protocol keyboards -> the PS/2 key path.
+//! USB HID boot-protocol keyboards -> the PS/2 key path, and through it (drivers/input/
+//! kbd.rs, one decoder per keyboard) /dev/input/eventN.
 //!
 //! A boot keyboard reports 8 bytes: modifier bits, a reserved byte, and up to six usage
 //! IDs of keys held down. Comparing each report with the previous one gives key-down /
@@ -64,7 +65,8 @@ fn emit(code: u16, make: bool, out: &mut impl FnMut(u8) -> u8) -> u8 {
 
 /// Compare a new boot report with the previous one, emitting scancodes through `out`.
 /// Returns the OR of `out`'s results, and updates the repeat state.
-pub fn process_report(prev: &mut [u8; 8], report: &[u8], now: u64, out: &mut impl FnMut(u8) -> u8) -> u8 {
+/// `dev`: the keyboard's input-layer device, for the repeats of its keys (`tick`).
+pub fn process_report(prev: &mut [u8; 8], report: &[u8], now: u64, dev: Option<input::Handle>, out: &mut impl FnMut(u8) -> u8) -> u8 {
     if report.len() < 3 { return IRQ_NONE; }
     let mut new = [0u8; 8];
     let n = report.len().min(8);
@@ -92,6 +94,7 @@ pub fn process_report(prev: &mut [u8; 8], report: &[u8], now: u64, out: &mut imp
                 action |= emit(c, true, out);
                 // Modifier-like keys (Caps/Num/Scroll Lock) don't repeat.
                 if !matches!(k, 0x39 | 0x47 | 0x53) {
+                    *REPEAT_DEV.lock() = dev;
                     REPEAT_KEY.store(c as u32, Ordering::Relaxed);
                     REPEAT_NEXT.store(now + REPEAT_DELAY_TICKS, Ordering::Relaxed);
                 }
@@ -108,12 +111,14 @@ const REPEAT_RATE_TICKS: u64 = 3;
 static REPEAT_KEY: AtomicU32 = AtomicU32::new(0);
 static REPEAT_NEXT: AtomicU64 = AtomicU64::new(0);
 pub static REPEATS: AtomicU64 = AtomicU64::new(0);
+/// The keyboard whose key repeats (its evdev readers get value 2).
+static REPEAT_DEV: crate::sync::SpinLock<Option<input::Handle>> = crate::sync::SpinLock::new(None);
 
 /// A keyboard went away: stop repeating whatever it held.
 /// A held key is auto-repeating (the tick must keep running).
 pub fn repeat_active() -> bool { REPEAT_KEY.load(Ordering::Relaxed) != 0 }
 
-pub fn cancel_repeat() { REPEAT_KEY.store(0, Ordering::Relaxed); }
+pub fn cancel_repeat() { REPEAT_KEY.store(0, Ordering::Relaxed); *REPEAT_DEV.lock() = None; }
 
 /// From the timer interrupt: repeat the held key when it's due.
 pub fn tick(now: u64) -> u8 {
@@ -121,6 +126,12 @@ pub fn tick(now: u64) -> u8 {
     if k == 0 || now < REPEAT_NEXT.load(Ordering::Relaxed) { return IRQ_NONE; }
     REPEAT_NEXT.store(now + REPEAT_RATE_TICKS, Ordering::Relaxed);
     REPEATS.fetch_add(1, Ordering::Relaxed);
+    let dev = *REPEAT_DEV.lock();
+    if let Some(h) = dev {
+        if let Some(key) = input::kbd::set1_to_key(k as u16) { h.report(&[(input::EV_KEY, key, 2)]); }
+        // Grabbed: the console doesn't get its keys.
+        if h.grabbed() { return IRQ_NONE; }
+    }
     emit(k as u16, true, &mut feed_scancode)
 }
 
@@ -138,6 +149,11 @@ pub fn mouse_report(r: &[u8]) -> Option<MouseReport> {
 
 const MOUSE_KEYS: [u16; 5] = input::MOUSE_BUTTONS;
 const MOUSE_RELS: [u16; 3] = [input::REL_X, input::REL_Y, input::REL_WHEEL];
+
+/// How a boot keyboard registers with the input layer.
+pub fn keyboard_info(id: InputId, phys: alloc::string::String) -> input::DeviceInfo {
+    input::kbd::info(alloc::format!("USB HID boot keyboard {:04x}:{:04x}", id.vendor, id.product), phys, id)
+}
 
 /// How a boot mouse registers with the input layer.
 pub fn mouse_info(id: InputId, phys: alloc::string::String) -> input::DeviceInfo {
@@ -160,13 +176,13 @@ fn boot_reports_become_set1_scancodes() {
     let mut got = alloc::vec::Vec::new();
     let mut out = |b: u8| { got.push(b); IRQ_NONE };
     // Shift down + 'a' -> LShift make, A make.
-    process_report(&mut prev, &[0x02, 0, 0x04, 0, 0, 0, 0, 0], 0, &mut out);
+    process_report(&mut prev, &[0x02, 0, 0x04, 0, 0, 0, 0, 0], 0, None, &mut out);
     // Add Up arrow (E0 48), release 'a'.
-    process_report(&mut prev, &[0x02, 0, 0x52, 0, 0, 0, 0, 0], 0, &mut out);
+    process_report(&mut prev, &[0x02, 0, 0x52, 0, 0, 0, 0, 0], 0, None, &mut out);
     // Rollover error: ignored.
-    process_report(&mut prev, &[0x02, 0, 1, 1, 1, 1, 1, 1], 0, &mut out);
+    process_report(&mut prev, &[0x02, 0, 1, 1, 1, 1, 1, 1], 0, None, &mut out);
     // Everything up; Right Ctrl down.
-    process_report(&mut prev, &[0x10, 0, 0, 0, 0, 0, 0, 0], 0, &mut out);
+    process_report(&mut prev, &[0x10, 0, 0, 0, 0, 0, 0, 0], 0, None, &mut out);
     assert_eq!(got, alloc::vec![0x2A, 0x1E, 0x9E, 0xE0, 0x48, 0xAA, 0xE0, 0x1D, 0xE0, 0xC8]);
     assert_eq!(usage_to_set1(0x28), Some(0x1C)); // Enter
     assert_eq!(usage_to_set1(0x06), Some(0x2E)); // C (so Ctrl+C is 1D 2E, as on PS/2)

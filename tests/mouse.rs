@@ -48,8 +48,9 @@ fn ctl(cmd: &str) {
     for b in cmd.bytes().chain(core::iter::once(b'\n')) {
         unsafe { x86_64::instructions::port::Port::<u8>::new(0xe9).write(b) };
     }
-    // QEMU's mouse queues are short (16 entries): let the guest take each event.
-    rust_os::timer::msleep(30);
+    // QEMU's mouse queues are short (16 entries): let the guest take each event. "key"
+    // is a press, 50 ms, a release: wait for the release too.
+    rust_os::timer::msleep(if cmd.starts_with("key") { 150 } else { 30 });
 }
 
 /// Wait (up to `secs`) until `f` holds, sleeping between checks so the workers run.
@@ -95,6 +96,7 @@ fn minor(phys: &str) -> u32 {
 }
 
 const PS2: &str = "isa0060/serio1/input0";
+const PS2_KBD: &str = "isa0060/serio0/input0";
 // QEMU's xHCI puts its 4 USB 3 ports first: USB port 1 is root port 5, port 2 root port 6.
 const USB0: &str = "usb-xhci0-5/input0";
 const USB1: &str = "usb-xhci0-6.1/input0";
@@ -236,6 +238,48 @@ fn ps2_keyboard_still_types_next_to_the_mouse() {
         psmouse::PACKETS.load(core::sync::atomic::Ordering::Relaxed),
         psmouse::RESYNCS.load(core::sync::atomic::Ordering::Relaxed));
     assert_eq!(psmouse::RESYNCS.load(core::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// Console characters typed so far (drained).
+fn console_chars() -> String {
+    let mut s = String::new();
+    while let Some(c) = keyboard::try_read_char() { s.push(c); }
+    s
+}
+
+#[test_case]
+fn ps2_keyboard_reports_keys_on_evdev() {
+    wait_mice();
+    let m = minor(PS2_KBD);
+    let dev = format!("/dev/input/event{}", m);
+    console_chars();
+    let (st, out) = mousetest(&["keys", &dev, "6"], || input::clients(m) >= 2, || {
+        ctl("key q");
+        ctl("key up"); // E0 48 / E0 C8
+        ctl("key w");
+    });
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(out.contains("key=16:1 key=16:0 key=103:1 key=103:0 key=17:1 key=17:0"), "{}", out);
+    // Not grabbed: the console got them too.
+    let mut got = String::new();
+    assert!(wait_for(5, || { got.push_str(&console_chars()); got.contains('q') && got.contains('w') }), "console: {:?}", got);
+}
+
+#[test_case]
+fn ps2_keyboard_grab_keeps_keys_from_the_console() {
+    wait_mice();
+    let m = minor(PS2_KBD);
+    let dev = format!("/dev/input/event{}", m);
+    console_chars();
+    let (st, out) = mousetest(&["keys", &dev, "2", "grab"], || input::clients(m) >= 2, || ctl("key e"));
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(out.contains("key=18:1 key=18:0"), "{}", out);
+    rust_os::timer::msleep(200);
+    assert_eq!(console_chars(), "", "a grabbed keyboard types nothing on the console");
+    // Ungrabbed again: the console types.
+    ctl("key r");
+    let mut got = String::new();
+    assert!(wait_for(5, || { got.push_str(&console_chars()); got.contains('r') }), "console: {:?}", got);
 }
 
 // Last: it unplugs usb0 (and plugs it back in).

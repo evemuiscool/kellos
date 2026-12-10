@@ -1,8 +1,8 @@
 //! Keyboards and mice, and the input layer that hands mouse events to user space the
 //! Linux way.
 //!
-//! - ps2.rs: the 8042 controller and its keyboard (scancodes go to task/keyboard.rs,
-//!   not through this layer yet); psmouse.rs: the mouse on its aux port.
+//! - ps2.rs: the 8042 controller and its keyboard; psmouse.rs: the mouse on its aux
+//!   port; kbd.rs: keyboards (PS/2 and USB) as evdev devices, next to the console.
 //! - Input layer (this file): drivers `register` a device (name, ids, the event codes it
 //!   can send) and get a `Handle`; they report one frame at a time (`Handle::report`,
 //!   or `report_mouse` for the usual buttons + motion + wheel), the layer appends the
@@ -31,6 +31,7 @@
 //! - Minors are reused (lowest free), but each registration has a unique id, so a file
 //!   still open on an unplugged mouse never sees the events of a new one.
 pub mod evdev;
+pub mod kbd;
 pub mod mousedev;
 pub mod ps2;
 pub mod psmouse;
@@ -182,6 +183,8 @@ impl Handle {
                 if n == MAX_FRAME { break; }
                 let keep = match ty {
                     EV_REL => value != 0 && d.has_rel(code),
+                    // Autorepeat: only for a key that is down.
+                    EV_KEY if value == 2 => d.has_key(code) && d.key_down(code),
                     EV_KEY if d.has_key(code) => {
                         let down = value != 0;
                         if d.key_down(code) == down { false } else {
@@ -196,7 +199,7 @@ impl Handle {
                 if ty == EV_REL {
                     match code { REL_X => rel[0] += value, REL_Y => rel[1] += value, REL_WHEEL => rel[2] += value, _ => {} }
                 }
-                frame[n] = Event { time_ns: now, ty, code, value: if ty == EV_KEY { (value != 0) as i32 } else { value } };
+                frame[n] = Event { time_ns: now, ty, code, value: if ty == EV_KEY && value != 2 { (value != 0) as i32 } else { value } };
                 n += 1;
             }
             if n == 0 { return; }
@@ -218,6 +221,11 @@ impl Handle {
         };
         wq.wake_all();
         if mice { mousedev::MICE_WQ.wake_all(); }
+    }
+
+    /// An evdev client has grabbed it (EVIOCGRAB): it alone gets the events.
+    pub fn grabbed(&self) -> bool {
+        STATE.lock().devs[self.minor as usize].as_ref().is_some_and(|d| d.uid == self.uid && d.grab.is_some())
     }
 
     /// Report a mouse's state: buttons first, then motion and wheel, then SYN_REPORT
@@ -304,6 +312,7 @@ pub fn init() {
     DONE.call_once(|| {
         let _ = crate::vfs::chrdev::register(INPUT_MAJOR, "input", open_minor);
         let _ = crate::vfs::devfs::add_char_node("input/mice", 0o660, INPUT_MAJOR, MICE_MINOR);
+        kbd::register_ps2();
         psmouse::register();
         sync_nodes();
     });

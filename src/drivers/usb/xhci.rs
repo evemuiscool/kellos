@@ -229,8 +229,9 @@ impl Ring {
 
 /// What a HID boot interface is.
 enum HidKind {
-    /// The previous report (key changes are found by comparing).
-    Keyboard { prev: [u8; 8] },
+    /// The previous report (key changes are found by comparing); its set-1 decoder and
+    /// input-layer device (None if there was no room) for /dev/input/eventN.
+    Keyboard { prev: [u8; 8], dec: crate::drivers::input::kbd::Set1, input: Option<crate::drivers::input::Handle> },
     /// None if the input layer had no room for it.
     Mouse { input: Option<crate::drivers::input::Handle> },
 }
@@ -448,8 +449,14 @@ impl Xhci {
                     unsafe { core::ptr::copy_nonoverlapping(k.buf.0 as *const u8, rep.as_mut_ptr(), n) };
                     REPORTS.fetch_add(1, Ordering::Relaxed);
                     match &mut k.kind {
-                        HidKind::Keyboard { prev } =>
-                            action = hid::process_report(prev, &rep[..n], now, &mut crate::task::keyboard::feed_scancode),
+                        HidKind::Keyboard { prev, dec, input } => {
+                            let input = *input;
+                            action = hid::process_report(prev, &rep[..n], now, input, &mut |b| {
+                                let mut a = 0;
+                                for &b in dec.feed(b, input).bytes() { a |= crate::task::keyboard::feed_scancode(b); }
+                                a
+                            });
+                        }
                         HidKind::Mouse { input } => {
                             if let (Some(h), Some(r)) = (input, hid::mouse_report(&rep[..n])) { h.report_mouse(r); }
                         }
@@ -649,7 +656,10 @@ impl Xhci {
     fn release_hid(&mut self, di: usize) {
         for h in core::mem::take(&mut self.devices[di].hid) {
             match h.kind {
-                HidKind::Keyboard { .. } => hid::cancel_repeat(),
+                HidKind::Keyboard { input, .. } => {
+                    hid::cancel_repeat();
+                    if let Some(i) = input { crate::drivers::input::unregister(i); }
+                }
                 HidKind::Mouse { input: Some(i) } => crate::drivers::input::unregister(i),
                 HidKind::Mouse { input: None } => {}
             }
@@ -851,16 +861,17 @@ impl Xhci {
         self.command([input as u32, (input >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24])
             .map_err(|_| "Configure Endpoint (HID) failed")?;
         let len = mps.clamp(8, 64);
-        let kind = if protocol == 1 {
-            HidKind::Keyboard { prev: [0; 8] }
+        // Where it is: controller, root port, hub port (route string), interface.
+        let d = &self.devices[di];
+        let mut phys = alloc::format!("usb-xhci{}-{}", self.index, d.root_port);
+        if d.route & 0xF != 0 { let _ = core::fmt::Write::write_fmt(&mut phys, format_args!(".{}", d.route & 0xF)); }
+        let _ = core::fmt::Write::write_fmt(&mut phys, format_args!("/input{}", iface));
+        let keyboard = protocol == 1;
+        let input = crate::drivers::input::register(if keyboard { hid::keyboard_info(ids, phys) } else { hid::mouse_info(ids, phys) });
+        if input.is_none() { serial_println!("[usb] {}: slot {}: no room for another input device", self.index, slot); }
+        let kind = if keyboard {
+            HidKind::Keyboard { prev: [0; 8], dec: crate::drivers::input::kbd::Set1::new(), input }
         } else {
-            let d = &self.devices[di];
-            // Where it is: controller, root port, hub port (route string), interface.
-            let mut phys = alloc::format!("usb-xhci{}-{}", self.index, d.root_port);
-            if d.route & 0xF != 0 { let _ = core::fmt::Write::write_fmt(&mut phys, format_args!(".{}", d.route & 0xF)); }
-            let _ = core::fmt::Write::write_fmt(&mut phys, format_args!("/input{}", iface));
-            let input = crate::drivers::input::register(hid::mouse_info(ids, phys));
-            if input.is_none() { serial_println!("[usb] {}: slot {}: no room for another input device", self.index, slot); }
             HidKind::Mouse { input }
         };
         let mut k = HidIn { dci, ring, buf, len, kind };

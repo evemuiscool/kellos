@@ -14,7 +14,8 @@
 //! With port 1 still disabled, psmouse.rs looks for a mouse on port 2 (the aux port);
 //! if there is one, port 2's clock and interrupt are turned on too (IRQ 12). Then port 1
 //! is enabled and the keyboard gets "enable scanning" (0xF4). Scancodes go to the same
-//! queue as USB keyboards (task/keyboard.rs); mouse packets to the input layer.
+//! queue as USB keyboards (task/keyboard.rs) and to the input layer (kbd.rs);
+//! mouse packets to the input layer.
 //!
 //! A controller without a second port, or without a mouse on it, only loses the mouse:
 //! "ps2 mouse" goes on the skipped-hardware list (hw.rs, /proc/hardware).
@@ -149,5 +150,5 @@ fn probe() -> Result<(&'static str, Result<u8, &'static str>), &'static str> {
 
 fn keyboard_irq() -> u8 {
     let scancode = inb(DATA);
-    crate::task::keyboard::feed_scancode(scancode)
+    super::kbd::ps2_byte(scancode)
 }

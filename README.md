@@ -67,7 +67,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Kernel log on the boot stick (`RUSTOS-LOG` partition, last 8 boots, panics included; `tools/usblog.py`) ✅
 - Mice: PS/2 (8042 aux port, ImPS/2 wheel) and USB HID boot mice, hot-unplug and replug ✅
 - Input layer the Linux way: `/dev/input/eventN` (evdev: `struct input_event`, EVIOCG* ioctls, EVIOCGRAB, EVIOCSCLOCKID, poll/select), `/dev/input/mice` (merged PS/2 packets, ImPS/2 knock), `/proc/input`; `mousetest` ✅
-- Keyboards through the input layer (`/dev/input/eventN` for keys) ❌
+- Keyboards in the input layer too: PS/2 and USB keyboards are `/dev/input/eventN` (Linux key codes, autorepeat as value 2); EVIOCGRAB keeps their keys from the console ✅
 - UAS, SuperSpeed hubs, hubs behind hubs ❌
 - Serial port (COM1) ✅
 - ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
@@ -174,7 +174,7 @@ and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts and 
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
-`ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`),
+`ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`; also read through evdev),
 `mouse` (the PS/2 mouse and two USB mice, one behind a hub, moved by `tools/qmp-mouse.py`; `mousetest` reads them),
 `igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
 filesystems from `tools/mkexttest.sh`, one with a journal to replay), `usbstick*` (a USB
