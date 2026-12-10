@@ -98,6 +98,8 @@ if [ -n "${RUSTOS_NVIDIA:-}" ]; then
     if [ -n "${RUSTOS_NVIDIA_UVM:-}" ]; then
       bash "$ROOT/tools/install-cuda.sh" "$out/ramdisk.img" || echo "mkusb: no CUDA on the ramdisk (see above)"
     fi
+    # NVIDIA's Vulkan driver + loader, vulkaninfo, vkcube, vkdisplay (tools/install-vulkan.sh).
+    bash "$ROOT/tools/install-vulkan.sh" "$out/ramdisk.img" || echo "mkusb: no Vulkan on the ramdisk (see above)"
   else
     echo "mkusb: no NVIDIA $ver .debs (NVIDIA_DEB_DIR): ramdisk without nvidia-smi"
   fi

@@ -103,6 +103,34 @@ mod nv {
         Some((st, out))
     }
 
+    /// The Vulkan loader + NVIDIA's ICD + vulkaninfo (tools/install-vulkan.sh), when on
+    /// the test disk. QEMU has no NVIDIA GPU, so this only shows how far the driver gets.
+    pub fn vulkaninfo() -> Option<(i32, String)> {
+        use alloc::string::ToString;
+        let have = rust_os::ext2::with(|fs| fs.walk(&["bin".to_string(), "vulkaninfo".to_string()]).map(|_| ())).is_ok();
+        if !have {
+            serial_println!("(skipped: run tools/install-vulkan.sh target/test-disk.img)");
+            return None;
+        }
+        let (st, out) = run(&["/bin/sh", "-c", "RUSTOS_STRACE=2 VK_LOADER_DEBUG=error,warn,info,driver exec /disk/bin/vulkaninfo --summary 2>&1"]);
+        serial_println!("vulkaninfo status {:#x}:\n{}", st, out.trim_end());
+        Some((st, out))
+    }
+
+    /// user/vulkan/vkdisplay (tools/install-vulkan.sh): VK_KHR_display straight to the
+    /// monitor. QEMU has no NVIDIA GPU, so it must find none and say so, not crash.
+    pub fn vkdisplay() -> Option<(i32, String)> {
+        use alloc::string::ToString;
+        let have = rust_os::ext2::with(|fs| fs.walk(&["bin".to_string(), "vkdisplay".to_string()]).map(|_| ())).is_ok();
+        if !have {
+            serial_println!("(skipped: run tools/install-vulkan.sh target/test-disk.img)");
+            return None;
+        }
+        let (st, out) = run(&["/bin/sh", "-c", "exec /disk/bin/vkdisplay 1 2>&1"]);
+        serial_println!("vkdisplay status {:#x}:\n{}", st, out.trim_end());
+        Some((st, out))
+    }
+
     pub fn log() -> String { String::from_utf8_lossy(&rust_os::klog::snapshot()).into_owned() }
 }
 
@@ -291,6 +319,30 @@ fn nvidia_smi_runs() {
     #[cfg(rustos_nvidia)]
     if let Some((st, out)) = nv::nvidia_smi() {
         let _ = (st, out);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
+}
+
+/// Exploratory: NVIDIA's Vulkan driver under the loader (no GPU in QEMU).
+#[test_case]
+fn vulkaninfo_runs() {
+    #[cfg(rustos_nvidia)]
+    if let Some((st, out)) = nv::vulkaninfo() {
+        let _ = (st, out);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
+}
+
+#[test_case]
+fn vkdisplay_without_gpu_fails_cleanly() {
+    #[cfg(rustos_nvidia)]
+    if let Some((st, out)) = nv::vkdisplay() {
+        // exit(1) with a reason, not a signal: with no GPU NVIDIA's ICD refuses the
+        // instance (VK_ERROR_INCOMPATIBLE_DRIVER) or there is no display to find.
+        assert_eq!(st, process::exited(1), "{}", out);
+        assert!(out.contains("FAIL "), "{}", out);
     }
     #[cfg(not(rustos_nvidia))]
     skipped();

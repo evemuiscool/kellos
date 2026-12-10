@@ -29,6 +29,9 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     let bin = tmpfs::add_dir(&r, "bin", 0o755);
     let usr = tmpfs::add_dir(&r, "usr", 0o755);
     let usr_bin = tmpfs::add_dir(&usr, "bin", 0o755);
+    // Data files of glibc programs (the Vulkan loader's /usr/share/vulkan/icd.d, ...)
+    // live on the data disk, like their libraries (tools/install-vulkan.sh).
+    tmpfs::add_symlink(&usr, "share", "/disk/usr/share");
     let busybox = programs.iter().find(|(n, _)| *n == "busybox").map(|(_, d)| *d);
     for (name, data) in programs {
         if *name != "busybox" { tmpfs::add_static(&usr_bin, name, 0o755, data); }

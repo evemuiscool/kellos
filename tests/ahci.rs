@@ -39,7 +39,8 @@ fn finds_both_disks_with_identify() {
     let boot = disk("ahci0p0");
     let data = disk("ahci0p1");
     assert!(data.model().starts_with("QEMU HARDDISK"), "model {:?}", data.model());
-    assert_eq!(data.sectors(), (256 << 20) / 512, "test disk is 256 MiB");
+    // 256 MiB from mkdisk.sh, more once tools/install-*.sh have grown it.
+    assert!(data.sectors() >= (256 << 20) / 512, "test disk is {} sectors, want at least 256 MiB", data.sectors());
     assert!(boot.sectors() > 0);
     assert!(!data.read_only(), "QEMU disks are writable");
     // The boot image is GPT (protective MBR + "EFI PART" header) or MBR (BIOS).
