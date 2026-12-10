@@ -93,29 +93,51 @@ Not supported (they fail as on a Linux kernel without the feature): `nv_register
 (dma-buf imports), NUMA-onlined GPU memory, runtime power management (so RM never
 revokes mappings in practice).
 
-## nvidia-modeset (display core, not linked yet)
+## nvidia-modeset (NVKMS, the display core)
 
 `tools/build-nvidia.sh` also builds NVIDIA's display core (the binary part of
 `nvidia-modeset.ko`, with the DisplayPort library and NVKMS) into
-`target/nvidia/nv-modeset-kernel.o`. Like `nv-kernel.o`, it has only
-`.text/.data/.rodata/.bss`: no constructors, TLS or exception tables, even though
-the DisplayPort library is C++ (its `new`/`delete` go through `nvkms_alloc`). Its
-relocations fit `-mcmodel=kernel`. One symbol, `nvstatusToString`, is defined in both
-objects; the script weakens the modeset copy (the code is the same). The undefined
-symbols are listed in `target/nvidia/modeset-undefined.txt`.
+`target/nvidia/nv-modeset-kernel.o`. When that file is next to `RUSTOS_NVIDIA`'s,
+`build.rs` links it too, with its glue `csrc/nvidia-modeset/*.c` (compiled with
+NVIDIA's `kernel-open/nvidia-modeset` headers as well), and sets cfg
+`rustos_nvidia_modeset`.
 
-On Linux, `kernel-open/nvidia-modeset/nvidia-modeset-linux.c` (2.3k lines) provides
-these 70 symbols. Our glue will be a port of it:
+Like `nv-kernel.o`, it has only `.text/.data/.rodata/.bss`: no constructors, TLS or
+exception tables, even though the DisplayPort library is C++ (its `new`/`delete` go
+through `nvkms_alloc`). One symbol, `nvstatusToString`, is defined in both objects;
+the script weakens the modeset copy (the code is the same). It also needs the
+`rbp`/`rsi`/`rdi` retpoline thunks, which `nv.c` now defines.
 
-| Group | Count | Symbols | Plan |
-|---|---|---|---|
-| Already provided | 14 | retpoline thunks, `memcpy` | same as for `nv-kernel.o` |
-| libc-like | 17 | `nvkms_mem*`, `str*`, `[v]snprintf`, `alloc/free`, `usleep`, `get_usec`, `yield`, `log`, `copyin/out` | thin wrappers over the C API |
-| Module parameters | 13 | `nvkms_output_rounding_fix`, `disable_hdmi_frl`, `hdmi_deepcolor`, `enable_overlay_layers`, `debug_logging`, ... | constants: Linux's defaults |
-| Sync and timers | 11 | `nvkms_sema_*`, `*_ref_ptr`, `inc/dec_ref`, `alloc_timer[_with_ref_ptr]`, `free_timer` | semaphores + `rk_timer_setup`; timer callbacks run on an `nvq` kthread queue, as Linux runs them on `nvkms_kthread_q` |
-| RM bridge | 4 | `nvkms_call_rm`, `open_gpu`, `close_gpu`, `enumerate_gpus` | needs our equivalent of `nvidia_get_rm_ops` (`kernel-open/nvidia/nv-modeset-interface.c`): `nvidia_dev_get/put` as functions, `rm_kernel_rmapi_op` (in `nv-kernel.o`), GPU list from `nv-pci.c`, probe/remove callbacks |
-| User interface | 7 | `nvkms_open/close/ioctl_from_kapi[_try_pmlock]`, `get_per_open_data`, `event_queue_changed`, `fd_is_nvidia_chardev` | `/dev/nvidia-modeset` (major 195, minor 254): open, ioctl, poll, events |
-| Stubbed | 4 | `nvkms_kernel_supports_syncpts`, `syncpt_op`, `register/unregister_backlight` | Tegra host1x sync points: false. ACPI/platform backlight: NULL, as on a desktop GPU |
+It needs 70 symbols, all provided:
 
-Kernel features still missing: none. Timers use `rk_timer_setup` + `mod_timer_ns`.
-Procfs files and `dma_fence` (only used with Tegra sync points) are left out.
+| Group | Count | Where |
+|---|---|---|
+| retpoline thunks, `memcpy` | 14 | `nv.c`, Rust's compiler_builtins |
+| libc-like (`nvkms_mem*`, `str*`, `[v]snprintf`, `alloc/free`, `usleep`, `get_usec`, `yield`, `log`, `copyin/out`) | 17 | `nvidia-modeset-glue.c` |
+| module parameters | 13 | constants: Linux's defaults |
+| semaphores, `ref_ptr`s, timers | 11 | timers fire in softirq context and run the NVKMS callback on an `nvq` kthread queue, as Linux does |
+| RM bridge (`nvkms_call_rm`, `open/close_gpu`, `enumerate_gpus`) | 4 | through `nvidia_get_rm_ops` (`nv-modeset-interface.c`): `rm_kernel_rmapi_op`, the GPU list, and `nvidia_dev_get/put` (the first opener brings the GPU up, as for `/dev/nvidiaN`) |
+| `/dev/nvidia-modeset` and in-kernel clients | 7 | `nvidia-modeset-glue.c` |
+| Tegra sync points, backlight | 4 | unsupported (false / NULL) |
+
+**Loading.** `late_initcall`, so after nvidia's `module_init`; skipped when RM didn't
+load. It is never unloaded.
+
+**`/dev/nvidia-modeset`** is 195:254. Our C char devices are registered per major,
+and 195 is `nvidia_fops`, so `nv-chrdev.c` forwards every operation on minor 254 to
+NVKMS's ops (`nv_register_modeset_fops`). Those files hold NVKMS's per-open state,
+not an `nv_file_t`: `nv_get_file_private` and `nv_match_gpu_os_info` reject them.
+The one ioctl, `NVKMS_IOCTL_CMD`, carries the real command and the address of its
+parameters. A failed command returns `-EPERM` with its reply still copied out (as on
+Linux: `ALLOC_DEVICE` reports why in `reply.status`).
+
+**Testing.** `user/c/nvkms.c` (built against NVKMS's API headers) allocates an NVKMS
+device for the first GPU (RM device instance 0), lists the disps, connectors and
+display devices, and for each connected monitor its EDID summary and valid modes.
+In QEMU there is no GPU: `tests/nvidia.rs` checks that NVKMS loads, refuses a wrong
+version and a short parameter block, answers `NO_HARDWARE_AVAILABLE`, and leaks
+nothing over repeated runs.
+
+Left out: procfs files, the configuration file, `dma_fence`, suspend/resume (the
+PM lock is kept but never write-locked), and nvidia-drm (the KAPI entry points exist
+but nothing uses them).

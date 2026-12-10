@@ -237,7 +237,7 @@ void nv_close_gpu(nv_dev_t *d) {
 /* Does `os_info` (a struct file RM got from nv_get_file_private) belong to this GPU? */
 NvBool NV_API_CALL nv_match_gpu_os_info(nv_state_t *nv, void *os_info) {
     struct file *f = os_info;
-    if (!f || imajor(f) != NV_MAJOR_DEVICE_NUMBER) return NV_FALSE;
+    if (!f || imajor(f) != NV_MAJOR_DEVICE_NUMBER || nv_minor_fops(f)) return NV_FALSE;
     nv_file_t *nvf = f->private_data;
     return nvf && nvf->dev == nv_dev_of(nv);
 }

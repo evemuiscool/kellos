@@ -83,7 +83,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - virtio-net ❌
 - CMOS real-time clock ✅
 - Framebuffer graphics: `/dev/fb0` (FBIOGET_*SCREENINFO, mmap write-combining), `KDSETMODE` hands the screen over ✅
-- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; on the 2080 Ti on bare metal the GPU comes up (GSP firmware boots, `nvctl` gets the GPU's name and memory size through `/dev/nvidia0`). User mappings of video and system memory are written, awaiting their bare-metal test; modesetting is next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
+- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; on the 2080 Ti on bare metal the GPU comes up (GSP firmware boots, `nvctl` gets the GPU's name and memory size through `/dev/nvidia0`). User mappings of video and system memory work on bare metal too. NVIDIA's display core (NVKMS, `nv-modeset-kernel.o`) is linked with its own glue and serves `/dev/nvidia-modeset`; `nvkms` lists the GPU's connectors, connected monitors (EDID) and their modes, awaiting its bare-metal test. Setting a mode is next. Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
 - GPU acceleration ❌
 - Sound ❌
 

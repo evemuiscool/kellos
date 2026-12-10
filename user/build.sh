@@ -14,11 +14,15 @@ CFLAGS=(-static -nostdlib -fno-pie -no-pie -ffreestanding -fno-builtin
 # NVIDIA's ioctl headers, for nvctl (present after tools/build-nvidia.sh).
 NV=../third_party/nvidia-open
 NVINC=(-I$NV/kernel-open/common/inc -I$NV/src/nvidia/arch/nvalloc/unix/include -I$NV/src/common/sdk/nvidia/inc)
+# ... and NVKMS's, for nvkms.
+NVKMSINC=(-I$NV/src/nvidia-modeset/interface -I$NV/kernel-open/nvidia-modeset -I$NV/src/common/unix/common/inc
+          -I$NV/src/common/unix/common/utils/interface -I$NV/src/common/sdk/nvidia/inc -I$NV/src/common/inc)
 for src in c/*.c; do
     name=$(basename "$src" .c)
     [ "$name" = crt ] && continue
     extra=()
     [ "$name" = nvctl ] && extra=("${NVINC[@]}")
+    [ "$name" = nvkms ] && extra=("${NVKMSINC[@]}")
     gcc "${CFLAGS[@]}" "${extra[@]}" c/crt.c "$src" -o "bin/$name"
 done
 

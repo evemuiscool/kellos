@@ -3,7 +3,8 @@
 //! RUSTOS_NVIDIA=target/nvidia/nv-kernel.o; otherwise every test passes as skipped.
 //! QEMU has no NVIDIA GPU: this covers what RM does without one: its core init, and
 //! the control device /dev/nvidiactl, driven from user space by user/c/nvctl.c the way
-//! NVIDIA's libraries start (version check, RM client, build-version control call).
+//! NVIDIA's libraries start (version check, RM client, build-version control call),
+//! and NVKMS (nvidia-modeset) through /dev/nvidia-modeset, driven by user/c/nvkms.c.
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
@@ -59,6 +60,21 @@ mod nv {
         serial_println!("{}", out.trim_end());
         assert_eq!(st, exited(0), "nvctl:\n{}", out);
         assert!(out.contains(&alloc::format!("nvctl: RM {}, 0 cards, 0 GPUs attached", VERSION)), "{}", out);
+    }
+
+    #[cfg(rustos_nvidia_modeset)]
+    extern "C" {
+        pub static rk_nvkms_state: i32;
+    }
+
+    #[cfg(rustos_nvidia_modeset)]
+    pub fn nvkms() {
+        let (st, out) = run(&["/usr/bin/nvkms", VERSION]);
+        serial_println!("{}", out.trim_end());
+        assert_eq!(st, exited(0), "nvkms:\n{}", out);
+        assert!(out.contains("nvkms: no GPU (ALLOC_DEVICE status"), "{}", out);
+        // ...and the same line in the kernel log, through /dev/kmsg.
+        assert!(log().lines().any(|l| l.ends_with("] nvkms: no GPU (ALLOC_DEVICE status 4)")), "{}", log());
     }
 
     pub fn log() -> String { String::from_utf8_lossy(&rust_os::klog::snapshot()).into_owned() }
@@ -126,6 +142,47 @@ fn glue_selftest() {
     }
     #[cfg(not(rustos_nvidia))]
     skipped();
+}
+
+/// NVKMS (nv-modeset-kernel.o, csrc/nvidia-modeset) loads after RM and makes
+/// /dev/nvidia-modeset (195:254).
+#[test_case]
+fn modeset_loads() {
+    #[cfg(rustos_nvidia_modeset)]
+    {
+        assert_eq!(unsafe { nv::rk_nvkms_state }, 1, "nvidia-modeset failed to load (see log)");
+        assert!(nv::log().contains("nvidia-modeset: loaded"), "{}", nv::log());
+    }
+    #[cfg(not(rustos_nvidia_modeset))]
+    serial_println!("(skipped: built without nv-modeset-kernel.o)");
+}
+
+/// user/c/nvkms.c through /dev/nvidia-modeset: a wrong version and a short parameter
+/// block are refused, and the real ALLOC_DEVICE reports no GPU (QEMU has none). The
+/// device's files are NVKMS's, not RM's: nvctl still works alongside.
+#[test_case]
+fn modeset_from_user_space() {
+    #[cfg(rustos_nvidia_modeset)]
+    {
+        nv::nvkms();
+        nv::nvctl();
+    }
+    #[cfg(not(rustos_nvidia_modeset))]
+    serial_println!("(skipped: built without nv-modeset-kernel.o)");
+}
+
+#[test_case]
+fn modeset_repeated_opens_do_not_leak() {
+    #[cfg(rustos_nvidia_modeset)]
+    {
+        nv::nvkms();
+        let frames = rust_os::frame::free_frames();
+        for _ in 0..5 { nv::nvkms(); }
+        let after = rust_os::frame::free_frames();
+        assert!(after + 64 >= frames, "5 runs of nvkms leaked {} frames", frames - after);
+    }
+    #[cfg(not(rustos_nvidia_modeset))]
+    serial_println!("(skipped: built without nv-modeset-kernel.o)");
 }
 
 #[test_case]

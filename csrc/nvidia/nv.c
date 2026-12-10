@@ -8,14 +8,14 @@
 
 /* ---------------- runtime ---------------- */
 
-/* nv-kernel.o is built with -mindirect-branch=thunk-extern: indirect calls go through
+/* nv-kernel.o and nv-modeset-kernel.o are built with -mindirect-branch=thunk-extern: indirect calls go through
  * these. Linux patches them to plain indirect jumps unless retpolines are needed; we
  * have no untrusted code in the kernel to steer them, so plain jumps it is. */
 #define NV_THUNK(reg) \
     __asm__(".section .text.__x86_indirect_thunk_" #reg ",\"ax\",@progbits\n" \
             ".globl __x86_indirect_thunk_" #reg "\n" \
             "__x86_indirect_thunk_" #reg ":\n\tjmp *%" #reg "\n.previous\n")
-NV_THUNK(rax); NV_THUNK(rbx); NV_THUNK(rcx); NV_THUNK(rdx);
+NV_THUNK(rax); NV_THUNK(rbx); NV_THUNK(rcx); NV_THUNK(rdx); NV_THUNK(rbp); NV_THUNK(rsi); NV_THUNK(rdi);
 NV_THUNK(r8);  NV_THUNK(r9);  NV_THUNK(r10); NV_THUNK(r11);
 NV_THUNK(r12); NV_THUNK(r13); NV_THUNK(r14); NV_THUNK(r15);
 

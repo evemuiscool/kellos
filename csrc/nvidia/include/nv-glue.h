@@ -115,6 +115,8 @@ typedef struct nv_file {
 static inline nv_file_t *nv_file_of(nv_file_private_t *nvfp) { return container_of(nvfp, nv_file_t, nvfp); }
 
 int nv_module_state_init(nvidia_stack_t *sp);
+/* nvidia's module_init result (nv.c): 1 loaded, <0 the error, 0 not run. */
+extern int rk_nv_rm_state;
 
 /* ---------------- memory RM tracks (nv-vm.c), Linux's nv_alloc_t ---------------- */
 
@@ -163,6 +165,15 @@ nv_dev_t *nv_find_gpu_id(NvU32 gpu_id);   /* RM's GPU ID (nv_state_t.gpu_id) */
  * the device's ldata_lock held. */
 int nv_open_gpu(nv_dev_t *d);
 void nv_close_gpu(nv_dev_t *d);
+
+/* ---------------- other minors of major 195 (nv-modeset-interface.c) ---------------- */
+
+/* Our char devices are registered per major, so /dev/nvidia-modeset (minor 254) goes
+ * through nvidia_fops, which hands its files to these ops (nvidia-modeset's). Its
+ * files are not nv_file_t: RM never gets them. */
+struct file_operations;
+int nv_register_modeset_fops(const struct file_operations *fops);  /* NULL unregisters */
+const struct file_operations *nv_minor_fops(const struct file *f); /* NULL: an RM file */
 
 /* Linux's nv_check_gpu_state: BOOT_0 reads all-ones once the GPU fell off the bus.
  * The control device has no BAR0 (nv->regs is NULL): always OK. */

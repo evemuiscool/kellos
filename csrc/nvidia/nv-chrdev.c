@@ -81,6 +81,8 @@ static void nv_detach_gpus(nv_file_t *nvf) {
 }
 
 static int nvidia_open(struct file *f) {
+    const struct file_operations *other = nv_minor_fops(f);
+    if (other) return other->open ? other->open(f) : 0;
     nv_dev_t *dev;
     if (nv_is_control_device(f)) {
         dev = &nv_ctl_device;
@@ -113,6 +115,8 @@ static int nvidia_open(struct file *f) {
 }
 
 static int nvidia_release(struct file *f) {
+    const struct file_operations *other = nv_minor_fops(f);
+    if (other) return other->release ? other->release(f) : 0;
     nv_file_t *nvf = f->private_data;
     nv_dev_t *dev = nvf->dev;
     nv_state_t *nv = &dev->nv_state;
@@ -140,6 +144,8 @@ static int nvidia_release(struct file *f) {
 }
 
 static __poll_t nvidia_poll(struct file *f, poll_table *pt) {
+    const struct file_operations *other = nv_minor_fops(f);
+    if (other) return other->poll ? other->poll(f, pt) : 0;
     nv_file_t *nvf = f->private_data;
     __poll_t mask = 0;
     unsigned long flags;
@@ -213,7 +219,7 @@ nv_file_private_t *NV_API_CALL nv_get_file_private(NvS32 fd, NvBool ctl, void **
     if (fd < 0) return NULL;
     struct file *f = fget((unsigned int)fd);
     if (!f) return NULL;
-    bool ok = imajor(f) == NV_MAJOR_DEVICE_NUMBER && f->private_data != NULL &&
+    bool ok = imajor(f) == NV_MAJOR_DEVICE_NUMBER && !nv_minor_fops(f) && f->private_data != NULL &&
               (ctl ? nv_is_control_device(f) : !nv_is_control_device(f));
     if (!ok) {
         fput(f);
@@ -369,6 +375,8 @@ static int nv_os_escape(nv_file_t *nvf, nv_state_t *nv, unsigned int arg_cmd, vo
 }
 
 static long nvidia_ioctl(struct file *f, unsigned int cmd, unsigned long i_arg) {
+    const struct file_operations *other = nv_minor_fops(f);
+    if (other) return other->unlocked_ioctl ? other->unlocked_ioctl(f, cmd, i_arg) : -ENOTTY;
     nv_file_t *nvf = f->private_data;
     nv_state_t *nv = &nvf->dev->nv_state;
     nvidia_stack_t *sp = NULL;
@@ -421,11 +429,17 @@ static long nvidia_ioctl(struct file *f, unsigned int cmd, unsigned long i_arg) 
     return status;
 }
 
+static int nvidia_mmap_any(struct file *f, struct vm_area_struct *vma) {
+    const struct file_operations *other = nv_minor_fops(f);
+    if (other) return other->mmap ? other->mmap(f, vma) : -ENODEV;
+    return nvidia_mmap(f, vma);
+}
+
 static const struct file_operations nvidia_fops = {
     .open = nvidia_open,
     .release = nvidia_release,
     .unlocked_ioctl = nvidia_ioctl,
-    .mmap = nvidia_mmap,
+    .mmap = nvidia_mmap_any,
     .poll = nvidia_poll,
 };
 
