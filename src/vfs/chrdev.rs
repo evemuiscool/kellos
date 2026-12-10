@@ -173,7 +173,7 @@ fn open_mem(minor: u32) -> Result<Arc<dyn FileOps>> {
         5 => Arc::new(MemDev(Mem::Zero)),
         7 => Arc::new(MemDev(Mem::Full)),
         8 | 9 => Arc::new(MemDev(Mem::Random)),
-        11 => Arc::new(SnapshotFile(crate::klog::kmsg_records)),
+        11 => Arc::new(KmsgFile),
         _ => return Err(ENXIO),
     })
 }
@@ -239,4 +239,32 @@ pub fn proc_devices() -> Vec<u8> {
     for (m, n) in drivers() { s += &alloc::format!("{:>3} {}\n", m, n); }
     s += &alloc::format!("\nBlock devices:\n{:>3} sd\n", super::bdev::BLOCK_MAJOR);
     s.into_bytes()
+}
+
+/// /dev/kmsg: reads give the log in Linux's record format (a snapshot taken at open);
+/// each write is one message logged as the kernel's own (Linux strips a leading
+/// "<level>" and so do we). On bare metal this is how a user program's output reaches
+/// the USB-stick log once the screen is gone.
+struct KmsgFile;
+
+impl FileOps for KmsgFile {
+    fn open(&self, f: &File) -> Result<()> { SnapshotFile(crate::klog::kmsg_records).open(f) }
+    fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> {
+        SnapshotFile(crate::klog::kmsg_records).read(f, buf, pos)
+    }
+    fn write(&self, _f: &File, buf: &[u8], _pos: &mut u64) -> Result<usize> {
+        let mut msg = buf;
+        if msg.first() == Some(&b'<') {
+            if let Some(end) = msg.iter().take(5).position(|&b| b == b'>') {
+                if msg[1..end].iter().all(u8::is_ascii_digit) { msg = &msg[end + 1..]; }
+            }
+        }
+        let text = alloc::string::String::from_utf8_lossy(msg);
+        let text = text.trim_end_matches('\n');
+        crate::serial_println!("{}", text);
+        Ok(buf.len())
+    }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        SnapshotFile(crate::klog::kmsg_records).llseek(f, pos, off, whence)
+    }
 }

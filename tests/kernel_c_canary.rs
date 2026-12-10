@@ -19,6 +19,8 @@ fn main(boot_info: &'static mut rust_os::BootInfo) -> ! {
     serial_print!("kernel_c_canary::overrun_is_caught...\t");
     rust_os::init();
     rust_os::init_memory(boot_info);
+    // Initcalls may start kernel threads (NVIDIA's queues, with RUSTOS_NVIDIA).
+    rust_os::process::init();
     rust_os::kc::init(); // randomises the canary
     // In bounds: returns normally.
     assert_eq!(unsafe { kc_test_smash(16) }, b'A' as i32);

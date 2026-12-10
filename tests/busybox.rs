@@ -194,3 +194,16 @@ fn dmesg_reads_the_kernel_log() {
     let line = text.lines().find(|l| l.contains("kmsg-marker-8842")).unwrap();
     assert!(line.starts_with('[') && line.as_bytes()[13] == b']', "{}", line);
 }
+
+/// Writing to /dev/kmsg logs the text as a kernel message, minus a "<level>" prefix.
+#[test_case]
+fn dev_kmsg_write_logs() {
+    if !have_busybox() { return; }
+    let (st, out) = ash("echo '<4>kmsg-write-5531' > /dev/kmsg\necho plain-kmsg-5531 > /dev/kmsg\ndmesg | grep -c -e -5531\nexit\n");
+    assert_eq!(st, 0, "{}", out);
+    let snap = rust_os::klog::snapshot();
+    let text = core::str::from_utf8(&snap).unwrap();
+    assert!(text.lines().any(|l| l.ends_with("] kmsg-write-5531")), "{}", text);
+    assert!(text.lines().any(|l| l.ends_with("] plain-kmsg-5531")), "{}", text);
+    expect(&out, &["2"]);
+}
