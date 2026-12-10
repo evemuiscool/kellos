@@ -9,7 +9,46 @@
 
 #define NV_UVM_ENABLE 1
 #include "nv-linux.h" /* ours (csrc/nvidia/include), before NVIDIA's */
+
+/* Logged RM calls: the RM side of UVM_MAP_EXTERNAL_ALLOCATION (DupMemory, then
+ * GetExternalAllocPtes per chunk) goes through these, so a failing status shows up
+ * in the kernel log with its arguments, not only as the ioctl's rmStatus. The real
+ * prototypes are declared first; the macros rename only the calls in NVIDIA's file. */
+#include "os-interface.h"
+#include "nv_uvm_interface.h"
+#include "nv_gpu_ops.h"
+#include "rm-gpu-ops.h"
+static NV_STATUS rk_logged_dup_memory(nvidia_stack_t *, nvgpuDeviceHandle_t, NvHandle, NvHandle, NvHandle *, nvgpuMemoryInfo_t);
+static NV_STATUS rk_logged_get_external_alloc_ptes(nvidia_stack_t *, nvgpuAddressSpaceHandle_t, NvHandle, NvU64, NvU64, nvgpuExternalMappingInfo_t);
+#define rm_gpu_ops_dup_memory rk_logged_dup_memory
+#define rm_gpu_ops_get_external_alloc_ptes rk_logged_get_external_alloc_ptes
 #include "../../third_party/nvidia-open/kernel-open/nvidia/nv_uvm_interface.c"
+#undef rm_gpu_ops_dup_memory
+#undef rm_gpu_ops_get_external_alloc_ptes
+
+/* Successes are logged for the first few calls only; failures always. */
+static int rk_rm_log_ok = 16;
+
+static NV_STATUS rk_logged_dup_memory(nvidia_stack_t *sp, nvgpuDeviceHandle_t dev, NvHandle hClient,
+                                      NvHandle hPhys, NvHandle *hDup, nvgpuMemoryInfo_t info) {
+    NV_STATUS s = rm_gpu_ops_dup_memory(sp, dev, hClient, hPhys, hDup, info);
+    if (s != NV_OK || rk_rm_log_ok-- > 0)
+        printk(KERN_INFO "[uvm-rm] dup_memory client=%#x mem=%#x -> status=%#x size=%#llx pageSize=%#llx sysmem=%d contig=%d kind=%#x\n",
+               hClient, hPhys, s, info ? info->size : 0, info ? info->pageSize : 0,
+               info ? info->sysmem : -1, info ? info->contig : -1, info ? info->kind : 0);
+    return s;
+}
+
+static NV_STATUS rk_logged_get_external_alloc_ptes(nvidia_stack_t *sp, nvgpuAddressSpaceHandle_t vas, NvHandle hDup,
+                                                   NvU64 offset, NvU64 size, nvgpuExternalMappingInfo_t m) {
+    NV_STATUS s = rm_gpu_ops_get_external_alloc_ptes(sp, vas, hDup, offset, size, m);
+    if (s != NV_OK || rk_rm_log_ok-- > 0)
+        printk(KERN_INFO "[uvm-rm] get_external_alloc_ptes mem=%#x offset=%#llx size=%#llx mappingPageSize=%#llx "
+               "pteBufferSize=%#llx -> status=%#x written=%llu remaining=%llu pteSize=%u\n",
+               hDup, offset, size, m ? m->mappingPageSize : 0, m ? m->pteBufferSize : 0, s,
+               m ? m->numWrittenPtes : 0, m ? m->numRemainingPtes : 0, m ? m->pteSize : 0);
+    return s;
+}
 
 /* Linux's find_uuid_candidate (missing_ok) and find_uuid: the GPU whose cached UUID
  * is `uuid`, or (missing_ok) failing that one whose UUID RM hasn't read yet. Returns
