@@ -243,6 +243,48 @@ fn uvm_repeated_runs_do_not_leak() {
     serial_println!("(skipped: built without RUSTOS_NVIDIA_UVM=1)");
 }
 
+/// user/c/uvmgpu.c (UVM_REGISTER_GPU, GPU VA space, migrations: bare metal) with no
+/// GPU: it stops at opening one, cleanly.
+#[test_case]
+fn uvmgpu_without_a_gpu_fails_cleanly() {
+    #[cfg(rustos_nvidia_uvm)]
+    {
+        let (st, out) = nv::run(&["/usr/bin/uvmgpu"]);
+        serial_println!("{}", out.trim_end());
+        assert_eq!(st, process::exited(1), "{}", out);
+        assert!(out.contains("uvmgpu: FAIL open the GPU"), "{}", out);
+    }
+    #[cfg(not(rustos_nvidia_uvm))]
+    serial_println!("(skipped: built without RUSTOS_NVIDIA_UVM=1)");
+}
+
+/// NVIDIA's closed libcuda (tools/install-cuda.sh) loads and initialises against our
+/// nvidia + nvidia-uvm: user/cuda/cudatest.cu gets the driver's version, then finds no
+/// device (QEMU has no GPU: see below). On bare metal it goes on to run kernels.
+#[test_case]
+fn cuda_initialises_without_a_gpu() {
+    #[cfg(rustos_nvidia_uvm)]
+    {
+        use alloc::string::ToString;
+        let have = rust_os::ext2::with(|fs| fs.walk(&["bin".to_string(), "cudatest".to_string()]).map(|_| ())).is_ok();
+        if !have {
+            serial_println!("(skipped: run tools/install-cuda.sh target/test-disk.img)");
+            return;
+        }
+        let (st, out) = nv::run(&["/bin/sh", "-c", "RUSTOS_STRACE=1 exec /disk/bin/cudatest"]);
+        serial_println!("cudatest status {:#x}:\n{}", st, out.trim_end());
+        assert!(out.contains("cudatest: driver API 13"), "{}", out);
+        // cuInit's last step here is a Confidential Computing capabilities query, which
+        // RM refuses while no GPU is lockable (NV_ERR_INVALID_LOCK_STATE: Linux never
+        // gets here with no GPU, nvidia.ko does not load), and libcuda then gives up
+        // with cudaErrorUnknown (999). Anything else is a new failure on our side.
+        assert!(out.contains("FAIL cudaGetDeviceCount(&count): unknown error (999)"), "{}\nlog:\n{}", out, nv::log());
+        assert_eq!(st, process::exited(1), "{}", out);
+    }
+    #[cfg(not(rustos_nvidia_uvm))]
+    serial_println!("(skipped: built without RUSTOS_NVIDIA_UVM=1)");
+}
+
 /// NVIDIA's closed nvidia-smi (glibc, NVML) against our driver. No GPU in QEMU.
 #[test_case]
 fn nvidia_smi_runs() {

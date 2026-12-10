@@ -34,6 +34,29 @@ GPU) does not.
 offset = address), faulting it in on the CPU, write-protecting it, splitting it with
 `munmap`, and checks nothing leaks over repeated runs.
 
+With a GPU (bare metal), two programs go further:
+
+- `user/c/uvmgpu.c`: what CUDA asks of UVM before any kernel runs, by hand: the GPU's
+  UUID from RM (`GPU_GET_GID_INFO`), `UVM_REGISTER_GPU` (UVM retains the GPU: its RM
+  device, memory manager, copy-engine channels, fault buffers), an RM VA space
+  (`FERMI_VASPACE_A`, externally owned, page faulting: what RM's dup requires) and
+  `UVM_REGISTER_GPU_VASPACE`, then managed memory migrated to video memory and back
+  (`UVM_MIGRATE`, CPU faults), twice. Its lines also go to `/dev/kmsg`. In QEMU it
+  only checks it fails cleanly without a GPU.
+- `user/cuda/cudatest.cu` (NVIDIA's libcuda; `tools/install-cuda.sh` builds it with
+  nvcc, SASS for sm_75, and installs both; `tools/mkusb.sh` does when
+  `RUSTOS_NVIDIA_UVM` is set): device query, `cudaMalloc` + a kernel, then managed
+  memory touched by a GPU kernel: the GPU faults it over (replayable faults, UVM's
+  bottom half). In QEMU, libcuda loads and runs `cuInit` until RM's Confidential
+  Computing capabilities query, which RM refuses while no GPU is lockable
+  (`NV_ERR_INVALID_LOCK_STATE`; Linux never loads nvidia.ko without a GPU), so it
+  stops with `cudaErrorUnknown` (999).
+
+A GPU's RM lock exists only once the GPU is initialised (`RmInitAdapter`, on the first
+open of `/dev/nvidiaN`), and libcuda makes that query before opening the GPU. If
+`cudatest` fails at `cudaGetDeviceCount` on bare metal, hold the GPU open first (what
+`nvidia-persistenced` does on Linux): `sh -c 'exec 3<>/dev/nvidia0; /disk/bin/cudatest'`.
+
 ## Differences from Linux
 
 - The mmap lock is `Mm::vm`, an exclusive mutex: `mmap_read_lock` excludes other

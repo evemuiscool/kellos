@@ -73,6 +73,7 @@ fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
+        Node::PidFile(_, i) if PID_FILES[i] == "comm" => S_IFREG | 0o644,
         Node::Static(_) | Node::PidFile(..) => S_IFREG | 0o444,
     };
     let t = match n {
@@ -98,6 +99,24 @@ impl FileOps for GenFile {
     }
     fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { super::file::SnapshotFile(|| Vec::new()).read(f, buf, pos) }
     fn write(&self, _f: &File, _buf: &[u8], _pos: &mut u64) -> Result<usize> { Err(EACCES) }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        super::file::SnapshotFile(|| Vec::new()).llseek(f, pos, off, whence)
+    }
+}
+
+/// /proc/<pid>/comm (and task/<tid>/comm): readable, and writable to rename the
+/// thread (glibc's pthread_setname_np), like prctl(PR_SET_NAME): at most 15 bytes.
+struct CommFile(Pid);
+
+impl FileOps for CommFile {
+    fn open(&self, f: &File) -> Result<()> { GenFile(Box::new({ let p = self.0; move || pid_file(p, "comm") })).open(f) }
+    fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { super::file::SnapshotFile(|| Vec::new()).read(f, buf, pos) }
+    fn write(&self, _f: &File, buf: &[u8], _pos: &mut u64) -> Result<usize> {
+        let n = buf.iter().position(|&b| b == 0 || b == b'\n').unwrap_or(buf.len()).min(15);
+        let name = String::from_utf8_lossy(&buf[..n]).into_owned();
+        process::with_sched(|s| s.procs.get_mut(&self.0).map(|p| p.name = name)).ok_or(ESRCH)?;
+        Ok(buf.len())
+    }
     fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
         super::file::SnapshotFile(|| Vec::new()).llseek(f, pos, off, whence)
     }
@@ -194,6 +213,7 @@ impl InodeOps for ProcOps {
     fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> {
         match self.0 {
             Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
+            Node::PidFile(p, i) if PID_FILES[i] == "comm" => Arc::new(CommFile(p)),
             Node::PidFile(p, i) => {
                 let name = PID_FILES[i];
                 Arc::new(GenFile(Box::new(move || pid_file(p, name))))

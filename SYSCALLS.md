@@ -24,6 +24,7 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; no PI futexes (`-ENOSYS`) |
 | 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
 | 203 | sched_setaffinity | accepted, not enforced |
+| 146, 147 | sched_get_priority_max, sched_get_priority_min | 0 for `SCHED_OTHER`/`BATCH`/`IDLE`, 99/1 for `SCHED_FIFO`/`RR` |
 | 110 | getppid | |
 | 109, 111, 121 | setpgid, getpgrp, getpgid | process groups (used for Ctrl+C job control) |
 | 24 | sched_yield | |
@@ -70,6 +71,7 @@ enforced: everyone is root.
 | 137, 138 | statfs, fstatfs | |
 | 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
 | 22, 293 | pipe, pipe2 | |
+| 284, 290 | eventfd, eventfd2 | `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`; blocking read/write, poll |
 | 40 | sendfile | |
 | 16 | ioctl | tty: `TCGETS TCSETS[WF] TIOCGWINSZ TIOCSWINSZ TIOCGPGRP TIOCSPGRP FIONREAD TCFLSH ...`; any fd: `FIONBIO FIOCLEX FIONCLEX` |
 | 169 | reboot | `RESTART`, `POWER_OFF` (exits QEMU), `HALT`: all sync and unmount first |
@@ -168,7 +170,7 @@ browse with `debugfs -R 'ls -l /' disk.img`.
   `VMIN`/`VTIME`, erase/kill/word-erase), `FIONREAD`, `TCFLSH`, `TIOCGWINSZ` (80x24). The VGA
   console is a VT100/ANSI terminal (cursor addressing, erase, insert/delete, scroll regions,
   16 colors, alternate screen, cursor reports). Keys send Linux console sequences.
-- **I/O multiplexing**: `poll`, `ppoll`, `select`, `pselect6` over ttys, pipes, sockets, files.
+- **I/O multiplexing**: `poll`, `ppoll`, `select`, `pselect6` over ttys, pipes, eventfds, sockets, files.
 - **Also**: `sendmsg`, `recvmsg`, `sysinfo`, `umask`, `getrlimit`/`prlimit64`, `getrusage`, `times`, `gettimeofday`, `time`,
   `clock_nanosleep`, `clock_getres`, `sched_getaffinity`, `setsid`/`getsid`, `getgroups`,
   `getresuid`/`getresgid`. `setuid` and friends succeed without effect: everything runs

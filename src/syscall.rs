@@ -128,6 +128,10 @@ pub mod nr {
     pub const TGKILL: u64 = 234;
     pub const PIPE: u64 = 22;
     pub const PIPE2: u64 = 293;
+    pub const EVENTFD: u64 = 284;
+    pub const EVENTFD2: u64 = 290;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
     pub const SOCKET: u64 = 41;
     pub const CONNECT: u64 = 42;
     pub const SENDTO: u64 = 44;
@@ -357,6 +361,26 @@ mod strace {
             _ => return None,
         })
     }
+    /// NVIDIA RM ioctls ('F', on /dev/nvidiactl or /dev/nvidiaN) carry their own
+    /// status inside: decode the object, class or command, and that status (after the
+    /// call), as ` [rm control cmd=... status=...]`. Nothing for other ioctls.
+    pub fn nv_rm(req: u64, arg: u64) -> alloc::string::String {
+        use crate::syscall::read_user;
+        if (req >> 8) & 0xff != 0x46 { return alloc::string::String::new(); }
+        let (nr, size) = (req & 0xff, (req >> 16) & 0x3fff);
+        let w = |i: u64| read_user::<u32>(arg + 4 * i).unwrap_or(0xdead_dead);
+        match (nr, size) {
+            // NVOS54: hClient hObject cmd flags params(8) paramsSize status
+            (0x2a, 0x20) => alloc::format!(" [rm control obj={:#x} cmd={:#x} size={} status={:#x}]", w(1), w(2), w(6), w(7)),
+            // NVOS21: hRoot hParent hNew hClass pAllocParms(8) paramsSize status
+            (0x2b, 0x20) => alloc::format!(" [rm alloc parent={:#x} new={:#x} class={:#x} status={:#x}]", w(1), w(2), w(3), w(7)),
+            // NVOS64: ... pAllocParms(8) pRightsRequested(8) paramsSize flags status
+            (0x2b, 0x30) => alloc::format!(" [rm alloc parent={:#x} new={:#x} class={:#x} status={:#x}]", w(1), w(2), w(3), w(10)),
+            // NVOS00: hRoot hParent hOld status
+            (0x29, 0x10) => alloc::format!(" [rm free obj={:#x} status={:#x}]", w(2), w(3)),
+            _ => alloc::format!(" [rm esc {:#x}]", nr),
+        }
+    }
     pub fn wanted(n: u64, ret: u64) -> bool {
         (ret as i64) < 0 && (ret as i64) > -4096 || n == nr::IOCTL || matches!(n, nr::MMAP)
     }
@@ -388,6 +412,12 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
         nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
         nr::SCHED_SETAFFINITY => Ok(0), // accepted, not enforced
+        // SCHED_OTHER, SCHED_BATCH, SCHED_IDLE: 0; SCHED_FIFO, SCHED_RR: 1..=99.
+        nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => match a0 {
+            0 | 3 | 5 => Ok(0),
+            1 | 2 => Ok(if f.rax == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 }),
+            _ => Err(EINVAL),
+        },
         nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
         nr::RSEQ | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
         // No extended attributes on any filesystem: reads find none, writes aren't supported.
@@ -504,7 +534,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         let r = if (ret as i64) < 0 && (ret as i64) > -4096 { alloc::format!("-{}", -(ret as i64)) } else { alloc::format!("{:#x}", ret) };
         match &path {
             Some(p) => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}) {:?} = {}", process::current_pid(), name, nr_in, a0, a1, a2, p, r),
-            None => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}, {:#x}) = {}", process::current_pid(), name, nr_in, a0, a1, a2, a3, r),
+            None => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}, {:#x}) = {}{}", process::current_pid(), name, nr_in, a0, a1, a2, a3, r,
+                                    if nr_in == nr::IOCTL { strace::nv_rm(a1, a2) } else { alloc::string::String::new() }),
         }
     }
     // A safe point (no locks held): bottom halves raised during the call run now.

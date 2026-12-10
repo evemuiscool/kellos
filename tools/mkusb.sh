@@ -94,6 +94,10 @@ if [ -n "${RUSTOS_NVIDIA:-}" ]; then
   if NVIDIA_DEB_DIR="${NVIDIA_DEB_DIR:-}" bash -c 'd=${NVIDIA_DEB_DIR:-$(ls -d /var/cuda-repo-*-local 2>/dev/null | head -1)}; [ -f "$d/libnvidia-ml1_'"$ver"'-1_amd64.deb" ]'; then
     bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img"
     bash "$ROOT/tools/install-nvidia-smi.sh" "$out/ramdisk.img"
+    # libcuda + user/cuda/cudatest (needs nvcc), for a kernel with nvidia-uvm.
+    if [ -n "${RUSTOS_NVIDIA_UVM:-}" ]; then
+      bash "$ROOT/tools/install-cuda.sh" "$out/ramdisk.img" || echo "mkusb: no CUDA on the ramdisk (see above)"
+    fi
   else
     echo "mkusb: no NVIDIA $ver .debs (NVIDIA_DEB_DIR): ramdisk without nvidia-smi"
   fi

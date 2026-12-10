@@ -235,6 +235,13 @@ fn futex_wait_wake_timeout() {
     assert_eq!(rust_os::futex::waiters(), 0, "futex waiters left behind");
 }
 
+#[test_case]
+fn eventfd_counter_semaphore_poll() {
+    let (st, out) = run("/usr/bin/eventfdtest", &["eventfdtest"], "");
+    assert!(out.contains("all eventfd tests passed"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
 fn timer_irqs() -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
     rust_os::interrupts::COUNTS[rust_os::lapic::TIMER_VECTOR as usize].load(Relaxed) + rust_os::interrupts::COUNTS[0x20].load(Relaxed)

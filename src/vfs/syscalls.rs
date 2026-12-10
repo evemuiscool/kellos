@@ -195,6 +195,8 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::UMOUNT2 => sys_umount2(a0, a1),
         nr::PIPE => sys_pipe2(a0, 0),
         nr::PIPE2 => sys_pipe2(a0, a1),
+        nr::EVENTFD => sys_eventfd2(a0, 0),
+        nr::EVENTFD2 => sys_eventfd2(a0, a1),
         nr::IOCTL => sys_ioctl(a0, a1, a2),
         nr::FLOCK => get_file(a0).map(|_| 0), // advisory locks: accepted, not enforced
         nr::SENDFILE => sys_sendfile(a0, a1, a2, a3),
@@ -654,6 +656,12 @@ fn sys_pipe2(fds: u64, flags: u64) -> SysResult {
     };
     write_user(fds, [rfd as u32, wfd as u32])?;
     Ok(0)
+}
+
+fn sys_eventfd2(initval: u64, flags: u64) -> SysResult {
+    let flags = flags as u32;
+    if flags & !(O_CLOEXEC | O_NONBLOCK | super::eventfd::EFD_SEMAPHORE) != 0 { return Err(EINVAL); }
+    install_fd(super::eventfd::new_eventfd(initval as u32, flags), flags & O_CLOEXEC != 0, 0)
 }
 
 // ---------------- poll / select ----------------
