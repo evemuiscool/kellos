@@ -54,11 +54,14 @@ fn mnt() -> &'static Arc<Mount> {
 }
 
 /// A file for network-stack socket `id` (closed when the file is). `flags`: O_NONBLOCK.
-pub fn socket_file(id: u32, flags: u32) -> FileRef {
+pub fn socket_file(id: u32, flags: u32) -> FileRef { new_socket_file(Arc::new(SocketFile { id }), flags) }
+
+/// A socket file with operations `fops` (AF_UNIX sockets bring their own).
+pub fn new_socket_file(fops: Arc<dyn FileOps>, flags: u32) -> FileRef {
     let m = mnt();
     let now = super::Timespec::now();
     let meta = InodeMeta { mode: S_IFSOCK | 0o777, nlink: 1, atime: now, mtime: now, ctime: now, ..Default::default() };
     let inode = Inode::new(&m.sb, NEXT_INO.fetch_add(1, Ordering::Relaxed), meta, Box::new(SockInodeOps), None);
     let d = Dentry::new_anon(&m.sb, Some(m.root.clone()), "socket", inode);
-    File::new(Path { mnt: m.clone(), dentry: d }, O_RDWR | (flags & O_NONBLOCK), Arc::new(SocketFile { id }))
+    File::new(Path { mnt: m.clone(), dentry: d }, O_RDWR | (flags & O_NONBLOCK), fops)
 }

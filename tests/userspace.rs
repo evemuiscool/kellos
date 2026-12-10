@@ -242,6 +242,16 @@ fn eventfd_counter_semaphore_poll() {
     assert_eq!(st, exited(0));
 }
 
+#[test_case]
+fn unix_sockets() {
+    let (st, out) = run("/usr/bin/unixtest", &["unixtest"], "");
+    for c in ["pair_stream", "pair_msgs", "path", "abstract_dgram", "rights", "ns"] {
+        assert!(out.contains(&alloc::format!("ok {}", c)), "case {} missing:\n{}", c, out);
+    }
+    assert!(out.contains("unixtest: all ok"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
 fn timer_irqs() -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
     rust_os::interrupts::COUNTS[rust_os::lapic::TIMER_VECTOR as usize].load(Relaxed) + rust_os::interrupts::COUNTS[0x20].load(Relaxed)

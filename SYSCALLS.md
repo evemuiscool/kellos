@@ -122,7 +122,7 @@ that's the to-do list when porting a new program.
 In-memory (lost on reboot): `/bin` (embedded programs), `/etc/motd`, `/tmp`, `/home`,
 and `/proc/{ps,uptime,meminfo}` generated on open.
 
-## Sockets (AF_INET only)
+## Sockets (AF_INET)
 
 | nr | name | notes |
 |----|------|-------|
@@ -145,6 +145,31 @@ immediately (Linux needs `SO_REUSEADDR` for that).
 `cargo run` forwards host `127.0.0.1:8080` → guest port 80 and `127.0.0.1:2323` → guest port 23:
 run `httpd -f -p 80 -h /etc &` in rust-os, then `curl localhost:8080/motd` on the host.
 Network config is static, matching QEMU slirp: 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3.
+
+`getsockopt` (55) on IP sockets answers `SO_ERROR` (0), `SO_SNDBUF`/`SO_RCVBUF`, `SO_DOMAIN`.
+
+## Unix domain sockets (src/net/unix.rs)
+
+`socket(AF_UNIX, ...)` and `socketpair` (53) with `SOCK_STREAM`, `SOCK_SEQPACKET`, `SOCK_DGRAM`
+(`SOCK_RAW` = datagram, like Linux), `SOCK_NONBLOCK`, `SOCK_CLOEXEC`.
+
+- Addresses: filesystem paths (`bind` makes an `S_IFSOCK` node; `EADDRINUSE` if it exists),
+  abstract names (leading NUL), autobind (`bind` with only the family: `"\0XXXXX"`).
+- `connect` to a listener queues the server end at once (the client may write before
+  `accept`); a full backlog blocks (non-blocking: `EAGAIN`). Missing path `ENOENT`, no
+  listener `ECONNREFUSED`, other socket type `EPROTOTYPE`.
+- Datagram `connect` sets the default destination (`AF_UNSPEC` clears it); `sendto` a
+  socket connected elsewhere: `EPERM`; destination gone: `ECONNREFUSED`.
+- `sendmsg`/`recvmsg`: `SCM_RIGHTS` (up to 253 files; no room: `MSG_CTRUNC` and they are
+  closed), `SCM_CREDENTIALS` (with `SO_PASSCRED`), `MSG_PEEK`, `MSG_TRUNC`, `MSG_WAITALL`,
+  `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`. Stream reads join writes but stop at
+  a message carrying files.
+- `shutdown` (EOF for the peer / `EPIPE` + `SIGPIPE`), close with unread data: peer gets
+  `ECONNRESET`. `poll`: readable, writable (room in the peer's buffer), hang-up.
+- Options: `SO_PEERCRED`, `SO_PASSCRED`, `SO_TYPE`, `SO_ERROR`, `SO_DOMAIN`, `SO_PROTOCOL`,
+  `SO_ACCEPTCONN`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_RCVBUF`/`SO_SNDBUF` (default 208 KiB);
+  `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`.
+- Not done: garbage collection of file cycles in flight, `sendmmsg`/`recvmmsg`, `SO_PEEK_OFF`.
 
 ## Disk
 
@@ -187,7 +212,7 @@ equivalent). Without a BusyBox build everything still works with rust-os's own s
 
 Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console,kmsg}`
 and `/dev/sd*` (devfs, nodes open through a character-device registry by major/minor),
-`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,task/}`, `/proc/self`,
+`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,task/,ns/}` (`ns/*`: one namespace of each kind, Linux's initial inode numbers), `/proc/self`,
 `/proc/{stat,loadavg,mounts,devices,filesystems,meminfo,...}`,
 `/etc/{passwd,group,hostname,shells,profile}`.
 

@@ -9,6 +9,7 @@
 //! See SYSCALLS.md for the list. Unknown calls return -ENOSYS and are logged to serial.
 use crate::vfs::syscalls::{install_fd, socket_of};
 use crate::vfs::sockfs::socket_file;
+use crate::net::unix;
 use crate::process::{self, USER_END, USER_START};
 use crate::task::timer;
 use crate::{gdt, memory, serial_println, signal};
@@ -144,6 +145,8 @@ pub mod nr {
     pub const GETSOCKNAME: u64 = 51;
     pub const GETPEERNAME: u64 = 52;
     pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
+    pub const SOCKETPAIR: u64 = 53;
     pub const READ: u64 = 0;
     pub const PREADV: u64 = 295;
     pub const PWRITEV: u64 = 296;
@@ -242,7 +245,13 @@ pub mod errno {
     pub const ENOTSOCK: i64 = 88;
     pub const EDESTADDRREQ: i64 = 89;
     pub const EMSGSIZE: i64 = 90;
+    pub const EPROTOTYPE: i64 = 91;
+    pub const ENOPROTOOPT: i64 = 92;
     pub const EPROTONOSUPPORT: i64 = 93;
+    pub const ESOCKTNOSUPPORT: i64 = 94;
+    pub const ENOBUFS: i64 = 105;
+    pub const ETOOMANYREFS: i64 = 109;
+    pub const EDOM: i64 = 33;
     pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
@@ -277,7 +286,7 @@ pub mod errno {
 }
 use errno::*;
 
-type SysResult = Result<u64, i64>;
+pub type SysResult = Result<u64, i64>;
 
 /// Register state saved by `syscall_entry`, lowest address first.
 #[repr(C)]
@@ -457,20 +466,47 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
             if a1 != 0 { write_user(a1, 0u32)?; }
             Ok(0)
         }
-        nr::SENDMSG => sys_sendmsg(a0, a1),
-        nr::RECVMSG => sys_recvmsg(a0, a1, a2),
+        nr::SOCKET if a0 == unix::AF_UNIX => unix::sys_socket(a1, a2),
         nr::SOCKET => sys_socket(a0, a1, a2),
-        nr::CONNECT => sys_connect(a0, a1, a2),
-        nr::SENDTO => sys_sendto(a0, a1, a2, a4, a5),
-        nr::RECVFROM => sys_recvfrom(a0, a1, a2, a3, a4, a5),
-        nr::BIND => sys_bind(a0, a1, a2),
-        nr::LISTEN => socket_of(a0).and_then(|id| crate::net::listen(id, a1 as usize)).map(|_| 0),
-        nr::ACCEPT => sys_accept4(a0, a1, a2, 0),
-        nr::ACCEPT4 => sys_accept4(a0, a1, a2, a3),
-        nr::SETSOCKOPT => sys_setsockopt(a0, a1, a2, a3, a4),
-        nr::GETSOCKNAME => sys_getsockname(a0, a1, a2, false),
-        nr::GETPEERNAME => sys_getsockname(a0, a1, a2, true),
-        nr::SHUTDOWN => socket_of(a0).map(|_| 0),
+        nr::SOCKETPAIR if a0 == unix::AF_UNIX => unix::sys_socketpair(a1, a2, a3),
+        nr::SOCKETPAIR => Err(EOPNOTSUPP),
+        // Calls on a socket: AF_UNIX ones go to net/unix.rs, the rest to the IP stack.
+        nr::SENDMSG | nr::RECVMSG | nr::CONNECT | nr::SENDTO | nr::RECVFROM | nr::BIND | nr::LISTEN
+        | nr::ACCEPT | nr::ACCEPT4 | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME | nr::GETPEERNAME
+        | nr::SHUTDOWN => match unix::of(a0)? {
+            Some((file, s)) => match f.rax {
+                nr::SENDMSG => unix::sys_sendmsg(&file, &s, a1, a2),
+                nr::RECVMSG => unix::sys_recvmsg(&file, &s, a1, a2),
+                nr::CONNECT => unix::sys_connect(&file, &s, a1, a2),
+                nr::SENDTO => unix::sys_sendto(&file, &s, a1, a2, a3, a4, a5),
+                nr::RECVFROM => unix::sys_recvfrom(&file, &s, a1, a2, a3, a4, a5),
+                nr::BIND => unix::sys_bind(&s, a1, a2),
+                nr::LISTEN => unix::sys_listen(&s, a1),
+                nr::ACCEPT => unix::sys_accept(&file, &s, a1, a2, 0),
+                nr::ACCEPT4 => unix::sys_accept(&file, &s, a1, a2, a3),
+                nr::SETSOCKOPT => unix::sys_setsockopt(&s, a1, a2, a3, a4),
+                nr::GETSOCKOPT => unix::sys_getsockopt(&s, a1, a2, a3, a4),
+                nr::GETSOCKNAME => unix::sys_getname(&s, a1, a2, false),
+                nr::GETPEERNAME => unix::sys_getname(&s, a1, a2, true),
+                _ => unix::sys_shutdown(&s, a1),
+            },
+            None => match f.rax {
+                nr::SENDMSG => sys_sendmsg(a0, a1),
+                nr::RECVMSG => sys_recvmsg(a0, a1, a2),
+                nr::CONNECT => sys_connect(a0, a1, a2),
+                nr::SENDTO => sys_sendto(a0, a1, a2, a4, a5),
+                nr::RECVFROM => sys_recvfrom(a0, a1, a2, a3, a4, a5),
+                nr::BIND => sys_bind(a0, a1, a2),
+                nr::LISTEN => socket_of(a0).and_then(|id| crate::net::listen(id, a1 as usize)).map(|_| 0),
+                nr::ACCEPT => sys_accept4(a0, a1, a2, 0),
+                nr::ACCEPT4 => sys_accept4(a0, a1, a2, a3),
+                nr::SETSOCKOPT => sys_setsockopt(a0, a1, a2, a3, a4),
+                nr::GETSOCKOPT => sys_getsockopt(a0, a1, a2, a3, a4),
+                nr::GETSOCKNAME => sys_getsockname(a0, a1, a2, false),
+                nr::GETPEERNAME => sys_getsockname(a0, a1, a2, true),
+                _ => socket_of(a0).map(|_| 0),
+            },
+        },
         nr::MMAP => crate::mm::syscalls::sys_mmap(a0, a1, a2, a3, a4 as i64, a5),
         nr::MUNMAP => crate::mm::syscalls::sys_munmap(a0, a1),
         nr::MPROTECT => crate::mm::syscalls::sys_mprotect(a0, a1, a2),
@@ -1005,6 +1041,27 @@ fn sys_setsockopt(fd: u64, level: u64, opt: u64, val: u64, len: u64) -> SysResul
         crate::net::set_rcvtimeo(id, sec.saturating_mul(1000) + usec / 1000)?;
     }
     Ok(0) // other options are accepted and ignored
+}
+
+/// getsockopt on an IP socket: the few options programs check.
+fn sys_getsockopt(fd: u64, level: u64, opt: u64, val: u64, lenp: u64) -> SysResult {
+    const SOL_SOCKET: u64 = 1;
+    socket_of(fd)?;
+    let avail: i32 = read_user(lenp)?;
+    if avail < 0 { return Err(EINVAL); }
+    if level != SOL_SOCKET { return Err(ENOPROTOOPT); }
+    let v: i32 = match opt {
+        4 => 0,                  // SO_ERROR
+        7 | 8 => 212_992,        // SO_SNDBUF, SO_RCVBUF
+        39 => AF_INET as i32,    // SO_DOMAIN
+        2 | 9 | 30 => 0,         // SO_REUSEADDR, SO_KEEPALIVE, SO_ACCEPTCONN
+        _ => return Err(ENOPROTOOPT),
+    };
+    let b = v.to_le_bytes();
+    let n = (avail as usize).min(4);
+    copy_to_user(val, &b[..n])?;
+    write_user(lenp, n as u32)?;
+    Ok(0)
 }
 
 fn sys_getsockname(fd: u64, addr: u64, lenp: u64, peer: bool) -> SysResult {

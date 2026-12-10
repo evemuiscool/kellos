@@ -34,7 +34,7 @@ const STATIC: &[(&str, Gen)] = &[
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
 
-const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "root", "smaps", "stat", "statm", "status", "task"];
+const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "ns", "root", "smaps", "stat", "statm", "status", "task"];
 
 #[derive(Clone, Copy)]
 enum Node {
@@ -48,6 +48,56 @@ enum Node {
     TaskDir(Pid),
     /// /proc/<pid>/task/<tid>: like a pid directory, without "task".
     TidDir(Pid),
+    /// /proc/<pid>/ns and its links (index into `NAMESPACES`).
+    NsDir(Pid),
+    Ns(Pid, usize),
+}
+
+/// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). There is one
+/// namespace of each kind; the numbers are Linux's for the initial namespaces.
+const NAMESPACES: &[(&str, &str, u64)] = &[
+    ("cgroup", "cgroup", 0xEFFF_FFFB), ("ipc", "ipc", 0xEFFF_FFFF), ("mnt", "mnt", 0xF000_0000),
+    ("net", "net", 0xF000_0098), ("pid", "pid", 0xEFFF_FFFC), ("pid_for_children", "pid", 0xEFFF_FFFC),
+    ("time", "time", 0xEFFF_FFFA), ("time_for_children", "time", 0xEFFF_FFFA), ("user", "user", 0xEFFF_FFFD),
+    ("uts", "uts", 0xEFFF_FFFE),
+];
+
+/// The namespace files /proc/<pid>/ns/* lead to (Linux's nsfs): what stat() sees.
+mod nsfs {
+    use super::super::inode::{InodeMeta, InodeOps};
+    use super::super::mount::{self, Mount, Path};
+    use super::super::{Dentry, Inode, InodeRef, Result, StatFs, SuperBlock, S_IFDIR, S_IFREG};
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+
+    const NSFS_MAGIC: u64 = 0x6e73_6673;
+    struct Ops;
+    /// Opening one (setns() would take it) gives an empty file.
+    struct NsFile;
+    impl super::super::FileOps for NsFile {
+        fn read(&self, _f: &super::super::File, _b: &mut [u8], _p: &mut u64) -> Result<usize> { Ok(0) }
+        fn seekable(&self) -> bool { false }
+    }
+    impl InodeOps for Ops {
+        fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn super::super::FileOps> { Arc::new(NsFile) }
+        fn as_any(&self) -> &dyn core::any::Any { self }
+    }
+    struct NsFs;
+    impl super::super::FileSystem for NsFs {
+        fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs> { Ok(StatFs { fs_type: NSFS_MAGIC, bsize: 4096, namelen: 255, ..Default::default() }) }
+        fn as_any(&self) -> &dyn core::any::Any { self }
+    }
+    static MNT: spin::Once<Arc<Mount>> = spin::Once::new();
+
+    pub fn path(ino: u64, name: &str) -> Path {
+        let m = MNT.call_once(|| {
+            let sb = SuperBlock::new(mount::anon_dev(), "nsfs", NSFS_MAGIC, 4096, 0, "nsfs", Box::new(NsFs));
+            let root = Inode::new(&sb, 1, InodeMeta { mode: S_IFDIR | 0o555, nlink: 2, ..Default::default() }, Box::new(Ops), None);
+            mount::kern_mount(sb, root)
+        });
+        let inode: InodeRef = Inode::new(&m.sb, ino, InodeMeta { mode: S_IFREG | 0o444, nlink: 1, ..Default::default() }, Box::new(Ops), None);
+        Path { mnt: m.clone(), dentry: Dentry::new_anon(&m.sb, Some(m.root.clone()), name, inode) }
+    }
 }
 
 struct ProcOps(Node);
@@ -63,13 +113,16 @@ fn ino_of(n: Node) -> u64 {
         Node::Fd(p, fd) => p << 16 | (0x200 + fd as u64),
         Node::TaskDir(p) => p << 16 | 0x101,
         Node::TidDir(p) => p << 16 | 0x102,
+        Node::NsDir(p) => p << 16 | 0x103,
+        Node::Ns(p, i) => p << 16 | (0x8000 + i as u64),
     }
 }
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
         Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) => S_IFDIR | 0o555,
-        Node::SelfLink | Node::Fd(..) => S_IFLNK | 0o777,
+        Node::NsDir(_) => S_IFDIR | 0o511,
+        Node::SelfLink | Node::Fd(..) | Node::Ns(..) => S_IFLNK | 0o777,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
@@ -77,7 +130,8 @@ fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
         Node::Static(_) | Node::PidFile(..) => S_IFREG | 0o444,
     };
     let t = match n {
-        Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p) => process::proc_info(p)
+        Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p)
+        | Node::NsDir(p) | Node::Ns(p, _) => process::proc_info(p)
             .map(|i| Timespec::from_secs(crate::time::boot_unix() as i64 + (i.start_tick / 100) as i64))
             .unwrap_or_else(Timespec::now),
         _ => Timespec::from_secs(crate::time::boot_unix() as i64),
@@ -136,6 +190,7 @@ impl InodeOps for ProcOps {
                 let tid_dir = matches!(self.0, Node::TidDir(_));
                 PID_FILES.iter().position(|f| *f == name && !(tid_dir && *f == "task")).map(|i| match PID_FILES[i] {
                     "fd" => Node::FdDir(p),
+                    "ns" => Node::NsDir(p),
                     "task" => Node::TaskDir(p),
                     _ => Node::PidFile(p, i),
                 })
@@ -143,6 +198,10 @@ impl InodeOps for ProcOps {
             Node::TaskDir(p) => name.parse::<Pid>().ok()
                 .filter(|&t| process::proc_info(t).is_some_and(|i| i.tgid == p && i.state != 'Z'))
                 .map(Node::TidDir),
+            Node::NsDir(p) => {
+                if !alive(p) { return Err(ENOENT); }
+                NAMESPACES.iter().position(|n| n.0 == name).map(|i| Node::Ns(p, i))
+            }
             Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
             _ => return Err(ENOTDIR),
         };
@@ -167,10 +226,13 @@ impl InodeOps for ProcOps {
             Node::PidDir(p) | Node::TidDir(p) => {
                 for (i, n) in PID_FILES.iter().enumerate() {
                     if *n == "task" && matches!(self.0, Node::TidDir(_)) { continue; }
-                    let t = match *n { "fd" | "task" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
-                    let node = match *n { "fd" => Node::FdDir(p), "task" => Node::TaskDir(p), _ => Node::PidFile(p, i) };
+                    let t = match *n { "fd" | "task" | "ns" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
+                    let node = match *n { "fd" => Node::FdDir(p), "task" => Node::TaskDir(p), "ns" => Node::NsDir(p), _ => Node::PidFile(p, i) };
                     entries.push((2 + i as u64, String::from(*n), ino_of(node), t));
                 }
+            }
+            Node::NsDir(p) => {
+                for (i, n) in NAMESPACES.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::Ns(p, i)), 10)); }
             }
             Node::FdDir(p) => {
                 for fd in process::fd_list(p) { entries.push((1000 + fd as u64, format!("{}", fd), ino_of(Node::Fd(p, fd)), 10)); }
@@ -193,6 +255,7 @@ impl InodeOps for ProcOps {
         match self.0 {
             Node::SelfLink => Ok(Link::Path(format!("{}", process::with_current(|p| p.tgid)))),
             Node::Fd(p, fd) => Ok(Link::Jump(process::fd_file(p, fd).ok_or(ENOENT)?.path.clone())),
+            Node::Ns(_, i) => Ok(Link::Jump(nsfs::path(NAMESPACES[i].2, NAMESPACES[i].1))),
             Node::PidFile(p, i) => match PID_FILES[i] {
                 "exe" => process::exe_path(p).map(Link::Jump).ok_or(ENOENT),
                 "cwd" => process::fs_context(p).map(|f| Link::Jump(f.cwd)).ok_or(ENOENT),
@@ -204,6 +267,7 @@ impl InodeOps for ProcOps {
     }
 
     fn readlink(&self, inode: &InodeRef) -> Result<String> {
+        if let Node::Ns(_, i) = self.0 { return Ok(format!("{}:[{}]", NAMESPACES[i].1, NAMESPACES[i].2)); }
         match self.get_link(inode)? {
             Link::Path(s) => Ok(s),
             Link::Jump(p) => Ok(mount::d_path(&p, &super::current_root())),

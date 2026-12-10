@@ -72,6 +72,48 @@ print(\"pool\", sum(cf.ThreadPoolExecutor(4).map(lambda x: x * x, range(100))))'
     assert_eq!(st, exited(0), "{}", out);
 }
 
+/// AF_UNIX through CPython (musl libc): socketpair, a threaded server on a path, fd passing
+/// (socket.send_fds/recv_fds), and a datagram pair.
+#[test_case]
+fn python_unix_sockets() {
+    if !have_python() { return; }
+    let (st, out) = sh(r#"cat > /tmp/u.py <<'PY'
+import socket, os, threading
+a, b = socket.socketpair()
+got = bytearray()
+def reader():
+    while len(got) < 300000: got.extend(b.recv(65536))
+t = threading.Thread(target=reader); t.start()
+a.sendall(b"x" * 300000)  # more than the socket buffer: blocks until the reader drains it
+t.join()
+print("pair", len(got))
+path = "/tmp/py.sock"
+if os.path.exists(path): os.unlink(path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path); srv.listen(1)
+def serve():
+    c, _ = srv.accept()
+    c.sendall(c.recv(100).upper()); c.close()
+th = threading.Thread(target=serve); th.start()
+cl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); cl.connect(path)
+cl.sendall(b"hello"); print("server", cl.recv(100), cl.recv(100)); th.join()
+r, w = os.pipe()
+socket.send_fds(a, [b"fd"], [w]); os.close(w)
+msg, fds, flags, addr = socket.recv_fds(b, 10, 4)
+os.write(fds[0], b"through"); os.close(fds[0])
+print("fds", msg, os.read(r, 20))
+d1, d2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+d1.send(b"one"); d1.send(b"two")
+print("dgram", d2.recv(10), d2.recv(10))
+print("peercred", cl.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)[:4] == os.getpid().to_bytes(4, "little"))
+PY
+python3 /tmp/u.py
+exit $?
+"#);
+    expect(&out, &["pair 300000", "server b'HELLO' b''", "fds b'fd' b'through'", "dgram b'one' b'two'", "peercred True"]);
+    assert_eq!(st, exited(0), "{}", out);
+}
+
 #[test_case]
 fn python_stdlib_and_files() {
     if !have_python() { return; }

@@ -99,7 +99,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Netconsole (kernel log as UDP: `RUSTOS_NETCONSOLE=ip:port` at build time, or `/disk/etc/netconsole.conf`) ✅
 - IPv6 ❌
 - TLS / HTTPS ❌
-- Unix domain sockets ❌
+- Unix domain sockets (stream, seqpacket, datagram; paths + abstract names; SCM_RIGHTS, SCM_CREDENTIALS, SO_PEERCRED) ✅
 
 ## Userland
 
