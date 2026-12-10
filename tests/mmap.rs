@@ -147,7 +147,7 @@ fn dev_mem_maps_firmware_tables() {
 fn z_no_frames_or_address_spaces_leak() {
     // Everything above again, a few times: frames, address spaces and the heap must
     // come back to where they were.
-    for args in [&["anon"][..], &["private", "/tmp"], &["shared", "/tmp"], &["mprotect"], &["zero"], &["mremap"], &["madvise"]] {
+    for args in [&["anon"][..], &["private", "/tmp"], &["shared", "/tmp"], &["mprotect"], &["zero"], &["mremap"], &["madvise"], &["highva"]] {
         mmaptest(args);
     }
     let frames = process::frames_in_use();
@@ -155,7 +155,7 @@ fn z_no_frames_or_address_spaces_leak() {
     let mms = mm::mm_count();
     for _ in 0..3 {
         for args in [&["anon"][..], &["private", "/tmp"], &["shared", "/tmp"], &["sigbus", "/tmp"], &["mprotect"], &["split"],
-                     &["zero"], &["mremap"], &["madvise"], &["stack"]] {
+                     &["zero"], &["mremap"], &["madvise"], &["stack"], &["highva"]] {
             mmaptest(args);
         }
     }
@@ -165,3 +165,6 @@ fn z_no_frames_or_address_spaces_leak() {
     assert!(now <= frames + 16, "physical frames leaked: {} -> {}", frames, now);
     assert!(rust_os::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
 }
+
+#[test_case]
+fn user_space_spans_128_tib() { mmaptest(&["highva"]); }

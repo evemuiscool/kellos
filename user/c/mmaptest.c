@@ -515,6 +515,37 @@ static void t_exec_shares(void) {
     check("child maps the same file pages", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
+/* ---------------- 128 TiB user space (CUDA's VA reservations) ---------------- */
+
+static void t_highva(void) {
+    /* libcuda reserves terabytes at hints >= 1 TiB and gives up if the hint is not
+       honoured. */
+    char *want = (char *)0x10000000000UL; /* 1 TiB: PML4 slot 2 */
+    size_t big = 1UL << 40;
+    char *p = xmmap(want, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | 0x4000 /* MAP_NORESERVE */, -1, 0);
+    check("1 TiB reservation at a 1 TiB hint lands on the hint", p == want);
+    /* Pages in three PML4 slots (2, 3 and 4) plus one near the top of user space. */
+    p[0] = 'a'; p[(1UL << 39) + 4096] = 'b'; p[big - 1] = 'c';
+    char *top = xmmap((char *)0x7f0000000000UL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check("mapping near the top of 128 TiB", top == (char *)0x7f0000000000UL);
+    top[5] = 'd';
+    long pid = fork();
+    if (pid == 0) exit(p[0] == 'a' && p[(1UL << 39) + 4096] == 'b' && p[big - 1] == 'c' && top[5] == 'd' ? 0 : 1);
+    int st = -1;
+    wait4(pid, &st, 0, 0);
+    check("fork copies pages in every slot", st == 0);
+    check("partial munmap inside a high slot", munmap(p + (1UL << 39), 1UL << 30) == 0);
+    check("pages outside it survive", p[0] == 'a' && p[big - 1] == 'c');
+    check("unmapped high page is gone", mincore(p + (1UL << 39), 4096, (unsigned char[1]){0}) == -12);
+    check("munmap the rest", munmap(p, big) == 0 && munmap(top, 1 << 20) == 0);
+    /* The process exits with nothing left in those slots; the leak check is the
+       caller's (memory accounting after many runs). */
+    char *again = xmmap((char *)0x20000000000UL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    again[0] = 1; /* left mapped: exit must free it and its page tables */
+    check("hint above 128 TiB is ignored, not an error",
+          (long)mmap((void *)0x800000000000UL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) < 0x800000000000L);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { print("usage: mmaptest TEST [ARG]\n"); return 2; }
     const char *t = argv[1], *a = argc > 2 ? argv[2] : "/tmp";
@@ -535,6 +566,7 @@ int main(int argc, char **argv) {
     else if (streq(t, "persist-check")) t_persist_check(a);
     else if (streq(t, "exec-shares")) t_exec_shares();
     else if (streq(t, "bigmap")) t_bigmap(a);
+    else if (streq(t, "highva")) t_highva();
     else { print("unknown test\n"); return 2; }
     print("done "); print(t); print("\n");
     return 0;

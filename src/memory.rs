@@ -8,8 +8,8 @@
 //!
 //! | slot     | virtual address          | use                                                   |
 //! |----------|--------------------------|-------------------------------------------------------|
-//! | 0        | 0x0000_0000_0000_0000    | user space only: each process has a private PML3 here |
-//! |          |                          | (0x4000_0000..0x80_0000_0000, see process.rs). The    |
+//! | 0..255   | 0x0000_0000_0000_0000    | user space only (128 TiB, see process.rs): a process's |
+//! |          |                          | PML3s here are private and made on demand. The        |
 //! |          |                          | kernel's own PML4[0] is emptied at boot (it only held |
 //! |          |                          | the bootloader's identity-mapped trampoline + GDT).   |
 //! | 256..271 | 0xFFFF_8000_0000_0000    | physical memory map (bootloader, 2 MiB pages, WB).    |
@@ -29,7 +29,7 @@
 //! `check_pml4` verifies this at boot: any other slot in use is a panic.
 //!
 //! Every other slot is unused. A process's PML4 is a copy of the kernel's taken at
-//! creation (`process::new_address_space`) with only slot 0 replaced, so kernel
+//! creation (`process::new_address_space`) with the lower half left empty, so kernel
 //! regions must have their PML3 present *before* the first process exists. The
 //! heap, vmalloc and ioremap slots therefore get an (empty) PML3 at boot
 //! (`reserve_kernel_slots`): every address space then shares those PML3s, and later
@@ -44,7 +44,7 @@
 //! above it). All are spin locks taken with interrupts disabled.
 //!
 //! 1. `process::SCHED` (not memory, but `brk`/`mmap` hold it while calling into 2)
-//! 2. `MEMORY`: user page tables (slot 0 PML3s); the per-frame refcounts it changes
+//! 2. `MEMORY`: user page tables (lower-half PML3s); the per-frame refcounts it changes
 //!    are atomics in `page::Page` (see page.rs)
 //! 3. `vmm::IOREMAP`, then `vmm::VMALLOC`: their VA allocators and their regions'
 //!    page tables; IOREMAP also owns the attribute bits of the physical-map alias

@@ -1,8 +1,9 @@
 //! User page tables, as raw entries.
 //!
 //! Every function takes `&mut Memory` as proof that `memory::MEMORY` is held: user page
-//! tables (the slot-0 PML3 of an address space and everything below it) belong to that
-//! lock. The tables of an address space that is not active may be changed freely (no
+//! tables (the lower half of an address space's PML4, slots 0..256, and everything
+//! below it) belong to that lock. A user PML3 is allocated when the first page in its
+//! 512 GiB slot is mapped and freed when the slot is empty again. The tables of an address space that is not active may be changed freely (no
 //! CPU caches them: user pages are never global and every CR3 switch flushes them);
 //! for the active one we invalidate what we change.
 //!
@@ -55,11 +56,22 @@ pub fn frame_of(e: u64) -> u64 { e & ADDR }
 
 fn table(pa: u64) -> &'static mut [u64; 512] { unsafe { &mut *((memory::phys_offset() + pa) as *mut [u64; 512]) } }
 
-fn l3_of(l4: PhysFrame) -> u64 {
-    let e = table(l4.start_address().as_u64())[0];
-    assert!(e & PRESENT != 0, "address space has no user PML3");
-    e & ADDR
+/// PML4 slots user space may use: the lower half (Linux's 47-bit, 128 TiB layout).
+pub const USER_SLOTS: usize = 256;
+
+fn l4_table(l4: PhysFrame) -> &'static mut [u64; 512] { table(l4.start_address().as_u64()) }
+
+/// The present PML3 of the slot holding `va`, if any.
+fn l3_at(l4: PhysFrame, va: u64) -> Option<u64> {
+    let i4 = ((va >> 39) & 511) as usize;
+    debug_assert!(i4 < USER_SLOTS, "user page-table walk at {:#x}", va);
+    let e = l4_table(l4)[i4];
+    (e & PRESENT != 0).then_some(e & ADDR)
 }
+
+/// The next 512 GiB slot boundary after `va`.
+#[inline]
+fn next_slot(va: u64) -> u64 { ((va >> 39) + 1) << 39 }
 
 pub fn is_active(l4: PhysFrame) -> bool { Cr3::read().0 == l4 }
 
@@ -75,36 +87,36 @@ pub fn flush_page(l4: PhysFrame, va: u64) {
     crate::tlb::flush_user(l4, va, 1);
 }
 
-/// A fresh address space: a PML4 copying the kernel's higher half, and an empty PML3
-/// for user space in slot 0.
+/// A fresh address space: a PML4 copying the kernel's higher half, with an empty lower
+/// half for user space (PML3s come on demand).
 pub fn new_l4(m: &mut Memory) -> Option<PhysFrame> {
     let l4 = m.alloc_zeroed_frame()?;
-    let Some(l3) = m.alloc_zeroed_frame() else {
-        crate::frame::free_frame(l4.start_address());
-        return None;
-    };
     let k = table(m.kernel_l4.start_address().as_u64());
-    assert!(k[0] & PRESENT == 0, "the kernel maps something in PML4[0] (user space)");
-    let t = table(l4.start_address().as_u64());
-    t[1..].copy_from_slice(&k[1..]);
-    t[0] = l3.start_address().as_u64() | TABLE_FLAGS;
+    assert!(k[..USER_SLOTS].iter().all(|&e| e & PRESENT == 0), "the kernel maps something in the lower half (user space)");
+    l4_table(l4)[USER_SLOTS..].copy_from_slice(&k[USER_SLOTS..]);
     Some(l4)
 }
 
-/// Free the (empty) PML3 and the PML4 of an address space. Everything in it must have
-/// been zapped first.
+/// Free the PML4 of an address space (and any user PML3 still hooked in, which must be
+/// empty). Everything in it must have been zapped first.
 pub fn free_l4(_m: &mut Memory, l4: PhysFrame) {
-    let l3 = l3_of(l4);
-    debug_assert!(table(l3).iter().all(|&e| e & PRESENT == 0), "freeing an address space that still maps something");
-    crate::frame::free_frame(PhysAddr::new(l3));
+    let t = l4_table(l4);
+    for e in &mut t[..USER_SLOTS] {
+        if *e & PRESENT == 0 { continue; }
+        let l3 = *e & ADDR;
+        debug_assert!(table(l3).iter().all(|&e| e & PRESENT == 0), "freeing an address space that still maps something");
+        *e = 0;
+        crate::frame::free_frame(PhysAddr::new(l3));
+    }
     crate::frame::free_frame(l4.start_address());
 }
 
 /// The leaf entry for `va`, allocating page tables on the way if `alloc` (None if out
 /// of memory, or if not allocating and a table is missing).
 pub fn entry(_m: &mut Memory, l4: PhysFrame, va: u64, alloc: bool) -> Option<&'static mut u64> {
-    let mut t = l3_of(l4);
-    for level in [3u32, 2] {
+    debug_assert!(va < (USER_SLOTS as u64) << 39, "user page-table walk at {:#x}", va);
+    let mut t = l4.start_address().as_u64();
+    for level in [4u32, 3, 2] {
         let e = &mut table(t)[((va >> (12 + 9 * (level - 1))) & 511) as usize];
         if *e & PRESENT == 0 {
             if !alloc { return None; }
@@ -122,9 +134,10 @@ pub fn get(m: &mut Memory, l4: PhysFrame, va: u64) -> u64 { entry(m, l4, va, fal
 
 /// Call `f(va, entry)` for every mapped entry in `[start, end)` (page aligned).
 pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut f: impl FnMut(u64, &mut u64)) {
-    let l3 = table(l3_of(l4));
     let mut va = start;
     while va < end {
+        let Some(l3) = l3_at(l4, va) else { va = next_slot(va); continue };
+        let l3 = table(l3);
         let e3 = l3[((va >> 30) & 511) as usize];
         if e3 & PRESENT == 0 { va = ((va >> 30) + 1) << 30; continue; }
         let next2 = ((va >> 21) + 1) << 21;
@@ -147,15 +160,21 @@ pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut
 /// Frames of SHARED entries the CPU marked dirty are pushed to `dirty` with a reference
 /// held (the caller tells the page cache, then drops it). Returns the pages unmapped.
 pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<u64>) -> u64 {
-    let l3 = table(l3_of(l4));
     let mut release: Vec<u64> = Vec::new();
     let mut tables: Vec<u64> = Vec::new();
     let mut n = 0;
     let mut freed_tables = false;
     let mut va = start;
     while va < end {
+        let i4 = ((va >> 39) & 511) as usize;
+        let Some(l3pa) = l3_at(l4, va) else { va = next_slot(va); continue };
+        let l3 = table(l3pa);
         let i3 = ((va >> 30) & 511) as usize;
-        if l3[i3] & PRESENT == 0 { va = ((va >> 30) + 1) << 30; continue; }
+        if l3[i3] & PRESENT == 0 {
+            va = ((va >> 30) + 1) << 30;
+            free_l3_if_empty(l4, i4, l3pa, va, end, &mut tables, &mut freed_tables);
+            continue;
+        }
         let l2pa = l3[i3] & ADDR;
         let l2 = table(l2pa);
         let i2 = ((va >> 21) & 511) as usize;
@@ -195,6 +214,7 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
                 tables.push(l2pa);
                 freed_tables = true;
             }
+            free_l3_if_empty(l4, i4, l3pa, va, end, &mut tables, &mut freed_tables);
         }
     }
     // Freed page tables may still sit in the paging-structure caches: flush everything.
@@ -203,6 +223,15 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
     for pa in release { m.release_frame(PhysFrame::containing_address(PhysAddr::new(pa))); }
     for t in tables { crate::frame::free_frame(PhysAddr::new(t)); }
     n
+}
+
+/// At the end of a slot (or of the zapped range), unhook its PML3 if nothing is left in it.
+fn free_l3_if_empty(l4: PhysFrame, i4: usize, l3pa: u64, va: u64, end: u64, tables: &mut Vec<u64>, freed: &mut bool) {
+    if va & ((1 << 39) - 1) != 0 && va < end { return; }
+    if table(l3pa).iter().any(|&e| e & PRESENT != 0) { return; }
+    l4_table(l4)[i4] = 0;
+    tables.push(l3pa);
+    *freed = true;
 }
 
 /// Move the mapped entries of `[from, from+len)` to `[to, to+len)` (mremap). The target

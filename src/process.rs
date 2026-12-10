@@ -37,18 +37,19 @@
 //! Address space layout (per process):
 //!   0x0000_0000..0x0001_0000      first 64 KiB: unmapped (null-pointer guard, Linux's
 //!                                 vm.mmap_min_addr)
-//!   0x0001_0000..0x80_0000_0000   user space, private to the process (~512 GiB)
+//!   0x0001_0000..0x7FFF_FFFF_F000 user space, private to the process (~128 TiB)
 //!     0x40_0000                   non-PIE glibc programs are linked here (e.g. nvidia-smi)
 //!     0x4040_0000                 our programs are linked here (< 2 GiB for the small code model)
 //!     after the program           brk heap ([heap] VMA)
 //!     0x10_0000_0000              mmap() region (gaps found first-fit above it)
-//!     0x7F_FFFF_F000              top of the user stack (guard page above): a VMA of
+//!     0x7FFF_FFFF_E000            top of the user stack (guard page above): a VMA of
 //!                                 128 KiB that grows down on faults, up to 8 MiB
 //!   Everything is described by VMAs (`crate::mm`) and faulted in on demand.
 //!   higher half                   physical memory map, heap, kernel stacks (shared)
 //!
-//! Each process has its own PML4 and its own PML3 for slot 0 (entries 1..512 belong to the
-//! process; entry 0 stays empty). The kernel lives entirely in the higher half.
+//! Each process has its own PML4 whose lower half (slots 0..256) is its own; a slot's
+//! PML3 is allocated when something is first mapped in it. The kernel lives entirely
+//! in the higher half.
 use crate::vfs::{self, FileRef, FsContext};
 use crate::memory::{self, Memory};
 use crate::sync::percpu::{self, this_cpu};
@@ -74,7 +75,10 @@ use x86_64::VirtAddr;
 /// unmapped so null-pointer dereferences fault. Non-PIE programs (glibc's default link
 /// address is 0x40_0000) load above it.
 pub const USER_START: u64 = 0x1_0000;
-pub const USER_END: u64 = 1 << 39;
+/// Linux's TASK_SIZE with 4-level paging: the lower half (PML4 slots 0..256) less its
+/// last page, so sysret never returns to the non-canonical address right above it.
+/// CUDA reserves terabytes of address space at hints above 1 TiB.
+pub const USER_END: u64 = (1 << 47) - 0x1000;
 pub const STACK_TOP: u64 = USER_END - 0x1000;
 pub const STACK_SIZE: u64 = 256 * 1024;
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
@@ -741,6 +745,7 @@ pub fn prepare_sleep(interruptible: bool, at: &'static core::panic::Location<'st
     let c = current_pid();
     with_sched(|s| {
         let p = s.procs.get_mut(&c).unwrap();
+        assert!(!p.is_dead(), "pid {} sleeps after exiting ({}:{})", c, at.file(), at.line());
         p.wchan = Some(at);
         p.state = if interruptible { State::Interruptible } else { State::Uninterruptible };
     });
@@ -938,8 +943,13 @@ pub fn exit_thread(wstatus: i32) -> ! {
         crate::tlb::load_cr3(k);
         drop(mm);
     }
+    // Then files, cwd and exe, also while still Running: the last close can sleep for a
+    // long time (closing /dev/nvidia0 shuts the GPU down), and a sleep once the state
+    // below says Zombie/Dead would overwrite it and bring the task back to life.
+    // (Linux's do_exit: exit_files before exit_notify.)
+    drop(with_current(|p| (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take())));
     interrupts::disable();
-    let (status, tgid, space, fds) = with_sched(|s| {
+    let (status, tgid, space) = with_sched(|s| {
         let cur = current_pid();
         assert!(cur != 0, "pid 0 tried to exit");
         let (tgid, leader) = { let p = &s.procs[&cur]; (p.tgid, p.pid == p.tgid) };
@@ -968,14 +978,11 @@ pub fn exit_thread(wstatus: i32) -> ! {
         }
         let p = s.procs.get_mut(&cur).unwrap();
         p.state = if leader { State::Zombie(wstatus) } else { State::Dead };
-        let fds = (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take());
         let status = if last { Some(p.sig.group.lock().group_exit.unwrap_or(wstatus)) } else { None };
-        (status, tgid, p.space.take(), fds)
+        (status, tgid, p.space.take())
     });
-    // (The address space went above; `space` is None unless something raced.)
-    // Closing files and dropping dentries may wake tasks or do I/O: not under the
-    // scheduler lock.
-    drop(fds);
+    // (The address space went above; `space` is None unless something raced. Nothing
+    // here may sleep any more: see the file close above.)
     drop(space);
     // Once per process, when its last thread goes (threads come and go quietly).
     if let Some(st) = status { serial_println!("[proc] pid {} exited, wstatus {:#x}", tgid, st); }
