@@ -21,6 +21,8 @@
 #                         matching the host loader (cloned into third_party/vulkan-headers):
 #                         VK_KHR_display straight to the monitor. vkcube --wsi display
 #                         1.4.304 can't: it makes the surface before choosing the GPU.
+#   /disk/bin/vkscene     user/vulkan/vkscene.c + shaders/: a lit, rippling field of
+#                         cubes (shaders, vertex/uniform buffers, depth) on the display.
 #   /lib/x86_64-linux-gnu/*.so*  -> /disk/lib/x86_64-linux-gnu/
 #   /usr/share/vulkan/icd.d/nvidia_icd.json -> /disk/usr/share/vulkan/icd.d/
 #   /usr/share/glvnd/egl_vendor.d/10_nvidia.json -> /disk/usr/share/glvnd/egl_vendor.d/
@@ -59,6 +61,34 @@ if [ ! -x "$vkdisplay" ] || [ "$vksrc" -nt "$vkdisplay" ]; then
     gcc -O2 -Wall -Wextra -Wno-unused-parameter -I"$hdr/include" "$vksrc" "$hostlib/libvulkan.so.1" -lm -o "$vkdisplay"
 fi
 
+# vkscene: its GLSL shaders become SPIR-V arrays in a header. glslangValidator from the
+# host, else Debian's glslang-tools unpacked into third_party/glslang (no root needed).
+vkscene=$root/target/vulkan/vkscene
+scsrc=$root/user/vulkan/vkscene.c
+shdir=$root/user/vulkan/shaders
+shhdr=$root/target/vulkan/vkscene-shaders.h
+if [ ! -x "$vkscene" ] || [ "$scsrc" -nt "$vkscene" ] || [ "$shdir/scene.vert" -nt "$vkscene" ] || [ "$shdir/scene.frag" -nt "$vkscene" ]; then
+    glslang=$(command -v glslangValidator || true)
+    if [ -z "$glslang" ]; then
+        gl=$root/third_party/glslang
+        if [ ! -x "$gl/usr/bin/glslangValidator" ]; then
+            rm -rf "$gl"; mkdir -p "$gl/debs"
+            (cd "$gl/debs" && apt-get download glslang-tools >/dev/null) ||
+                { echo "install-vulkan: no glslangValidator (apt install glslang-tools)" >&2; exit 1; }
+            for d in "$gl"/debs/*.deb; do dpkg-deb -x "$d" "$gl"; done
+        fi
+        glslang=$gl/usr/bin/glslangValidator
+    fi
+    : > "$shhdr.tmp"
+    for s in vert frag; do
+        "$glslang" -V --target-env vulkan1.1 --vn "scene_$s" "$shdir/scene.$s" -o "$shhdr.$s" >/dev/null ||
+            { "$glslang" -V "$shdir/scene.$s" -o /dev/null >&2; exit 1; }
+        cat "$shhdr.$s" >> "$shhdr.tmp"; rm -f "$shhdr.$s"
+    done
+    mv "$shhdr.tmp" "$shhdr"
+    gcc -O2 -Wall -Wextra -Wno-unused-parameter -I"$hdr/include" -I"$(dirname "$shhdr")" "$scsrc" "$hostlib/libvulkan.so.1" -lm -o "$vkscene"
+fi
+
 pkg=$root/third_party/nvidia-vulkan/$ver
 nvlib=$pkg/usr/lib/x86_64-linux-gnu
 if [ ! -f "$nvlib/libEGL_nvidia.so.$ver" ] || [ ! -f "$pkg/usr/share/glvnd/egl_vendor.d/10_nvidia.json" ]; then
@@ -76,14 +106,14 @@ exists lib64/ld-linux-x86-64.so.2 || { echo "install-vulkan: no glibc on $img (t
 # Every host library the programs, the loader and NVIDIA's libraries need (ldd, with
 # NVIDIA's own directory first so its libraries resolve to the .deb copies).
 declare -A libs=(["$hostlib/libvulkan.so.1"]=1 ["$hostlib/libEGL.so.1"]=1 ["$hostlib/libGLdispatch.so.0"]=1)
-for f in /usr/bin/vulkaninfo /usr/bin/vkcube "$vkdisplay" "$hostlib/libvulkan.so.1" "$hostlib/libEGL.so.1" "${nvfiles[@]/#/$nvlib/}"; do
+for f in /usr/bin/vulkaninfo /usr/bin/vkcube "$vkdisplay" "$vkscene" "$hostlib/libvulkan.so.1" "$hostlib/libEGL.so.1" "${nvfiles[@]/#/$nvlib/}"; do
     [ -f "$f" ] || f=$f.so.$ver
     while read -r path; do
         case $path in "$nvlib"/*) ;; *) libs["$path"]=1 ;; esac
     done < <(LD_LIBRARY_PATH=$nvlib ldd "$f" | awk '/=> \// { print $3 }')
 done
 
-size=$(( $(stat -c %s /usr/bin/vulkaninfo) + $(stat -c %s /usr/bin/vkcube) + $(stat -c %s "$vkdisplay") ))
+size=$(( $(stat -c %s /usr/bin/vulkaninfo) + $(stat -c %s /usr/bin/vkcube) + $(stat -c %s "$vkdisplay") + $(stat -c %s "$vkscene") ))
 for n in "${nvfiles[@]}"; do size=$((size + $(stat -c %s "$nvlib/$n.so.$ver"))); done
 for l in "${!libs[@]}"; do size=$((size + $(stat -L -c %s "$l"))); done
 for n in "${nvfiles[@]}"; do
@@ -122,6 +152,7 @@ put "$pkg/usr/share/vulkan/icd.d/nvidia_icd.json" usr/share/vulkan/icd.d/nvidia_
 put /usr/bin/vulkaninfo bin/vulkaninfo 0100755
 put /usr/bin/vkcube bin/vkcube 0100755
 put "$vkdisplay" bin/vkdisplay 0100755
+put "$vkscene" bin/vkscene 0100755
 debugfs -w -f "$cmds" "$img" >/dev/null 2>&1
 e2fsck -fn "$img" >/dev/null 2>&1 || { echo "filesystem check failed on $img" >&2; exit 1; }
-echo "installed NVIDIA Vulkan $ver + loader, vulkaninfo, vkcube, vkdisplay (${#libs[@]} host libraries) into $img"
+echo "installed NVIDIA Vulkan $ver + loader, vulkaninfo, vkcube, vkdisplay, vkscene (${#libs[@]} host libraries) into $img"

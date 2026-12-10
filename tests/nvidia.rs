@@ -131,6 +131,20 @@ mod nv {
         Some((st, out))
     }
 
+    /// user/vulkan/vkscene (tools/install-vulkan.sh): the 3D scene. Same as vkdisplay:
+    /// with no GPU in QEMU it must say why and exit 1.
+    pub fn vkscene() -> Option<(i32, String)> {
+        use alloc::string::ToString;
+        let have = rust_os::ext2::with(|fs| fs.walk(&["bin".to_string(), "vkscene".to_string()]).map(|_| ())).is_ok();
+        if !have {
+            serial_println!("(skipped: run tools/install-vulkan.sh target/test-disk.img)");
+            return None;
+        }
+        let (st, out) = run(&["/bin/sh", "-c", "exec /disk/bin/vkscene 1 2>&1"]);
+        serial_println!("vkscene status {:#x}:\n{}", st, out.trim_end());
+        Some((st, out))
+    }
+
     pub fn log() -> String { String::from_utf8_lossy(&rust_os::klog::snapshot()).into_owned() }
 }
 
@@ -341,6 +355,17 @@ fn vkdisplay_without_gpu_fails_cleanly() {
     if let Some((st, out)) = nv::vkdisplay() {
         // exit(1) with a reason, not a signal: with no GPU NVIDIA's ICD refuses the
         // instance (VK_ERROR_INCOMPATIBLE_DRIVER) or there is no display to find.
+        assert_eq!(st, process::exited(1), "{}", out);
+        assert!(out.contains("FAIL "), "{}", out);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
+}
+
+#[test_case]
+fn vkscene_without_gpu_fails_cleanly() {
+    #[cfg(rustos_nvidia)]
+    if let Some((st, out)) = nv::vkscene() {
         assert_eq!(st, process::exited(1), "{}", out);
         assert!(out.contains("FAIL "), "{}", out);
     }
