@@ -34,18 +34,17 @@ pub type SysResult = core::result::Result<u64, i64>;
 // ---------------- descriptors ----------------
 
 pub fn get_file(fd: u64) -> Result<FileRef> {
-    process::with_current(|p| p.fds.get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.file.clone()).ok_or(EBADF))
+    process::with_current(|p| p.fds.lock().get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.file.clone()).ok_or(EBADF))
 }
 
 /// Put `file` in the lowest free slot >= `min`.
 pub fn install_fd(file: FileRef, cloexec: bool, min: usize) -> SysResult {
-    let r = process::with_current(|p| {
-        let i = (min..MAX_FDS).find(|&i| i >= p.fds.len() || p.fds[i].is_none()).ok_or(EMFILE)?;
-        if i >= p.fds.len() { p.fds.resize_with(i + 1, || None); }
-        p.fds[i] = Some(Fd { file, cloexec });
-        Ok(i as u64)
-    });
-    r
+    let fds = process::with_current(|p| p.fds.clone());
+    let mut t = fds.lock();
+    let i = (min..MAX_FDS).find(|&i| i >= t.len() || t[i].is_none()).ok_or(EMFILE)?;
+    if i >= t.len() { t.resize_with(i + 1, || None); }
+    t[i] = Some(Fd { file, cloexec });
+    Ok(i as u64)
 }
 
 fn dup_into(old: u64, new: Option<u64>, cloexec: bool) -> SysResult {
@@ -55,8 +54,9 @@ fn dup_into(old: u64, new: Option<u64>, cloexec: bool) -> SysResult {
         Some(n) => {
             if n as usize >= MAX_FDS { return Err(EBADF); }
             let old = process::with_current(|p| {
-                if p.fds.len() <= n as usize { p.fds.resize_with(n as usize + 1, || None); }
-                p.fds[n as usize].replace(Fd { file, cloexec })
+                let mut t = p.fds.lock();
+                if t.len() <= n as usize { t.resize_with(n as usize + 1, || None); }
+                t[n as usize].replace(Fd { file, cloexec })
             });
             drop(old); // outside the scheduler lock: closing may do I/O
             Ok(n)
@@ -65,7 +65,7 @@ fn dup_into(old: u64, new: Option<u64>, cloexec: bool) -> SysResult {
 }
 
 pub fn sys_close(fd: u64) -> SysResult {
-    let old = process::with_current(|p| match p.fds.get_mut(fd as usize) {
+    let old = process::with_current(|p| match p.fds.lock().get_mut(fd as usize) {
         Some(slot @ Some(_)) => Ok(slot.take()),
         _ => Err(EBADF),
     })?;
@@ -379,8 +379,8 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
     match cmd {
         F_DUPFD => install_fd(file, false, arg as usize),
         F_DUPFD_CLOEXEC => install_fd(file, true, arg as usize),
-        F_GETFD => process::with_current(|p| Ok(p.fds[fd as usize].as_ref().map(|f| f.cloexec as u64).unwrap_or(0))),
-        F_SETFD => process::with_current(|p| { if let Some(f) = p.fds[fd as usize].as_mut() { f.cloexec = arg & 1 != 0; } Ok(0) }),
+        F_GETFD => process::with_current(|p| Ok(p.fds.lock().get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.cloexec as u64).unwrap_or(0))),
+        F_SETFD => process::with_current(|p| { if let Some(Some(f)) = p.fds.lock().get_mut(fd as usize) { f.cloexec = arg & 1 != 0; } Ok(0) }),
         F_GETFL => Ok(file.flags() as u64),
         F_SETFL => { file.set_status_flags(arg as u32); Ok(0) }
         // Advisory record locks (SQLite, dbm...): not enforced. F_GETLK always reports
@@ -405,7 +405,7 @@ fn sys_ioctl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             Ok(0)
         }
         FIOCLEX | FIONCLEX => process::with_current(|p| {
-            if let Some(Some(x)) = p.fds.get_mut(fd as usize) { x.cloexec = cmd == FIOCLEX; }
+            if let Some(Some(x)) = p.fds.lock().get_mut(fd as usize) { x.cloexec = cmd == FIOCLEX; }
             Ok(0)
         }),
         _ => f.fops.ioctl(&f, cmd, arg),
@@ -427,7 +427,7 @@ fn sys_chdir_path(p: Result<Path>) -> SysResult {
     let p = p?;
     if !p.inode().is_dir() { return Err(ENOTDIR); }
     super::permission(&p.inode(), super::MAY_EXEC)?;
-    let old = process::with_current(|pr| pr.fs.as_mut().map(|f| core::mem::replace(&mut f.cwd, p)));
+    let old = process::with_current(|pr| pr.fs.as_ref().map(|f| core::mem::replace(&mut f.lock().cwd, p)));
     drop(old); // outside the scheduler lock
     Ok(0)
 }
@@ -435,7 +435,7 @@ fn sys_chdir_path(p: Result<Path>) -> SysResult {
 fn sys_chroot(path: u64) -> SysResult {
     let p = lookup_at(AT_FDCWD, path, 0, true)?;
     if !p.inode().is_dir() { return Err(ENOTDIR); }
-    let old = process::with_current(|pr| pr.fs.as_mut().map(|f| core::mem::replace(&mut f.root, p)));
+    let old = process::with_current(|pr| pr.fs.as_ref().map(|f| core::mem::replace(&mut f.lock().root, p)));
     drop(old);
     Ok(0)
 }

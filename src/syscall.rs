@@ -111,6 +111,9 @@ pub mod nr {
     pub const REMOVEXATTR_LAST: u64 = 199; // fgetxattr, listxattr, llistxattr, flistxattr, removexattr...
     pub const FADVISE64: u64 = 221;
     pub const SET_ROBUST_LIST: u64 = 273;
+    pub const GET_ROBUST_LIST: u64 = 274;
+    pub const CLONE3: u64 = 435;
+    pub const SCHED_SETAFFINITY: u64 = 203;
     pub const FUTEX: u64 = 202;
     pub const GETDENTS: u64 = 78;
     pub const RT_SIGRETURN: u64 = 15;
@@ -381,7 +384,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::MREMAP => crate::mm::syscalls::sys_mremap(a0, a1, a2, a3, a4),
         nr::REBOOT => sys_reboot(a0, a1, a2),
         nr::SETUID | nr::SETGID | nr::SETREUID | nr::SETREGID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS => Ok(0),
-        nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER | nr::SET_ROBUST_LIST => Ok(0),
+        nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER => Ok(0),
+        nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
+        nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
+        nr::SCHED_SETAFFINITY => Ok(0), // accepted, not enforced
         nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
         nr::RSEQ | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
         // No extended attributes on any filesystem: reads find none, writes aren't supported.
@@ -395,7 +401,11 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::GETRESUID | nr::GETRESGID => { write_user(a0, 0u32)?; write_user(a1, 0u32)?; write_user(a2, 0u32)?; Ok(0) }
         nr::GETGROUPS => Ok(0),
         nr::UMASK => Ok(process::with_current(|p| core::mem::replace(&mut p.umask, a0 as u32 & 0o777)) as u64),
-        nr::SETSID => process::with_current(|p| { p.pgid = p.pid; Ok(p.pid) }),
+        nr::SETSID => process::with_sched(|s| {
+            let tgid = s.procs[&process::current_pid()].tgid;
+            for t in s.group_threads(tgid) { s.procs.get_mut(&t).unwrap().pgid = tgid; }
+            Ok(tgid)
+        }),
         nr::GETSID => Ok(process::INIT_PID.load(Ordering::Relaxed)),
         nr::GETRLIMIT => sys_prlimit(0, a0, 0, a1),
         nr::PRLIMIT64 => sys_prlimit(a0, a1, a2, a3),
@@ -445,26 +455,27 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::ALARM => Ok(signal::set_alarm(a0.saturating_mul(1_000_000), 0).0.div_ceil(1_000_000)),
         nr::SETITIMER => sys_setitimer(a0, a1, a2),
         nr::GETITIMER => sys_getitimer(a0, a1),
-        nr::TKILL => sys_kill(a0 as i64, a1),
-        nr::TGKILL => sys_kill(a1 as i64, a2),
+        nr::TKILL => sys_tgkill(None, a0, a1),
+        nr::TGKILL => sys_tgkill(Some(a0), a1, a2),
         nr::SCHED_YIELD => { process::schedule(); Ok(0) }
         nr::NANOSLEEP => sys_nanosleep(a0),
-        nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => Ok(process::current_pid()),
+        nr::GETPID => Ok(process::with_current(|p| p.tgid)),
+        nr::GETTID => Ok(process::current_pid()),
+        nr::SET_TID_ADDRESS => Ok(process::set_tid_address(a0)),
         nr::GETPPID => Ok(process::with_current(|p| p.ppid)),
         nr::GETPGRP => Ok(process::with_current(|p| p.pgid)),
         nr::GETPGID => sys_getpgid(a0),
         nr::SETPGID => sys_setpgid(a0, a1),
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0), // everyone is root
         nr::FORK | nr::VFORK => process::fork(f),
+        // clone(flags, stack, parent_tid, child_tid, tls) (x86_64 argument order)
         nr::CLONE => {
-            // Only the fork-like form (exit signal in the low byte, no CLONE_* flags).
-            if a0 & !0xff != 0 {
-                serial_println!("[syscall] clone flags {:#x} unsupported (no threads yet)", a0);
-                Err(ENOSYS)
-            } else {
-                process::fork(f)
+            if a0 & 0xff > 64 { return_err(EINVAL) } else {
+                let args = process::CloneArgs { flags: a0 & !0xff, exit_signal: a0 as u8, stack: a1, parent_tid: a2, child_tid: a3, tls: a4 };
+                process::clone(f, &args)
             }
         }
+        nr::CLONE3 => sys_clone3(f, a0, a1),
         nr::EXECVE => sys_execve(f, a0, a1, a2),
         nr::WAIT4 => sys_wait4(a0 as i64, a1, a2, a3),
         nr::KILL => sys_kill(a0 as i64, a1),
@@ -472,7 +483,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::ARCH_PRCTL => sys_arch_prctl(a0, a1),
         nr::CLOCK_GETTIME => sys_clock_gettime(a0, a1),
         nr::GETRANDOM => sys_getrandom(a0, a1),
-        nr::EXIT | nr::EXIT_GROUP => process::exit_current(process::exited(a0)),
+        nr::EXIT => process::exit_thread(process::exited(a0)),
+        nr::EXIT_GROUP => process::exit_current(process::exited(a0)),
         other => {
             // Log each unknown number once (programs often retry or probe).
             static SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -639,16 +651,55 @@ fn sys_wait4(pid: i64, wstatus: u64, options: u64, rusage: u64) -> SysResult {
 }
 
 fn sys_kill(pid: i64, sig: u64) -> SysResult {
-    if sig > 63 { return Err(EINVAL); }
+    if sig > 64 { return Err(EINVAL); }
     let sig = sig as u8;
     let my_pgid = process::with_current(|p| p.pgid);
     let (matched, _) = match pid {
-        p if p > 0 => process::signal_where(sig, |x| x.pid == p as u64),
+        p if p > 0 => process::signal_where(sig, |x| x.pid == p as u64 || x.tgid == p as u64),
         0 => process::signal_where(sig, |x| x.pgid == my_pgid),
-        -1 => process::signal_where(sig, |x| x.pid != process::INIT_PID.load(Ordering::Relaxed)),
+        -1 => process::signal_where(sig, |x| x.tgid != process::INIT_PID.load(Ordering::Relaxed)),
         p => process::signal_where(sig, |x| x.pgid == (-p) as u64),
     };
     if matched == 0 { Err(ESRCH) } else { Ok(0) }
+}
+
+/// tgkill(tgid, tid, sig) / tkill(tid, sig): a signal for one thread.
+fn sys_tgkill(tgid: Option<u64>, tid: u64, sig: u64) -> SysResult {
+    if sig > 64 || tid as i64 <= 0 || tgid.is_some_and(|t| t as i64 <= 0) { return Err(EINVAL); }
+    process::with_sched(|s| {
+        let p = s.procs.get(&tid).filter(|p| p.is_user() && !p.is_dead() && tgid.is_none_or(|g| p.tgid == g)).ok_or(ESRCH)?;
+        let _ = p;
+        if sig != 0 { s.send_thread_signal(tid, sig as u8); }
+        Ok(0)
+    })
+}
+
+/// clone3(args, size): struct clone_args { flags, pidfd, child_tid, parent_tid,
+/// exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup }.
+fn sys_clone3(f: &SyscallFrame, args: u64, size: u64) -> SysResult {
+    if size < 64 || size > 4096 { return Err(EINVAL); }
+    let a: [u64; 8] = read_user(args)?;
+    if size > 64 {
+        // Fields we don't know must be zero.
+        let rest = user_slice(args + 64, size - 64)?;
+        if rest.iter().any(|&b| b != 0) { return Err(E2BIG); }
+    }
+    let [flags, _pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls] = a;
+    if exit_signal > 64 || flags & 0xff != 0 || (stack == 0) != (stack_size == 0) { return Err(EINVAL); }
+    let args = process::CloneArgs {
+        flags, exit_signal: exit_signal as u8, stack: if stack != 0 { stack + stack_size } else { 0 },
+        parent_tid, child_tid, tls,
+    };
+    process::clone(f, &args)
+}
+
+/// get_robust_list(tid, head_ptr, len_ptr).
+fn sys_get_robust_list(tid: u64, head: u64, len: u64) -> SysResult {
+    let tid = if tid == 0 { process::current_pid() } else { tid };
+    let h = process::with_sched(|s| s.procs.get(&tid).filter(|p| p.is_user()).map(|p| p.robust_list)).ok_or(ESRCH)?;
+    write_user(head, h)?;
+    write_user(len, 24u64)?;
+    Ok(0)
 }
 
 fn sys_getpgid(pid: u64) -> SysResult {
@@ -663,9 +714,13 @@ fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
         let me = process::current_pid();
         let pid = if pid == 0 { me } else { pid };
         let pgid = if pgid == 0 { pid } else { pgid };
-        let p = s.procs.get_mut(&pid).ok_or(ESRCH)?;
-        if p.pid != me && p.ppid != me { return Err(ESRCH); }
-        p.pgid = pgid;
+        let my_tgid = s.procs[&me].tgid;
+        let p = s.procs.get(&pid).ok_or(ESRCH)?;
+        if p.tgid != my_tgid && p.ppid != my_tgid { return Err(ESRCH); }
+        let tgid = p.tgid;
+        let pgid = if pgid == pid { tgid } else { pgid };
+        // Every thread of the process moves.
+        for t in s.group_threads(tgid) { s.procs.get_mut(&t).unwrap().pgid = pgid; }
         Ok(0)
     })
 }

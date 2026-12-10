@@ -117,7 +117,7 @@ pub fn write(p: &PipeRef, data: &[u8], nonblock: bool) -> Result<usize, i64> {
             let mut b = p.inner.lock();
             if b.readers == 0 {
                 drop(b);
-                process::kill(process::current_pid(), process::SIGPIPE);
+                process::kill_thread(process::current_pid(), process::SIGPIPE);
                 return if done > 0 { Ok(done) } else { Err(EPIPE) };
             }
             let room = CAPACITY - b.buf.len();

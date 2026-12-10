@@ -22,6 +22,18 @@
 //! Pid 0 is the boot thread, an ordinary kernel task: it parents the first shell and
 //! reaps orphans. The idle task of each CPU is a hidden task (`Kind::Idle`).
 //!
+//! Threads: every task (`Process`) is one thread, with its own pid (the thread id). The
+//! threads of a process form a thread group named by its first thread, the leader:
+//! `tgid` (what getpid returns). clone(CLONE_THREAD) adds a thread; the threads share
+//! the address space (`space`, one `Mm`), the descriptor table (`fds`), root and cwd
+//! (`fs`) and the signal dispositions / process-directed signals / job-control state
+//! (`sig.group`), each through an `Arc`; clone without those flags copies them instead.
+//! A thread that exits (exit, pthread_exit) is freed at once (`State::Dead`) unless it is
+//! the leader, which stays a zombie until the last thread is gone: only then does the
+//! parent get SIGCHLD and can wait4 reap it. exit_group and fatal signals end every
+//! thread (`zap_group`); execve first ends the other threads and, if it is not the
+//! leader, takes over the leader's pid (`de_thread`).
+//!
 //! Address space layout (per process):
 //!   0x0000_0000..0x0001_0000      first 64 KiB: unmapped (null-pointer guard, Linux's
 //!                                 vm.mmap_min_addr)
@@ -169,8 +181,23 @@ impl Drop for KStack {
 #[derive(Clone)]
 pub struct Fd { pub file: FileRef, pub cloexec: bool }
 
+/// A descriptor table, shared by the threads of a process (and clone(CLONE_FILES)).
+/// Lock order: a leaf, taken under `SCHED` (`with_current`) or alone. Files are never
+/// dropped under it (see the process-table rule in sync/mod.rs).
+pub type FdTable = Arc<SpinLock<Vec<Option<Fd>>>>;
+
+pub fn new_fd_table(fds: Vec<Option<Fd>>) -> FdTable { Arc::new(SpinLock::new(fds)) }
+
+/// Root and working directory, shared by the threads of a process (clone(CLONE_FS)).
+/// A leaf lock, like `FdTable`.
+pub type FsRef = Arc<SpinLock<FsContext>>;
+
 pub struct Process {
+    /// The thread id.
     pub pid: Pid,
+    /// The thread group (process) id: the leader's pid.
+    pub tgid: Pid,
+    /// The parent process (a tgid); the same for every thread of the group.
     pub ppid: Pid,
     pub pgid: Pid,
     pub name: String,
@@ -193,10 +220,11 @@ pub struct Process {
     pub space: Option<crate::mm::MmRef>,
     fs_base: u64,
     fx: Box<FxArea>,
-    pub fds: Vec<Option<Fd>>,
+    /// Open descriptors. Replaced (the old table dropped outside SCHED) at exit.
+    pub fds: FdTable,
     /// Root and working directory in the VFS. Taken out (never dropped) under SCHED:
     /// dropping the last reference to a dentry may do I/O.
-    pub fs: Option<crate::vfs::FsContext>,
+    pub fs: Option<FsRef>,
     /// Pending/blocked signals, handlers, alarm.
     pub sig: crate::signal::SigState,
     /// argv joined with NULs (/proc/<pid>/cmdline) and the program path as given to
@@ -218,22 +246,37 @@ pub struct Process {
     /// Log this process's syscalls (see `syscall::strace`): set by execve when the
     /// environment has RUSTOS_STRACE=1, inherited by fork.
     pub strace: bool,
+    /// set_tid_address / CLONE_CHILD_CLEARTID: at exit, write 0 there and futex-wake it
+    /// (pthread_join waits on it).
+    pub clear_child_tid: u64,
+    /// CLONE_CHILD_SETTID: write the tid there when the child first runs.
+    set_child_tid: u64,
+    /// set_robust_list: the head of the thread's list of held robust futexes.
+    pub robust_list: u64,
+    /// The signal the parent gets when this process ends (clone's low byte; SIGCHLD for
+    /// fork, 0 for none).
+    pub exit_signal: u8,
+    /// vfork / CLONE_VFORK: the parent sleeps until this child execs or exits.
+    vfork_done: Option<Arc<crate::sync::Completion>>,
 }
 
 impl Process {
     /// A task with nothing in it yet.
     fn new(pid: Pid, ppid: Pid, name: String, kind: Kind, fx: Box<FxArea>) -> Process {
         Process {
-            pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false, cpu: 0, affinity: None, wchan: None,
+            pid, tgid: pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false, cpu: 0, affinity: None, wchan: None,
             kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
-            fds: Vec::new(), fs: None, exe_path: None,
+            fds: new_fd_table(Vec::new()), fs: None, exe_path: None,
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
-            strace: false,
+            strace: false, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
+            exit_signal: crate::signal::SIGCHLD, vfork_done: None,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
+    /// Exited (a zombie, or a dead thread waiting to be freed).
+    pub fn is_dead(&self) -> bool { matches!(self.state, State::Zombie(_) | State::Dead) }
 }
 
 fn cmdline_of(argv: &[String]) -> Vec<u8> {
@@ -254,12 +297,12 @@ fn state_char(p: &Process) -> char {
 
 /// The open file on descriptor `fd` of process `pid` (/proc/<pid>/fd/N).
 pub fn fd_file(pid: Pid, fd: usize) -> Option<FileRef> {
-    with_sched(|s| s.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|f| f.as_ref()).map(|f| f.file.clone()))
+    with_sched(|s| s.procs.get(&pid).and_then(|p| p.fds.lock().get(fd).and_then(|f| f.as_ref()).map(|f| f.file.clone())))
 }
 
 /// The open descriptors of process `pid`.
 pub fn fd_list(pid: Pid) -> Vec<usize> {
-    with_sched(|s| s.procs.get(&pid).map(|p| p.fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect()))
+    with_sched(|s| s.procs.get(&pid).map(|p| p.fds.lock().iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect()))
         .unwrap_or_default()
 }
 
@@ -267,17 +310,19 @@ pub fn fd_list(pid: Pid) -> Vec<usize> {
 pub fn exe_path(pid: Pid) -> Option<vfs::Path> { with_sched(|s| s.procs.get(&pid).and_then(|p| p.exe_path.clone())) }
 
 /// The root and working directory of process `pid`.
-pub fn fs_context(pid: Pid) -> Option<FsContext> { with_sched(|s| s.procs.get(&pid).and_then(|p| p.fs.clone())) }
+pub fn fs_context(pid: Pid) -> Option<FsContext> { with_sched(|s| s.procs.get(&pid).and_then(|p| p.fs.as_ref().map(|f| f.lock().clone()))) }
 
 /// What /proc shows about a process.
 pub struct ProcInfo {
-    pub pid: Pid, pub ppid: Pid, pub pgid: Pid, pub state: char, pub name: String,
+    pub pid: Pid, pub tgid: Pid, pub ppid: Pid, pub pgid: Pid, pub state: char, pub name: String,
     pub cmdline: Vec<u8>, pub exe: String, pub cpu_ticks: u64, pub start_tick: u64,
     /// Resident and total virtual memory.
     pub mem_kb: u64, pub vm_kb: u64,
     pub kernel_thread: bool,
     /// The CPU it runs or last ran on.
     pub cpu: usize,
+    /// Live threads in its thread group (0 once they have all exited).
+    pub threads: usize,
 }
 
 pub fn proc_info(pid: Pid) -> Option<ProcInfo> { procs_info().into_iter().find(|p| p.pid == pid) }
@@ -286,13 +331,14 @@ pub fn proc_info(pid: Pid) -> Option<ProcInfo> { procs_info().into_iter().find(|
 pub fn procs_info() -> Vec<ProcInfo> {
     with_sched(|s| {
         s.procs.values().filter(|p| p.kind != Kind::Idle).map(|p| ProcInfo {
-            pid: p.pid, ppid: p.ppid, pgid: p.pgid, state: state_char(p),
+            pid: p.pid, tgid: p.tgid, ppid: p.ppid, pgid: p.pgid, state: state_char(p),
             name: p.name.clone(), cmdline: p.cmdline.clone(), exe: p.exe.clone(),
             cpu_ticks: p.cpu_ticks, start_tick: p.start_tick,
             mem_kb: p.space.as_ref().map(|sp| sp.rss.load(Ordering::Relaxed) * 4).unwrap_or(0),
             vm_kb: p.space.as_ref().map(|sp| sp.total_vm.load(Ordering::Relaxed) * 4).unwrap_or(0),
             kernel_thread: p.kind != Kind::User,
             cpu: p.cpu,
+            threads: s.procs.values().filter(|t| t.tgid == p.tgid && !t.is_dead()).count(),
         }).collect()
     })
 }
@@ -358,7 +404,8 @@ pub fn dump_tasks() {
         serial_println!("[tasks] pid {:>3} {:<14} {} cpu {} on_cpu {} on_rq {} wchan {}", p.pid, p.name, state_char(p),
             p.cpu, p.on_cpu as u8, p.on_rq as u8, p.wchan.map(|l| alloc::format!("{}:{}", l.file(), l.line())).unwrap_or_default());
         if matches!(p.state, State::Uninterruptible | State::Interruptible) {
-            for (i, f) in p.fds.iter().enumerate() {
+            let Some(fds) = p.fds.try_lock() else { continue };
+            for (i, f) in fds.iter().enumerate() {
                 let Some(f) = f else { continue };
                 let (locked, owner, waiters) = f.file.inode.lock.debug_state();
                 serial_println!("[tasks]     fd {} inode {:#x} lock: locked {} owner {} waiters {:?}", i,
@@ -407,26 +454,90 @@ impl Scheduler {
     /// Wake `queue` once the scheduler lock is released.
     pub fn defer_wake(&mut self, queue: &Arc<WaitQueue>) { self.deferred_wakes.push(queue.clone()); }
 
-    /// Post `sig` to `pid` (unless it would be ignored) and wake it if the signal should.
-    /// Kernel threads never receive signals. Returns whether the signal was queued.
+    /// The live threads of thread group `tgid`, leader first (if it is alive).
+    pub fn group_threads(&self, tgid: Pid) -> Vec<Pid> {
+        self.procs.values().filter(|p| p.tgid == tgid && !p.is_dead()).map(|p| p.pid).collect()
+    }
+
+    /// Make thread `pid` look at its signals: wake it from an interruptible sleep (or,
+    /// with `stopped`, from a job-control stop), or interrupt its user code.
+    fn signal_wake(&mut self, pid: Pid, stopped: bool) {
+        let Some(p) = self.procs.get_mut(&pid) else { return };
+        match p.state {
+            State::Interruptible => { p.state = State::Running; self.enqueue(pid); }
+            State::Stopped if stopped => { p.state = State::Running; self.enqueue(pid); }
+            State::Running if p.on_cpu => crate::smp::kick_signals(p.cpu),
+            _ => {}
+        }
+    }
+
+    /// Make every other thread of `tgid` look at its signals (a group stop started).
+    pub fn kick_group(&mut self, tgid: Pid, except: Pid) {
+        for t in self.group_threads(tgid) { if t != except { self.signal_wake(t, false); } }
+    }
+
+    /// Order every thread of `tgid` but `except` to exit (exit_group, fatal signals,
+    /// execve). With `status`, the group is exiting: the parent will see that status.
+    pub fn zap_group(&mut self, tgid: Pid, status: Option<i32>, except: Option<Pid>) {
+        let threads = self.group_threads(tgid);
+        if let (Some(st), Some(&t)) = (status, threads.first()) {
+            let mut g = self.procs[&t].sig.group.lock();
+            if g.group_exit.is_none() { g.group_exit = Some(st); }
+        }
+        for t in threads {
+            if Some(t) == except { continue; }
+            self.procs.get_mut(&t).unwrap().sig.zap = true;
+            self.signal_wake(t, true);
+        }
+    }
+
+    /// Post `sig` to the process (thread group) that `pid` belongs to, unless it would be
+    /// ignored, and wake a thread that can take it. Kernel threads never receive
+    /// signals. Returns whether the signal was queued.
     pub fn send_signal(&mut self, pid: Pid, sig: u8) -> bool {
-        let Some(p) = self.procs.get_mut(&pid) else { return false };
-        if p.kind != Kind::User || matches!(p.state, State::Zombie(_) | State::Dead) { return false; }
-        let was_stopped = p.sig.stopped;
-        let queued = crate::signal::post(p, sig);
-        let continued = was_stopped && !p.sig.stopped;
-        let wake = match p.state {
-            State::Interruptible => p.sig.deliverable() != 0,
-            State::Stopped => continued || sig == SIGKILL,
-            _ => false,
-        };
+        let Some(tgid) = self.procs.get(&pid).filter(|p| p.kind == Kind::User).map(|p| p.tgid) else { return false };
+        let threads = self.group_threads(tgid);
+        let Some(&first) = threads.first() else { return false };
+        let p = self.procs.get_mut(&first).unwrap();
+        let was_stopped = p.sig.group.lock().stopped;
+        let queued = crate::signal::post(p, sig, false);
+        let continued = was_stopped && !p.sig.group.lock().stopped;
         let parent = p.ppid;
-        // Running user code on another CPU: make it look at its signals now.
-        if p.on_cpu && p.state == State::Running && queued { crate::smp::kick_signals(p.cpu); }
-        if wake { p.state = State::Running; self.enqueue(pid); }
+        if sig == SIGKILL {
+            self.zap_group(tgid, Some(signaled(SIGKILL)), None);
+        } else if queued {
+            // Like Linux: the first thread that doesn't block it (the leader if it can)
+            // is woken. If every thread blocks it, it waits for one to unblock it.
+            let b = crate::signal::bit(sig);
+            if let Some(&t) = threads.iter().find(|&&t| self.procs[&t].sig.blocked & b == 0) { self.signal_wake(t, false); }
+        }
         if continued {
+            for &t in &threads {
+                let p = self.procs.get_mut(&t).unwrap();
+                if p.state == State::Stopped { p.state = State::Running; self.enqueue(t); }
+            }
             // WCONTINUED report for the parent.
             if let Some(pp) = self.procs.get(&parent) { let q = pp.child_wq.clone(); self.defer_wake(&q); }
+        }
+        queued
+    }
+
+    /// Post `sig` to thread `tid` alone (tgkill, faults). A fatal SIGKILL still ends the
+    /// whole process.
+    pub fn send_thread_signal(&mut self, tid: Pid, sig: u8) -> bool {
+        let Some(p) = self.procs.get_mut(&tid) else { return false };
+        if p.kind != Kind::User || p.is_dead() { return false; }
+        let tgid = p.tgid;
+        let was_stopped = p.sig.group.lock().stopped;
+        let queued = crate::signal::post(p, sig, true);
+        let continued = was_stopped && !p.sig.group.lock().stopped;
+        if sig == SIGKILL { self.zap_group(tgid, Some(signaled(SIGKILL)), None); }
+        else if queued { self.signal_wake(tid, false); }
+        if continued {
+            for t in self.group_threads(tgid) {
+                let p = self.procs.get_mut(&t).unwrap();
+                if p.state == State::Stopped { p.state = State::Running; self.enqueue(t); }
+            }
         }
         queued
     }
@@ -574,18 +685,26 @@ pub(crate) extern "C" fn finish_task_switch() {
     with_sched(|s| {
         let Some(p) = s.procs.get_mut(&prev) else { return };
         p.on_cpu = false;
+        let user = p.kind == Kind::User;
         match p.state {
-            State::Dead => dead = s.procs.remove(&prev),
-            State::Zombie(_) => {
-                let parent = p.ppid;
+            State::Dead | State::Zombie(_) if user => {
+                // Wake the parent (wait4: maybe the whole process is gone now) and the
+                // group's own child_wq (an execve waiting for the other threads).
+                let (parent, own) = (p.ppid, p.child_wq.clone());
+                if p.state == State::Dead { dead = s.procs.remove(&prev); }
                 if let Some(pp) = s.procs.get(&parent) { let q = pp.child_wq.clone(); s.defer_wake(&q); }
+                s.defer_wake(&own);
             }
+            State::Dead => dead = s.procs.remove(&prev),
             State::Running if p.kind != Kind::Idle && !p.on_rq => s.enqueue(prev),
             _ => {}
         }
     });
-    // Outside the lock: frees the kernel stack and tells kthread_stop.
-    if let Some(d) = dead { crate::kthread::reaped(d); }
+    // Outside the lock: frees the kernel stack (and tells kthread_stop).
+    match dead {
+        Some(d) if d.kind == Kind::Kernel => crate::kthread::reaped(d),
+        d => drop(d),
+    }
 }
 
 /// Create a kernel thread: its own kernel stack, the kernel address space, first
@@ -646,7 +765,7 @@ pub fn wake_up_process(pid: Pid) -> bool {
 
 /// Does the current task have a signal to act on?
 pub fn signal_pending() -> bool {
-    with_current(|p| p.sig.deliverable() != 0)
+    with_current(|p| p.sig.action_needed())
 }
 
 /// Is anything waiting to run? (The idle loop.)
@@ -692,12 +811,25 @@ unsafe extern "C" fn switch(save: *mut u64, load: u64) {
 unsafe extern "C" fn user_entry_trampoline() -> ! {
     core::arch::naked_asm!(
         "call {finish}",
+        "cli", // sysretq below must not be interrupted on the kernel stack it is leaving
         "pop rax", "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
         "pop r11", "pop rcx", "pop rsp",
         "sysretq",
-        finish = sym finish_task_switch,
+        finish = sym ret_from_fork,
     );
+}
+
+/// A new user task's first kernel code (Linux's schedule_tail): finish the switch, then
+/// CLONE_CHILD_SETTID's write, which needs the child's own address space.
+extern "C" fn ret_from_fork() {
+    finish_task_switch();
+    let addr = with_current(|p| core::mem::take(&mut p.set_child_tid));
+    if addr != 0 {
+        interrupts::enable(); // writing may fault the page in (and sleep)
+        let tid = current_pid();
+        let _ = syscall::write_user(addr, tid as u32);
+    }
 }
 
 /// First code an idle task runs.
@@ -747,9 +879,12 @@ pub(crate) fn idle_loop() -> ! {
 /// matched but ignore every signal.
 pub fn signal_where(sig: u8, pred: impl Fn(&Process) -> bool) -> (usize, usize) {
     with_sched(|s| {
-        let targets: Vec<(Pid, bool)> = s.procs.values()
-            .filter(|p| p.pid != 0 && p.kind != Kind::Idle && !matches!(p.state, State::Zombie(_) | State::Dead) && pred(p))
-            .map(|p| (p.pid, p.is_user())).collect();
+        // One entry per process (thread group), however many of its threads match.
+        let mut targets: Vec<(Pid, bool)> = s.procs.values()
+            .filter(|p| p.pid != 0 && p.kind != Kind::Idle && !p.is_dead() && pred(p))
+            .map(|p| (p.tgid, p.is_user())).collect();
+        targets.sort_unstable();
+        targets.dedup();
         let mut delivered = 0;
         for &(pid, user) in &targets {
             if user && s.send_signal(pid, sig) { delivered += 1; }
@@ -760,6 +895,9 @@ pub fn signal_where(sig: u8, pred: impl Fn(&Process) -> bool) -> (usize, usize) 
 
 pub fn kill(pid: Pid, sig: u8) -> bool { signal_where(sig, |p| p.pid == pid).0 > 0 }
 
+/// Send `sig` to thread `tid` alone (SIGPIPE, like Linux's send_sig to the writer).
+pub fn kill_thread(tid: Pid, sig: u8) -> bool { with_sched(|s| s.send_thread_signal(tid, sig)) }
+
 /// Carry out default actions of pending signals (terminating the process if needed).
 /// Returns true if a signal with a user handler is pending: blocking system calls must
 /// then return EINTR so it can run.
@@ -767,59 +905,92 @@ pub fn check_signals() -> bool {
     crate::signal::check()
 }
 
-/// Turn the current process into a zombie and never return.
+/// exit_group(): end every thread of the current process (the others are told to exit
+/// and do so on their own) and then this one. The parent sees `wstatus`.
 pub fn exit_current(wstatus: i32) -> ! {
-    // The address space first, while this is still an ordinary task: unmapping may
-    // sleep (dirty shared pages, closing mapped files).
+    with_sched(|s| {
+        let me = current_pid();
+        let tgid = s.procs[&me].tgid;
+        s.zap_group(tgid, Some(wstatus), Some(me));
+    });
+    exit_thread(wstatus)
+}
+
+/// exit(): end the current thread. The process ends with its last thread: the leader
+/// stays as a zombie until then, other threads are freed at once.
+pub fn exit_thread(wstatus: i32) -> ! {
+    let (tid, clear_tid, robust, vfork) =
+        with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list), p.vfork_done.take()));
+    if let Some(v) = vfork { v.complete(); }
+    // While the address space is still ours: release robust futexes and tell joiners.
+    if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
+    if clear_tid != 0 && syscall::write_user(clear_tid, 0u32).is_ok() { crate::futex::wake_any(clear_tid, 1); }
+    // The address space next, while this is still an ordinary task: unmapping may
+    // sleep (dirty shared pages, closing mapped files). Other threads may keep it alive.
     if let Some(mm) = with_current(|p| p.space.take()) {
         let k = memory::with(|m| m.kernel_l4);
         crate::tlb::load_cr3(k);
         drop(mm);
     }
     interrupts::disable();
-    let (pid, space, fds) = with_sched(|s| {
+    let (status, tgid, space, fds) = with_sched(|s| {
         let cur = current_pid();
         assert!(cur != 0, "pid 0 tried to exit");
-        let init = INIT_PID.load(Ordering::Relaxed);
-        let new_parent = if init != cur && s.procs.contains_key(&init) { init } else { 0 };
-        let orphans: Vec<(Pid, bool)> = s.procs.values().filter(|p| p.ppid == cur).map(|p| (p.pid, p.sig.stopped)).collect();
-        for &(o, stopped) in &orphans {
-            s.procs.get_mut(&o).unwrap().ppid = new_parent;
-            // Orphaned stopped job: nobody is left to `fg` it (Linux: SIGHUP + SIGCONT).
-            if stopped {
-                s.send_signal(o, crate::signal::SIGHUP);
-                s.send_signal(o, crate::signal::SIGCONT);
+        let (tgid, leader) = { let p = &s.procs[&cur]; (p.tgid, p.pid == p.tgid) };
+        let last = !s.procs.values().any(|t| t.tgid == tgid && t.pid != cur && !t.is_dead());
+        if last {
+            // The process is gone: re-parent its children and tell its parent.
+            let init = INIT_PID.load(Ordering::Relaxed);
+            let new_parent = if init != tgid && s.procs.contains_key(&init) { init } else { 0 };
+            let orphans: Vec<(Pid, bool)> = s.procs.values().filter(|p| p.ppid == tgid && p.tgid != tgid)
+                .map(|p| (p.pid, p.pid == p.tgid && p.sig.group.lock().stopped)).collect();
+            for &(o, stopped) in &orphans {
+                s.procs.get_mut(&o).unwrap().ppid = new_parent;
+                // Orphaned stopped job: nobody is left to `fg` it (Linux: SIGHUP + SIGCONT).
+                if stopped {
+                    s.send_signal(o, crate::signal::SIGHUP);
+                    s.send_signal(o, crate::signal::SIGCONT);
+                }
             }
-        }
-        if !orphans.is_empty() {
-            if let Some(np) = s.procs.get(&new_parent) { let q = np.child_wq.clone(); s.defer_wake(&q); }
+            if !orphans.is_empty() {
+                if let Some(np) = s.procs.get(&new_parent) { let q = np.child_wq.clone(); s.defer_wake(&q); }
+            }
+            let p = &s.procs[&cur];
+            p.sig.group.lock().alarm = None;
+            let (parent, esig) = s.procs.get(&tgid).map(|l| (l.ppid, l.exit_signal)).unwrap_or((p.ppid, p.exit_signal));
+            if esig != 0 { s.send_signal(parent, esig); }
         }
         let p = s.procs.get_mut(&cur).unwrap();
-        p.state = State::Zombie(wstatus);
-        let fds = (core::mem::take(&mut p.fds), p.fs.take(), p.exe_path.take());
-        p.sig.alarm = None;
-        let (space, parent) = (p.space.take(), p.ppid);
-        s.send_signal(parent, crate::signal::SIGCHLD);
-        (cur, space, fds)
+        p.state = if leader { State::Zombie(wstatus) } else { State::Dead };
+        let fds = (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take());
+        let status = if last { Some(p.sig.group.lock().group_exit.unwrap_or(wstatus)) } else { None };
+        (status, tgid, p.space.take(), fds)
     });
     // (The address space went above; `space` is None unless something raced.)
     // Closing files and dropping dentries may wake tasks or do I/O: not under the
     // scheduler lock.
     drop(fds);
     drop(space);
-    serial_println!("[proc] pid {} exited, wstatus {:#x}", pid, wstatus);
+    // Once per process, when its last thread goes (threads come and go quietly).
+    if let Some(st) = status { serial_println!("[proc] pid {} exited, wstatus {:#x}", tgid, st); }
     schedule(); // the parent is told in finish_task_switch, once we're off the CPU
-    unreachable!("a zombie was scheduled");
+    unreachable!("an exited task was scheduled");
+}
+
+/// Can zombie `p` be reaped: off its CPU, and every other thread of its group freed?
+/// Returns its wait status (a group exit's, if there was one).
+fn reapable(s: &Scheduler, p: &Process) -> Option<i32> {
+    let State::Zombie(st) = p.state else { return None };
+    if p.on_cpu || p.pid != p.tgid || s.procs.values().any(|t| t.tgid == p.pid && t.pid != p.pid) { return None; }
+    Some(p.sig.group.lock().group_exit.unwrap_or(st))
 }
 
 /// Remove a zombie and return its wait status.
 pub fn try_reap(pid: Pid) -> Option<i32> {
-    with_sched(|s| match s.procs.get(&pid)? {
-        p if p.on_cpu => None,
-        p => match p.state {
-            State::Zombie(st) => { s.procs.remove(&pid); Some(st) }
-            _ => None,
-        },
+    with_sched(|s| {
+        let st = reapable(s, s.procs.get(&pid)?)?;
+        s.procs.remove(&pid);
+        Some(st)
     })
 }
 
@@ -828,7 +999,7 @@ pub fn try_reap(pid: Pid) -> Option<i32> {
 pub fn reap_orphans(except: Pid) {
     with_sched(|s| {
         let dead: Vec<Pid> = s.procs.values()
-            .filter(|p| p.ppid == 0 && p.pid != 0 && p.pid != except && !p.on_cpu && matches!(p.state, State::Zombie(_)))
+            .filter(|p| p.ppid == 0 && p.pid != 0 && p.pid != except && reapable(s, p).is_some())
             .map(|p| p.pid).collect();
         for pid in dead { s.procs.remove(&pid); }
     });
@@ -846,8 +1017,8 @@ pub fn wait_blocking(pid: Pid) -> i32 {
 /// `ms` pass.
 pub fn wait_any_child_event(ms: u64) {
     let wq = with_current(|p| p.child_wq.clone());
-    let me = current_pid();
-    let ready = || with_sched(|s| s.procs.values().any(|c| c.ppid == me && c.pid != me && !c.on_cpu && matches!(c.state, State::Zombie(_))));
+    let me = with_current(|p| p.tgid);
+    let ready = || with_sched(|s| s.procs.values().any(|c| c.ppid == me && c.pid != me && reapable(s, c).is_some()));
     wq.wait_event_timeout(ready, ms * 1_000_000);
 }
 
@@ -861,23 +1032,32 @@ pub const WCONTINUED: u64 = 8;
 /// children are reported too, once each.
 pub fn wait_child(target: i64, options: u64) -> Result<(Pid, i32, u64), i64> {
     let scan = || with_sched(|s| {
-        let me = current_pid();
+        // Children of any thread of ours (they all have our tgid as parent); only
+        // their leaders stand for them.
+        let me = s.procs[&current_pid()].tgid;
         let mut any = false;
         let mut zombie = None;
-        for p in s.procs.values_mut() {
-            let matches = p.pid != 0 && p.ppid == me && p.kind == Kind::User
+        for p in s.procs.values() {
+            let matches = p.pid != 0 && p.ppid == me && p.kind == Kind::User && p.pid == p.tgid
                 && (target <= 0 && target >= -1 || p.pid as i64 == target || (target < -1 && p.pgid as i64 == -target));
             if !matches { continue; }
             any = true;
-            if let State::Zombie(st) = p.state {
-                if !p.on_cpu { zombie = Some((p.pid, st, p.cpu_ticks)); break; }
-                continue; // still switching away: finish_task_switch wakes us
+            if let State::Zombie(_) = p.state {
+                // Reapable once off its CPU and its other threads are gone:
+                // finish_task_switch wakes us when that changes.
+                if let Some(st) = reapable(s, p) {
+                    let ticks = s.procs.values().filter(|t| t.tgid == p.pid).map(|t| t.cpu_ticks).sum();
+                    zombie = Some((p.pid, st, ticks));
+                    break;
+                }
+                continue;
             }
+            let mut g = p.sig.group.lock();
             if options & WUNTRACED != 0 {
-                if let Some(sig) = p.sig.stop_report.take() { return Ok(Some((p.pid, 0x7f | (sig as i32) << 8, 0))); }
+                if let Some(sig) = g.stop_report.take() { return Ok(Some((p.pid, 0x7f | (sig as i32) << 8, 0))); }
             }
-            if options & WCONTINUED != 0 && p.sig.cont_report {
-                p.sig.cont_report = false;
+            if options & WCONTINUED != 0 && g.cont_report {
+                g.cont_report = false;
                 return Ok(Some((p.pid, 0xffff, 0)));
             }
         }
@@ -935,11 +1115,11 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
         p.kernel_rsp = kernel_rsp;
         p.kstack = Some(kstack);
         p.space = Some(loaded.mm);
-        p.fds = vec![stdio.clone(), stdio.clone(), stdio];
+        p.fds = new_fd_table(vec![stdio.clone(), stdio.clone(), stdio]);
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();
         p.exe_path = Some(exe_path);
-        p.fs = Some(fsc);
+        p.fs = Some(Arc::new(SpinLock::new(fsc)));
         s.procs.insert(pid, Box::new(p));
         if !foreground { s.enqueue(pid); }
     });
@@ -951,38 +1131,153 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
     Ok(pid)
 }
 
+/// clone(2) flags.
+pub mod clone_flags {
+    pub const CSIGNAL: u64 = 0xff;
+    pub const CLONE_VM: u64 = 0x100;
+    pub const CLONE_FS: u64 = 0x200;
+    pub const CLONE_FILES: u64 = 0x400;
+    pub const CLONE_SIGHAND: u64 = 0x800;
+    pub const CLONE_PIDFD: u64 = 0x1000;
+    pub const CLONE_PTRACE: u64 = 0x2000;
+    pub const CLONE_VFORK: u64 = 0x4000;
+    pub const CLONE_PARENT: u64 = 0x8000;
+    pub const CLONE_THREAD: u64 = 0x10000;
+    pub const CLONE_NEWNS: u64 = 0x20000;
+    pub const CLONE_SYSVSEM: u64 = 0x40000;
+    pub const CLONE_SETTLS: u64 = 0x80000;
+    pub const CLONE_PARENT_SETTID: u64 = 0x100000;
+    pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+    pub const CLONE_DETACHED: u64 = 0x400000;
+    pub const CLONE_UNTRACED: u64 = 0x800000;
+    pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+    pub const CLONE_IO: u64 = 0x8000_0000;
+    /// Namespaces and cgroups: not supported.
+    pub const UNSUPPORTED: u64 = 0x7e02_0000 | CLONE_PIDFD;
+}
+
+/// What clone / clone3 asked for.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct CloneArgs {
+    pub flags: u64,
+    /// Sent to the parent when the child process ends (0: none).
+    pub exit_signal: u8,
+    /// The child's user stack pointer (0: the parent's).
+    pub stack: u64,
+    pub parent_tid: u64,
+    pub child_tid: u64,
+    pub tls: u64,
+}
+
 /// fork(): duplicate the current process. The child returns 0 from the syscall.
 pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
-    let (ppid, parent_mm, fds, fsc, pgid, mut sig, name, cmdline, exe, exe_path, umask, strace) = with_current(|p| {
-        let sp = p.space.clone().expect("fork from kernel thread");
-        (p.pid, sp, p.fds.clone(), p.fs.clone(), p.pgid, p.sig.clone(),
-         p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(), p.umask, p.strace)
+    clone(frame, &CloneArgs { exit_signal: crate::signal::SIGCHLD, ..Default::default() })
+}
+
+/// clone(): a new thread of this process (CLONE_THREAD) or a new process, sharing what
+/// the flags say (address space, descriptor table, root/cwd) and copying the rest. The
+/// child starts where the parent is, returning 0 from the syscall, on `args.stack` if
+/// given. Returns the child's pid (thread id).
+pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
+    use clone_flags::*;
+    let f = a.flags;
+    if f & UNSUPPORTED != 0 {
+        serial_println!("[proc] clone flags {:#x} unsupported", f & UNSUPPORTED);
+        return Err(EINVAL);
+    }
+    // Like Linux: threads share signal handlers, which need a shared address space.
+    if f & CLONE_THREAD != 0 && f & CLONE_SIGHAND == 0 { return Err(EINVAL); }
+    if f & CLONE_SIGHAND != 0 && f & CLONE_VM == 0 { return Err(EINVAL); }
+    if f & CLONE_SETTLS != 0 && a.tls >= USER_END { return Err(EPERM); } // must be a user address
+    let thread = f & CLONE_THREAD != 0;
+    let (tgid, my_ppid, parent_mm, fds, fsc, pgid, sig, name, cmdline, exe, exe_path, umask, strace, child_wq, my_esig) = with_current(|p| {
+        let sp = p.space.clone().expect("clone from kernel thread");
+        let fds = if f & CLONE_FILES != 0 { p.fds.clone() } else { new_fd_table(p.fds.lock().clone()) };
+        let fsc = if f & CLONE_FS != 0 { p.fs.clone() } else { p.fs.as_ref().map(|c| Arc::new(SpinLock::new(c.lock().clone()))) };
+        let sig = if thread { p.sig.new_thread() } else { p.sig.fork() };
+        (p.tgid, p.ppid, sp, fds, fsc, p.pgid, sig, p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(),
+         p.umask, p.strace, p.child_wq.clone(), p.exit_signal)
     });
-    sig.pending = 0;
-    sig.alarm = None;
-    sig.stopped = false;
-    sig.stop_report = None;
-    sig.cont_report = false;
     // On failure the clones above are dropped here, outside the scheduler lock.
-    let child_mm = crate::mm::fork_mm(&parent_mm)?;
+    let child_mm = if f & CLONE_VM != 0 { parent_mm.clone() } else { crate::mm::fork_mm(&parent_mm)? };
     drop(parent_mm);
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    if f & CLONE_PARENT_SETTID != 0 { syscall::write_user(a.parent_tid, pid as u32)?; }
     let mut fx = Box::new(FxArea([0; 512]));
     fxsave(&mut fx);
     let mut child_frame = *frame;
     child_frame.rax = 0;
+    if a.stack != 0 { child_frame.user_rsp = a.stack; }
     let mut kstack = KStack::new();
     let kernel_rsp = kstack.prepare(&child_frame);
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    let mut p = Process::new(pid, ppid, name, Kind::User, fx);
+    let mut p = Process::new(pid, if thread || f & CLONE_PARENT != 0 { my_ppid } else { tgid }, name, Kind::User, fx);
+    if thread {
+        p.tgid = tgid;
+        p.exit_signal = 0;
+        p.child_wq = child_wq; // wait4 from any thread sees the same children
+    } else {
+        // CLONE_PARENT: the parent is told with the signal it gets for us.
+        p.exit_signal = if f & CLONE_PARENT != 0 { my_esig } else { a.exit_signal };
+    }
     p.pgid = pgid;
     p.kernel_rsp = kernel_rsp;
     p.kstack = Some(kstack);
     p.space = Some(child_mm);
-    p.fs_base = FsBase::read().as_u64();
+    p.fs_base = if f & CLONE_SETTLS != 0 { a.tls } else { FsBase::read().as_u64() };
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     p.strace = strace;
+    if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
+    if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
+    let vfork = (f & CLONE_VFORK != 0).then(|| Arc::new(crate::sync::Completion::new()));
+    p.vfork_done = vfork.clone();
     with_sched(|s| { s.procs.insert(pid, Box::new(p)); s.enqueue(pid); });
+    // vfork: the child borrows our memory until it execs or exits.
+    if let Some(v) = vfork { v.wait(); }
     Ok(pid)
+}
+
+/// set_tid_address(): where to clear (and futex-wake) the thread id at exit.
+pub fn set_tid_address(addr: u64) -> Pid {
+    with_current(|p| { p.clear_child_tid = addr; p.pid })
+}
+
+/// execve from a multi-threaded process (Linux's de_thread): every other thread is told
+/// to exit and waited for. If the caller isn't the leader it then takes over the
+/// leader's pid, so the process keeps its pid. Returns false if this thread was itself
+/// told to exit meanwhile.
+fn de_thread() -> bool {
+    let (me, tgid) = with_current(|p| (p.pid, p.tgid));
+    let alone = with_sched(|s| {
+        let alone = me == tgid && s.procs.values().all(|t| t.tgid != tgid || t.pid == me);
+        if !alone { s.zap_group(tgid, None, Some(me)); }
+        alone
+    });
+    if alone { return true; }
+    // finish_task_switch wakes the group's child_wq as each thread goes.
+    let wq = with_current(|p| p.child_wq.clone());
+    wq.wait_event(|| with_sched(|s| s.procs.values().all(|t| {
+        t.tgid != tgid || t.pid == me || (t.pid == tgid && matches!(t.state, State::Zombie(_)) && !t.on_cpu)
+    })));
+    if with_current(|p| p.sig.zap) { return false; }
+    if me != tgid {
+        let (leader, timer) = with_sched(|s| {
+            let leader = s.procs.remove(&tgid).expect("thread group without leader");
+            let mut p = s.procs.remove(&me).unwrap();
+            p.pid = tgid;
+            p.ppid = leader.ppid;
+            p.exit_signal = leader.exit_signal;
+            p.start_tick = leader.start_tick;
+            p.cpu_ticks += leader.cpu_ticks;
+            let timer = p.sleep_timer.take(); // its callback wakes the old pid
+            s.procs.insert(tgid, p);
+            this_cpu().current.store(tgid, Ordering::Relaxed);
+            (leader, timer)
+        });
+        drop(leader);
+        drop(timer);
+        serial_println!("[proc] thread {} took over pid {} in execve", me, tgid);
+    }
+    true
 }
 
 /// execve(): replace the current program. On success `frame` is rewritten so the
@@ -1014,11 +1309,17 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         e.errno
     })?;
     drop(exe);
+    // Point of no return: the other threads go, then the old program.
+    if !de_thread() { drop(loaded); exit_thread(0); }
+    // Like Linux's exec_mm_release: robust futexes and set_tid_address are about the
+    // old program's memory.
+    let (tid, clear_tid, robust) = with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list)));
+    if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
+    if clear_tid != 0 && syscall::write_user(clear_tid, 0u32).is_ok() { crate::futex::wake_any(clear_tid, 1); }
     let strace = envp.iter().any(|e| e == "RUSTOS_STRACE=1");
     if strace { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
     let new_l4 = loaded.mm.l4;
-    // Point of no return: the old program is gone.
-    let (old, fx_init, _closed, _old_exe) = with_sched(|s| {
+    let (old, fx_init, _closed, _old_exe, _old_fds, vfork) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
@@ -1028,13 +1329,21 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();
         let old_exe = p.exe_path.replace(exe_path);
+        // A descriptor table shared with another process (clone(CLONE_FILES)) is
+        // copied first, like Linux's unshare_files.
+        let old_fds = (Arc::strong_count(&p.fds) > 1).then(|| {
+            let copy = new_fd_table(p.fds.lock().clone());
+            core::mem::replace(&mut p.fds, copy)
+        });
         let mut closed = Vec::new(); // dropped after the lock: closing may wake tasks
-        for fd in p.fds.iter_mut() {
+        for fd in p.fds.lock().iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) { closed.push(fd.take()); }
         }
         let old = p.space.replace(loaded.mm);
-        (old, fx_init, closed, old_exe)
+        (old, fx_init, closed, old_exe, old_fds, p.vfork_done.take())
     });
+    // A vfork parent may run again: we no longer use its memory.
+    if let Some(v) = vfork { v.complete(); }
     crate::tlb::load_cr3(new_l4);
     drop(old); // the old program's memory
     FsBase::write(VirtAddr::new(0));

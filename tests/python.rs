@@ -62,6 +62,17 @@ fn python_hello() {
 }
 
 #[test_case]
+fn python_threading() {
+    if !have_python() { return; }
+    let (st, out) = sh("python3 -c 'import threading, concurrent.futures as cf; r = []; l = threading.Lock(); \
+ts = [threading.Thread(target=lambda i=i: (l.acquire(), r.append(i), l.release())) for i in range(8)]; \
+[t.start() for t in ts]; [t.join() for t in ts]; print(\"threads\", sorted(r) == list(range(8)), threading.active_count()); \
+print(\"pool\", sum(cf.ThreadPoolExecutor(4).map(lambda x: x * x, range(100))))'\nexit $?\n");
+    expect(&out, &["threads True 1", "pool 328350"]);
+    assert_eq!(st, exited(0), "{}", out);
+}
+
+#[test_case]
 fn python_stdlib_and_files() {
     if !have_python() { return; }
     let (st, out) = sh(r#"cat > /tmp/t.py <<'PY'

@@ -13,14 +13,17 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | # | Name | Notes |
 |---|------|-------|
 | 57, 58 | fork, vfork | copy-on-write: writable pages are shared read-only until either side writes (`Shared:` in /proc/meminfo) |
-| 56 | clone | fork-style only (`flags` = exit signal); threads → `-ENOSYS` |
-| 59 | execve | ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Closes `O_CLOEXEC` fds |
-| 60, 231 | exit, exit_group | |
+| 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. Namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
+| 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Closes `O_CLOEXEC` fds |
+| 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
 | 62 | kill | pid >0, 0, -1, -pgid |
 | 13 | rt_sigaction | handlers run on a Linux `rt_sigframe`; `SA_RESTORER` required (libc sets it) |
 | 14 | rt_sigprocmask | stub → 0 |
-| 39, 186, 218 | getpid, gettid, set_tid_address | |
+| 39, 186, 218 | getpid, gettid, set_tid_address | getpid = thread group id, gettid = thread id. At thread exit the `set_tid_address` word is zeroed and futex-woken (pthread_join) |
+| 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; no PI futexes (`-ENOSYS`) |
+| 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
+| 203 | sched_setaffinity | accepted, not enforced |
 | 110 | getppid | |
 | 109, 111, 121 | setpgid, getpgrp, getpgid | process groups (used for Ctrl+C job control) |
 | 24 | sched_yield | |
@@ -154,10 +157,13 @@ browse with `debugfs -R 'ls -l /' disk.img`.
 - **Signals**: `rt_sigaction` with real user handlers (Linux `rt_sigframe` layout, FPU state
   saved, `SA_RESTORER` required as on Linux), `rt_sigreturn`, `rt_sigprocmask`,
   `rt_sigpending`, `rt_sigsuspend`, `pause`, `alarm`, `setitimer`/`getitimer` (ITIMER_REAL),
-  `kill`, `tkill`, `tgkill`, `sigaltstack` (reports "disabled"). `SIGCHLD` is sent on child
+  `kill`, `tkill`, `tgkill`, `sigaltstack` (reports "disabled"). With threads: dispositions
+  are per process; `kill` makes a signal pending for the process and the first thread not
+  blocking it takes it; `tgkill`/`tkill` and faults target one thread; the mask is per
+  thread; a fatal signal ends every thread; a stop signal stops them all. `SIGCHLD` is sent on child
   exit. Handlers run when a system call returns; blocking calls return `EINTR`. A process
   spinning in user mode without syscalls gets *default* actions (termination) immediately,
-  but runs a *handler* only at its next system call. Stop signals are ignored (no job stop).
+  but runs a *handler* only at its next system call. Stop signals stop the process (see Job control).
 - **Terminal**: termios via `TCGETS`/`TCSETS[WF]` (canonical/raw, `ECHO`, `ISIG`, `ICRNL`,
   `VMIN`/`VTIME`, erase/kill/word-erase), `FIONREAD`, `TCFLSH`, `TIOCGWINSZ` (80x24). The VGA
   console is a VT100/ANSI terminal (cursor addressing, erase, insert/delete, scroll regions,
@@ -179,19 +185,19 @@ equivalent). Without a BusyBox build everything still works with rust-os's own s
 
 Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console,kmsg}`
 and `/dev/sd*` (devfs, nodes open through a character-device registry by major/minor),
-`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/}`, `/proc/self`,
+`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,task/}`, `/proc/self`,
 `/proc/{stat,loadavg,mounts,devices,filesystems,meminfo,...}`,
 `/etc/{passwd,group,hostname,shells,profile}`.
 
 ## Python
 
-CPython 3.13 (static musl, `sqlite3`, `curses`, `zlib`, no `ctypes`/`ssl`/threads) lives on the
+CPython 3.13 (static musl, `sqlite3`, `curses`, `zlib`, threads; no `ctypes`/`ssl`) lives on the
 disk: `/disk/bin/python3` (on `PATH`), stdlib in `/disk/lib/python313.zip`, your own packages in
 `/disk/lib/python3.13/site-packages`. Build with `tools/build-python.sh` (downloads CPython,
 zlib, ncurses, SQLite; needs host python3.13), install with `tools/install-python.sh [image]`
 (default `disk.img`; safe to re-run). Executables are read through the page cache, so
 only the first start pays for reading the 9 MB binary from the disk.
-`threading.Thread.start()` fails until `clone(CLONE_VM)`/futex exist.
+`threading` and `concurrent.futures` thread pools work (tests/python.rs).
 
 ## Job control
 

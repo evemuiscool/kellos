@@ -4,7 +4,7 @@
 # line, plus every shared library they need (found with the host's ldd). In rust-os:
 #   /lib64/ld-linux-x86-64.so.2     -> /disk/lib64/        (glibc's dynamic linker)
 #   /lib/x86_64-linux-gnu/*.so*     -> /disk/lib/x86_64-linux-gnu/
-#   /disk/bin/ghello, gxx, <programs>                     (on PATH)
+#   /disk/bin/ghello, gxx, gthreads, <programs>           (on PATH)
 #
 #   tools/install-glibc.sh [image] [host-program...]      e.g. /usr/bin/ls /usr/bin/stat
 #
@@ -23,10 +23,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gcc -O2 -Wall -o "$tmp/ghello" "$root/user/glibc/ghello.c" -lm
 g++ -O2 -Wall -std=c++17 -o "$tmp/gxx" "$root/user/glibc/gxx.cc"
-progs=("$tmp/ghello" "$tmp/gxx" "$@")
+gcc -O2 -Wall -pthread -o "$tmp/gthreads" "$root/user/threads/threadtest.c"
+progs=("$tmp/ghello" "$tmp/gxx" "$tmp/gthreads" "$@")
 
-# Libraries: everything the programs need, plus libm (ghello dlopens it).
+# Libraries: everything the programs need, plus libm (ghello dlopens it) and libgcc_s
+# (pthread_cancel dlopens it to unwind the cancelled thread).
 declare -A libs=(["$libdir/libm.so.6"]=1)
+[ -e "$libdir/libgcc_s.so.1" ] && libs["$libdir/libgcc_s.so.1"]=1
 for p in "${progs[@]}"; do
     while read -r path; do libs["$path"]=1; done < <(ldd "$p" | awk '/=> \// { print $3 }')
 done

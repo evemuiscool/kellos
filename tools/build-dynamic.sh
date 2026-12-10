@@ -6,6 +6,7 @@
 #     usr/lib/libdemo.so        test library linked into dynhello
 #     usr/lib/plugin.so         test library loaded with dlopen by dltest
 #     usr/bin/dynhello, dltest  PIE programs using the above
+#     usr/bin/threadtest        POSIX threads test (user/threads/threadtest.c)
 # Downloads musl into third_party/ on first run (shared with tools/build-busybox.sh).
 set -euo pipefail
 MUSL=musl-1.2.5
@@ -37,5 +38,6 @@ d=$root/user/dyn
 # musl-gcc links against $md/lib; at run time the interpreter is /lib/ld-musl-x86_64.so.1.
 "${cc[@]}" -fPIE -pie "$d/dynhello.c" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/dynhello"
 "${cc[@]}" -fPIE -pie -rdynamic "$d/dltest.c" -o "$out/usr/bin/dltest"
+"${cc[@]}" -fPIE -pie -pthread "$root/user/threads/threadtest.c" -o "$out/usr/bin/threadtest"
 strip "$out"/usr/bin/* "$out"/usr/lib/*
 find "$out" -type f | sort | sed "s|$out||"

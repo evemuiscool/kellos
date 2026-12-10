@@ -22,7 +22,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Multi-core (SMP): every CPU in the MADT started (INIT-SIPI-SIPI, real-mode trampoline), one shared run queue, per-CPU idle tasks, ticks and clock events, reschedule/timer IPIs, synchronous TLB shootdowns, per-CPU ksoftirqd; `/proc/cpuinfo`, `nproc`, `getcpu` ✅
 - Local APIC (timer = 100 Hz tick) + I/O APIC routing with MADT overrides; 8259 masked ✅
 - MSI / MSI-X with an IDT vector allocator ✅
-- Threads (`clone(CLONE_VM)`, futex) ❌
+- Threads: `clone`/`clone3` with `CLONE_THREAD`, thread groups (getpid/gettid, exit vs exit_group, execve from a thread), per-thread signal masks with process-wide dispositions, tgkill, futex requeue/wake-op, robust futexes, `/proc/<pid>/task`; musl and glibc pthreads (tests/threads.rs) ✅
 - ELF executables, mapped from the page cache (shared between processes): static, PIE, and dynamically linked through their `PT_INTERP` dynamic linker ✅
 - Shared libraries: musl's `libc.so`/dynamic linker in `/lib`, `dlopen`; the host's glibc, libstdc++ and Debian binaries run too (`tools/install-glibc.sh`) ✅
 - `#!` scripts ✅
@@ -107,7 +107,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - BusyBox 1.37 (ash, coreutils, vi, less, top, wget, httpd, nc...) ✅
 - CPython 3.13 ✅
 - Python `sqlite3`, `curses`, `zlib` ✅
-- Python `threading`, `ctypes`, `ssl` ❌
+- Python `ctypes`, `ssl` ❌ (`threading` works)
 - pip ❌
 - Terminal job control in the shell ✅
 - Persistent bash history (`/disk/.bash_history`) ✅

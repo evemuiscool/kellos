@@ -76,6 +76,9 @@
 //! 16. `process::SCHED` (process table, run queue shared by all CPUs, run state). Never
 //!     wake a `WaitQueue` under it. Queuing a task sends a reschedule IPI under it (an
 //!     ICR write, no lock).
+//!     -> the state threads share, leaves taken under it or alone, never two at once:
+//!     `signal::SigGroup` (`Process::sig.group`), `process::FdTable` (`Process::fds`),
+//!     `process::FsRef` (`Process::fs`). No file or dentry is dropped under them.
 //! 17. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
 //!    except `TERMIOS` -> others in `set_termios`), `keyboard::{DECODER, RAW, QUEUE}` (the
 //!    xHCI event work holds its `Xhci` (14) while feeding `RAW`)

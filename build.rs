@@ -54,7 +54,7 @@ fn main() {
 
     // glibc and its test programs (tools/install-glibc.sh) go onto the test disk too, for
     // tests/dynlink.rs: redone when the script or the programs change, or the disk does.
-    let glibc_inputs = [root.join("tools/install-glibc.sh"), user.join("glibc/ghello.c"), user.join("glibc/gxx.cc")];
+    let glibc_inputs = [root.join("tools/install-glibc.sh"), user.join("glibc/ghello.c"), user.join("glibc/gxx.cc"), user.join("threads/threadtest.c")];
     for p in &glibc_inputs { println!("cargo:rerun-if-changed={}", p.display()); }
     let stamp = root.join("target/test-disk.glibc");
     let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();

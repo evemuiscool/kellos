@@ -51,86 +51,163 @@ const STOP_MASK: u64 = (1 << (SIGSTOP - 1)) | (1 << (SIGTSTP - 1)) | (1 << (SIGT
 #[derive(Clone, Copy, Default, Debug)]
 pub struct SigAction { pub handler: u64, pub flags: u64, pub restorer: u64, pub mask: u64 }
 
-#[derive(Clone)]
-pub struct SigState {
-    pub pending: u64,
-    pub blocked: u64,
+/// Signal state shared by every thread of a thread group (Linux's `sighand_struct` and
+/// `signal_struct`): dispositions, process-directed pending signals, job control and the
+/// alarm. Lock order: a leaf taken under `process::SCHED` (never the other way round).
+pub struct SigGroup {
     pub actions: [SigAction; 64],
-    /// The mask to restore after a handler interrupts `rt_sigsuspend`.
-    pub saved_mask: Option<u64>,
-    /// ITIMER_REAL: (expiry tick, reload interval in ticks or 0).
+    /// Signals sent to the process (kill): any thread that doesn't block one takes it.
+    pub pending: u64,
+    /// ITIMER_REAL: (expiry, reload interval) in monotonic ns.
     pub alarm: Option<(u64, u64)>,
-    /// Job control: stopped by a stop signal (not scheduled until SIGCONT / SIGKILL).
+    /// Job control: stopped by a stop signal (every thread parks until SIGCONT / SIGKILL).
     pub stopped: bool,
     /// For the parent's wait4: stopped by this signal (WUNTRACED) / continued (WCONTINUED),
     /// not yet reported.
     pub stop_report: Option<u8>,
     pub cont_report: bool,
+    /// The group is exiting (exit_group, a fatal signal) with this wait status.
+    pub group_exit: Option<i32>,
+}
+
+pub type SigGroupRef = alloc::sync::Arc<crate::sync::SpinLock<SigGroup>>;
+
+impl SigGroup {
+    fn new(actions: [SigAction; 64]) -> SigGroupRef {
+        alloc::sync::Arc::new(crate::sync::SpinLock::new(SigGroup {
+            actions, pending: 0, alarm: None, stopped: false, stop_report: None, cont_report: false, group_exit: None,
+        }))
+    }
+}
+
+/// One thread's signal state; `group` is shared with the other threads.
+pub struct SigState {
+    /// Signals sent to this thread (tgkill, faults, SIGPIPE).
+    pub pending: u64,
+    pub blocked: u64,
+    /// The mask to restore after a handler interrupts `rt_sigsuspend`.
+    pub saved_mask: Option<u64>,
+    pub group: SigGroupRef,
+    /// Told to exit: the group is exiting, or another thread is in execve.
+    pub zap: bool,
+    /// Parked for a group stop.
+    pub parked: bool,
 }
 
 impl SigState {
-    pub fn new() -> SigState {
-        SigState { pending: 0, blocked: 0, actions: [SigAction::default(); 64], saved_mask: None, alarm: None,
-                   stopped: false, stop_report: None, cont_report: false }
-    }
+    pub fn new() -> SigState { Self::with_actions([SigAction::default(); 64]) }
     pub fn ignore_all() -> SigState {
-        let mut s = SigState::new();
-        for a in s.actions.iter_mut() { a.handler = SIG_IGN; }
-        s
+        let mut a = [SigAction::default(); 64];
+        for x in a.iter_mut() { x.handler = SIG_IGN; }
+        Self::with_actions(a)
     }
-    pub fn deliverable(&self) -> u64 { self.pending & !(self.blocked & !UNBLOCKABLE) }
+    fn with_actions(actions: [SigAction; 64]) -> SigState {
+        SigState { pending: 0, blocked: 0, saved_mask: None, group: SigGroup::new(actions), zap: false, parked: false }
+    }
+    /// A new thread of the same group (clone with CLONE_THREAD): same mask, nothing pending.
+    pub fn new_thread(&self) -> SigState {
+        SigState { pending: 0, blocked: self.blocked, saved_mask: None, group: self.group.clone(), zap: false, parked: false }
+    }
+    /// A new process (fork): same dispositions and mask, nothing pending, no alarm.
+    pub fn fork(&self) -> SigState {
+        let actions = self.group.lock().actions;
+        SigState { pending: 0, blocked: self.blocked, saved_mask: None, group: SigGroup::new(actions), zap: false, parked: false }
+    }
+    /// Signals this thread could take now (its own and the process's, unblocked).
+    pub fn deliverable(&self) -> u64 {
+        (self.pending | self.group.lock().pending) & !(self.blocked & !UNBLOCKABLE)
+    }
+    /// Does this thread have something to act on: a signal, an exit order, a group stop?
+    pub fn action_needed(&self) -> bool {
+        if self.zap { return true; }
+        let g = self.group.lock();
+        ((self.pending | g.pending) & !(self.blocked & !UNBLOCKABLE)) != 0 || (g.stopped && !self.parked)
+    }
+    pub fn action(&self, sig: u8) -> SigAction { self.group.lock().actions[sig as usize - 1] }
 
     /// What execve keeps: ignored signals stay ignored, handlers go back to default.
     pub fn exec_reset(&mut self) {
-        for a in self.actions.iter_mut() {
+        for a in self.group.lock().actions.iter_mut() {
             if a.handler != SIG_IGN { *a = SigAction::default(); }
         }
         self.saved_mask = None;
     }
 }
 
-/// Make `sig` pending for `p` (unless it would be ignored). Returns whether it was queued.
-pub fn post(p: &mut Process, sig: u8) -> bool {
+/// Make `sig` pending for `p`'s whole process, or (`thread`) for `p` alone, unless it
+/// would be ignored. Returns whether it was queued.
+pub fn post(p: &mut Process, sig: u8, thread: bool) -> bool {
     if sig == 0 || sig > 64 { return false; }
+    let grp = p.sig.group.clone();
+    let mut g = grp.lock();
     // Job control side effects happen at send time, whatever the disposition.
     if sig == SIGCONT {
+        g.pending &= !STOP_MASK;
         p.sig.pending &= !STOP_MASK;
-        if p.sig.stopped {
-            p.sig.stopped = false;
-            p.sig.stop_report = None;
-            p.sig.cont_report = true;
+        if g.stopped {
+            g.stopped = false;
+            g.stop_report = None;
+            g.cont_report = true;
         }
     } else if is_stop(sig) {
+        g.pending &= !bit(SIGCONT);
         p.sig.pending &= !bit(SIGCONT);
     }
-    let a = p.sig.actions[sig as usize - 1];
+    let a = g.actions[sig as usize - 1];
     if sig != SIGKILL && (a.handler == SIG_IGN || (a.handler == SIG_DFL && default_ignores(sig))) { return false; }
-    p.sig.pending |= bit(sig);
+    if thread { p.sig.pending |= bit(sig); } else { g.pending |= bit(sig); }
     true
 }
 
-enum Next { Nothing, Kill(u8), Stop(u8), Handler(u8, SigAction) }
+enum Next { Nothing, Kill(u8), Stop(u8), Park, Zap, Handler(u8, SigAction) }
 
 /// Take the next deliverable signal: default actions are resolved here (ignored ones
 /// are dropped), a handled one is returned (and removed from pending only if `take`).
+/// Thread-directed signals come first, like Linux.
 fn next_signal(take: bool) -> Next {
     process::with_sched(|s| {
         let cur = process::current_pid();
         let p = s.procs.get_mut(&cur).unwrap();
         if !p.is_user() { return Next::Nothing; }
+        if p.sig.zap { return Next::Zap; }
+        let grp = p.sig.group.clone();
+        let mut g = grp.lock();
+        if g.stopped && !p.sig.parked && (p.sig.pending | g.pending) & bit(SIGKILL) == 0 { return Next::Park; }
         loop {
-            let d = p.sig.deliverable();
+            let mask = !(p.sig.blocked & !UNBLOCKABLE);
+            let (d, own) = match p.sig.pending & mask {
+                0 => (g.pending & mask, false),
+                d => (d, true),
+            };
             if d == 0 { return Next::Nothing; }
             let sig = d.trailing_zeros() as u8 + 1;
-            let a = p.sig.actions[sig as usize - 1];
+            let a = g.actions[sig as usize - 1];
             let handled = sig != SIGKILL && a.handler != SIG_DFL && a.handler != SIG_IGN;
             if handled && !take { return Next::Handler(sig, a); }
-            p.sig.pending &= !bit(sig);
-            if handled { return Next::Handler(sig, a); }
+            if own { p.sig.pending &= !bit(sig); } else { g.pending &= !bit(sig); }
+            if handled {
+                if a.flags & SA_RESETHAND != 0 { g.actions[sig as usize - 1] = SigAction::default(); }
+                return Next::Handler(sig, a);
+            }
             if is_stop(sig) && a.handler == SIG_DFL { return Next::Stop(sig); }
             if sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig)) { return Next::Kill(sig); }
         }
     })
+}
+
+/// Carry out an exit order or a fatal default action (never returns), or a stop
+/// (returns once continued). Returns false for anything else.
+fn act(n: &Next) -> bool {
+    match *n {
+        Next::Zap => process::exit_thread(0),
+        Next::Kill(sig) => {
+            crate::serial_println!("[proc] pid {} killed by signal {}", process::current_pid(), sig);
+            process::exit_current(process::signaled(sig))
+        }
+        Next::Stop(sig) => { stop_current(Some(sig)); true }
+        Next::Park => { stop_current(None); true }
+        _ => false,
+    }
 }
 
 /// Act on pending signals with default actions (terminating the process if needed).
@@ -140,35 +217,43 @@ pub fn check() -> bool {
     loop {
         match next_signal(false) {
             Next::Nothing => return false,
-            Next::Kill(sig) => {
-                crate::serial_println!("[proc] pid {} killed by signal {}", process::current_pid(), sig);
-                process::exit_current(process::signaled(sig))
-            }
-            Next::Stop(sig) => stop_current(sig), // returns once continued; look again
             Next::Handler(..) => return true,
+            n => { act(&n); } // a stop returns once continued: look again
         }
     }
 }
 
-/// Stop the current process (job control) until SIGCONT or SIGKILL: tell the parent
-/// (SIGCHLD + a WUNTRACED report) and sleep.
-fn stop_current(sig: u8) {
+/// Stop the current thread (job control) until SIGCONT or SIGKILL. `sig`: this thread
+/// took the stop signal, so it stops the whole group (the other threads park when they
+/// next look at their signals) and tells the parent (SIGCHLD + a WUNTRACED report).
+/// None: joining a group stop another thread started.
+fn stop_current(sig: Option<u8>) {
     process::with_sched(|s| {
         let cur = process::current_pid();
         let p = s.procs.get_mut(&cur).unwrap();
-        p.sig.stopped = true;
-        p.sig.stop_report = Some(sig);
-        p.sig.cont_report = false;
-        let parent = p.ppid;
-        s.send_signal(parent, SIGCHLD);
-        if let Some(pp) = s.procs.get(&parent) { let q = pp.child_wq.clone(); s.defer_wake(&q); } // WUNTRACED
+        let tgid = p.tgid;
+        if let Some(sig) = sig {
+            {
+                let mut g = p.sig.group.lock();
+                g.stopped = true;
+                g.stop_report = Some(sig);
+                g.cont_report = false;
+            }
+            let parent = p.ppid;
+            s.send_signal(parent, SIGCHLD);
+            if let Some(pp) = s.procs.get(&parent) { let q = pp.child_wq.clone(); s.defer_wake(&q); } // WUNTRACED
+            s.kick_group(tgid, cur);
+        }
     });
-    crate::serial_println!("[proc] pid {} stopped by signal {}", process::current_pid(), sig);
+    if let Some(sig) = sig { crate::serial_println!("[proc] pid {} stopped by signal {}", process::current_pid(), sig); }
     // Sleep in the Stopped state; SIGCONT / SIGKILL (send_signal) wake us. The check and
     // the state change happen under the scheduler lock, so the wakeup can't be missed.
     loop {
         let stay = process::with_current(|p| {
-            let stay = p.sig.stopped && p.sig.pending & bit(SIGKILL) == 0;
+            let g = p.sig.group.lock();
+            let stay = g.stopped && !p.sig.zap && (p.sig.pending | g.pending) & bit(SIGKILL) == 0;
+            drop(g);
+            p.sig.parked = stay;
             if stay { p.state = process::State::Stopped; }
             stay
         });
@@ -216,14 +301,8 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
     let restart_sys = ret == (-ERESTARTSYS) as u64;
     let restart = restart_sys || ret == (-ERESTARTNOHAND) as u64;
     let next = loop {
-        match next_signal(true) {
-            Next::Kill(sig) => {
-                crate::serial_println!("[proc] pid {} killed by signal {}", process::current_pid(), sig);
-                process::exit_current(process::signaled(sig))
-            }
-            Next::Stop(sig) => stop_current(sig),
-            n => break n,
-        }
+        let n = next_signal(true);
+        if !act(&n) { break n; }
     };
     let Next::Handler(sig, a) = next else {
         // Nothing to run: rt_sigsuspend's temporary mask ends here.
@@ -257,7 +336,6 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         let old = p.sig.saved_mask.take().unwrap_or(p.sig.blocked);
         p.sig.blocked |= a.mask & !UNBLOCKABLE;
         if a.flags & SA_NODEFER == 0 { p.sig.blocked |= bit(sig); }
-        if a.flags & SA_RESETHAND != 0 { p.sig.actions[sig as usize - 1] = SigAction::default(); }
         old
     });
     let mut info = [0u64; 16];
@@ -324,12 +402,18 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, size: u64) -> Result<u6
     if act != 0 && (sig == SIGKILL || sig == SIGSTOP) { return Err(EINVAL); }
     let new: Option<SigAction> = if act != 0 { Some(syscall::read_user(act)?) } else { None };
     let old = process::with_current(|p| {
-        let slot = &mut p.sig.actions[sig as usize - 1];
+        let grp = p.sig.group.clone();
+        let mut g = grp.lock();
+        let slot = &mut g.actions[sig as usize - 1];
         let old = *slot;
         if let Some(n) = new {
             *slot = n;
-            // Setting a signal to be ignored discards it if pending (POSIX).
-            if n.handler == SIG_IGN || (n.handler == SIG_DFL && default_ignores(sig)) { p.sig.pending &= !bit(sig); }
+            // Setting a signal to be ignored discards it if pending (POSIX; only this
+            // thread's own pending set is looked at, plus the process's).
+            if n.handler == SIG_IGN || (n.handler == SIG_DFL && default_ignores(sig)) {
+                p.sig.pending &= !bit(sig);
+                g.pending &= !bit(sig);
+            }
         }
         old
     });
@@ -352,7 +436,7 @@ pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, size: u64) -> Result<
 
 pub fn sys_rt_sigpending(set: u64, size: u64) -> Result<u64, i64> {
     if size != 8 { return Err(EINVAL); }
-    let p = process::with_current(|p| p.sig.pending & p.sig.blocked);
+    let p = process::with_current(|p| (p.sig.pending | p.sig.group.lock().pending) & p.sig.blocked);
     syscall::write_user(set, p)?;
     Ok(0)
 }
@@ -377,8 +461,9 @@ pub fn sys_sigsuspend(mask: Option<u64>) -> Result<u64, i64> {
 pub fn set_alarm(value_us: u64, interval_us: u64) -> (u64, u64) {
     let now = crate::time::monotonic_ns();
     let old = process::with_current(|p| {
-        let old = p.sig.alarm;
-        p.sig.alarm = if value_us == 0 { None } else { Some((now + value_us * 1000, interval_us * 1000)) };
+        let mut g = p.sig.group.lock();
+        let old = g.alarm;
+        g.alarm = if value_us == 0 { None } else { Some((now + value_us * 1000, interval_us * 1000)) };
         old
     });
     if value_us != 0 { alarm_timer().mod_timer_earlier(now + value_us * 1000); }
@@ -390,7 +475,7 @@ pub fn set_alarm(value_us: u64, interval_us: u64) -> (u64, u64) {
 
 pub fn get_alarm() -> (u64, u64) {
     let now = crate::time::monotonic_ns();
-    match process::with_current(|p| p.sig.alarm) {
+    match process::with_current(|p| p.sig.group.lock().alarm) {
         Some((at, iv)) => (at.saturating_sub(now).div_ceil(1000), iv / 1000),
         None => (0, 0),
     }
@@ -420,13 +505,16 @@ fn fire_alarms() {
     let next = process::with_sched(|s| {
         let mut due = alloc::vec::Vec::new();
         let mut next = u64::MAX;
-        for p in s.procs.values_mut() {
-            if let Some((at, iv)) = p.sig.alarm {
+        // One alarm per process: look at each group once, through its leader (which
+        // stays in the table, maybe as a zombie, while any thread lives).
+        for p in s.procs.values_mut().filter(|p| p.pid == p.tgid) {
+            let mut g = p.sig.group.lock();
+            if let Some((at, iv)) = g.alarm {
                 if now >= at {
-                    p.sig.alarm = if iv > 0 { Some((now + iv, iv)) } else { None };
+                    g.alarm = if iv > 0 { Some((now + iv, iv)) } else { None };
                     due.push(p.pid);
                 }
-                if let Some((at, _)) = p.sig.alarm { next = next.min(at); }
+                if let Some((at, _)) = g.alarm { next = next.min(at); }
             }
         }
         for pid in due { s.send_signal(pid, SIGALRM); }

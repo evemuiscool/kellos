@@ -207,12 +207,12 @@ pub fn permission(_inode: &Inode, _mask: u32) -> Result<()> { Ok(()) }
 
 /// The root path of the current process (the global root for kernel threads).
 pub fn current_root() -> Path {
-    crate::process::with_current(|p| p.fs.as_ref().map(|f| f.root.clone())).unwrap_or_else(mount::root_path)
+    crate::process::with_current(|p| p.fs.as_ref().map(|f| f.lock().root.clone())).unwrap_or_else(mount::root_path)
 }
 
 /// The current working directory of the current process.
 pub fn current_cwd() -> Path {
-    crate::process::with_current(|p| p.fs.as_ref().map(|f| f.cwd.clone())).unwrap_or_else(mount::root_path)
+    crate::process::with_current(|p| p.fs.as_ref().map(|f| f.lock().cwd.clone())).unwrap_or_else(mount::root_path)
 }
 
 /// A process's filesystem context: its root and working directory (as paths, i.e.

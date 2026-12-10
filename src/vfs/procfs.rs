@@ -3,6 +3,9 @@
 //! files are generated when opened. Its dentries are never cached (names come and go
 //! with processes).
 //!
+//! /proc lists processes (thread group leaders); /proc/<pid>/task/<tid> lists their
+//! threads, and /proc/<tid> works for any thread too (unlisted, like Linux).
+//!
 //! /proc/<pid>/{fd/N, exe, cwd, root} are "magic links": following one jumps straight
 //! to the open file / program / directory (even if deleted or unreachable by name);
 //! readlink shows its path.
@@ -31,7 +34,7 @@ const STATIC: &[(&str, Gen)] = &[
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
 
-const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "root", "smaps", "stat", "statm", "status"];
+const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "root", "smaps", "stat", "statm", "status", "task"];
 
 #[derive(Clone, Copy)]
 enum Node {
@@ -42,6 +45,9 @@ enum Node {
     PidFile(Pid, usize),
     FdDir(Pid),
     Fd(Pid, usize),
+    TaskDir(Pid),
+    /// /proc/<pid>/task/<tid>: like a pid directory, without "task".
+    TidDir(Pid),
 }
 
 struct ProcOps(Node);
@@ -55,19 +61,22 @@ fn ino_of(n: Node) -> u64 {
         Node::PidFile(p, i) => p << 16 | (1 + i as u64),
         Node::FdDir(p) => p << 16 | 0x100,
         Node::Fd(p, fd) => p << 16 | (0x200 + fd as u64),
+        Node::TaskDir(p) => p << 16 | 0x101,
+        Node::TidDir(p) => p << 16 | 0x102,
     }
 }
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
-        Node::Root | Node::PidDir(_) | Node::FdDir(_) => S_IFDIR | 0o555,
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) => S_IFDIR | 0o555,
         Node::SelfLink | Node::Fd(..) => S_IFLNK | 0o777,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
+        Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
         Node::Static(_) | Node::PidFile(..) => S_IFREG | 0o444,
     };
     let t = match n {
-        Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) => process::proc_info(p)
+        Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p) => process::proc_info(p)
             .map(|i| Timespec::from_secs(crate::time::boot_unix() as i64 + (i.start_tick / 100) as i64))
             .unwrap_or_else(Timespec::now),
         _ => Timespec::from_secs(crate::time::boot_unix() as i64),
@@ -76,7 +85,8 @@ fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     Inode::new(sb, ino_of(n), meta, Box::new(ProcOps(n)), None)
 }
 
-fn alive(pid: Pid) -> bool { process::proc_info(pid).is_some_and(|p| p.state != 'Z') }
+/// A live thread, or a leader whose process still has live threads.
+fn alive(pid: Pid) -> bool { process::proc_info(pid).is_some_and(|p| p.state != 'Z' || p.threads > 0) }
 
 /// A file generated when opened, by a closure.
 struct GenFile(Box<dyn Fn() -> Result<Vec<u8>> + Send + Sync>);
@@ -102,10 +112,18 @@ impl InodeOps for ProcOps {
                 else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
                 else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
             }
-            Node::PidDir(p) => {
+            Node::PidDir(p) | Node::TidDir(p) => {
                 if !alive(p) { return Err(ENOENT); }
-                PID_FILES.iter().position(|f| *f == name).map(|i| if PID_FILES[i] == "fd" { Node::FdDir(p) } else { Node::PidFile(p, i) })
+                let tid_dir = matches!(self.0, Node::TidDir(_));
+                PID_FILES.iter().position(|f| *f == name && !(tid_dir && *f == "task")).map(|i| match PID_FILES[i] {
+                    "fd" => Node::FdDir(p),
+                    "task" => Node::TaskDir(p),
+                    _ => Node::PidFile(p, i),
+                })
             }
+            Node::TaskDir(p) => name.parse::<Pid>().ok()
+                .filter(|&t| process::proc_info(t).is_some_and(|i| i.tgid == p && i.state != 'Z'))
+                .map(Node::TidDir),
             Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
             _ => return Err(ENOTDIR),
         };
@@ -122,17 +140,26 @@ impl InodeOps for ProcOps {
                 entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
                 for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
                 for p in process::procs_info() {
-                    if p.pid != 0 && p.state != 'Z' { entries.push((1000 + p.pid, format!("{}", p.pid), ino_of(Node::PidDir(p.pid)), 4)); }
+                    if p.pid != 0 && p.pid == p.tgid && (p.state != 'Z' || p.threads > 0) {
+                        entries.push((1000 + p.pid, format!("{}", p.pid), ino_of(Node::PidDir(p.pid)), 4));
+                    }
                 }
             }
-            Node::PidDir(p) => {
+            Node::PidDir(p) | Node::TidDir(p) => {
                 for (i, n) in PID_FILES.iter().enumerate() {
-                    let t = match *n { "fd" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
-                    entries.push((2 + i as u64, String::from(*n), ino_of(Node::PidFile(p, i)), t));
+                    if *n == "task" && matches!(self.0, Node::TidDir(_)) { continue; }
+                    let t = match *n { "fd" | "task" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
+                    let node = match *n { "fd" => Node::FdDir(p), "task" => Node::TaskDir(p), _ => Node::PidFile(p, i) };
+                    entries.push((2 + i as u64, String::from(*n), ino_of(node), t));
                 }
             }
             Node::FdDir(p) => {
                 for fd in process::fd_list(p) { entries.push((1000 + fd as u64, format!("{}", fd), ino_of(Node::Fd(p, fd)), 10)); }
+            }
+            Node::TaskDir(p) => {
+                for t in process::procs_info() {
+                    if t.tgid == p && t.state != 'Z' { entries.push((1000 + t.pid, format!("{}", t.pid), ino_of(Node::TidDir(t.pid)), 4)); }
+                }
             }
             _ => return Err(ENOTDIR),
         }
@@ -145,7 +172,7 @@ impl InodeOps for ProcOps {
 
     fn get_link(&self, _inode: &InodeRef) -> Result<Link> {
         match self.0 {
-            Node::SelfLink => Ok(Link::Path(format!("{}", process::current_pid()))),
+            Node::SelfLink => Ok(Link::Path(format!("{}", process::with_current(|p| p.tgid)))),
             Node::Fd(p, fd) => Ok(Link::Jump(process::fd_file(p, fd).ok_or(ENOENT)?.path.clone())),
             Node::PidFile(p, i) => match PID_FILES[i] {
                 "exe" => process::exe_path(p).map(Link::Jump).ok_or(ENOENT),
@@ -191,15 +218,15 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
         "statm" => format!("{} {} 0 0 0 0 0\n", p.vm_kb / 4, p.mem_kb / 4).into_bytes(),
         // Linux reports times in USER_HZ (100) units; our tick is ~100 Hz too.
         "stat" => format!(
-            "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0\n",
+            "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0\n",
             p.pid, p.name, p.state, p.ppid, p.pgid, p.pgid, crate::tty::foreground(),
             if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
-            p.cpu_ticks, p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
+            p.cpu_ticks, p.threads.max(1), p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
         ).into_bytes(),
         "status" => format!(
-            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\nKthread:\t{}\n",
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nKthread:\t{}\n",
             p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
-            p.pid, p.pid, p.ppid, p.vm_kb, p.mem_kb, p.kernel_thread as u8,
+            p.tgid, p.pid, p.ppid, p.vm_kb, p.mem_kb, p.threads.max(1), p.kernel_thread as u8,
         ).into_bytes(),
         _ => return Err(ENOENT),
     })

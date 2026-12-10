@@ -1,22 +1,31 @@
-//! futex(2): FUTEX_WAIT / FUTEX_WAKE and their BITSET forms, with timeouts.
+//! futex(2): FUTEX_WAIT / FUTEX_WAKE and their BITSET forms, with timeouts;
+//! FUTEX_REQUEUE / FUTEX_CMP_REQUEUE and FUTEX_WAKE_OP (condition variables, older
+//! glibc). Priority-inheritance futexes are not supported (ENOSYS).
 //!
 //! Waiters are kept per key in one table. A private futex (FUTEX_PRIVATE_FLAG) is keyed
 //! by (address space, virtual address); a shared one by the physical address of the
 //! word, so processes sharing the page (e.g. after fork, before copy-on-write splits it)
-//! meet on the same key.
+//! meet on the same key. Threads share an address space, so they meet on either.
 //!
 //! No lost wakeups: FUTEX_WAIT compares the word and queues the waiter under the table
 //! lock, and FUTEX_WAKE takes the same lock, so a waker that changed the word first
 //! either sees the waiter or the waiter sees the new value (EAGAIN).
+//!
+//! Also here: robust futex lists (set_robust_list), walked when a thread exits so
+//! waiters on mutexes it held see FUTEX_OWNER_DIED.
 use crate::process::{self, Pid};
 use crate::sync::{SpinLock, WaitQueue};
 use crate::syscall::errno::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
+pub const FUTEX_REQUEUE: u64 = 3;
+pub const FUTEX_CMP_REQUEUE: u64 = 4;
+pub const FUTEX_WAKE_OP: u64 = 5;
 pub const FUTEX_WAIT_BITSET: u64 = 9;
 pub const FUTEX_WAKE_BITSET: u64 = 10;
 pub const FUTEX_PRIVATE_FLAG: u64 = 128;
@@ -35,6 +44,8 @@ struct Waiter {
     pid: Pid,
     bitset: u32,
     woken: AtomicBool,
+    /// The key it is queued under (requeue moves it). Only changed under TABLE.
+    key: SpinLock<Key>,
     wq: WaitQueue,
 }
 
@@ -57,7 +68,7 @@ fn key(uaddr: u64, private: bool) -> Result<Key, i64> {
 }
 
 /// futex(uaddr, op, val, timeout, uaddr2, val3)
-pub fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, val3: u64) -> Result<u64, i64> {
+pub fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> Result<u64, i64> {
     let private = op & FUTEX_PRIVATE_FLAG != 0;
     match op & 127 {
         FUTEX_WAIT => {
@@ -88,13 +99,17 @@ pub fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, val3
             if val3 as u32 == 0 { return Err(EINVAL); }
             wake(uaddr, private, val as u32, val3 as u32)
         }
+        // The timeout argument carries the number to requeue.
+        FUTEX_REQUEUE => requeue(uaddr, uaddr2, private, val as u32, timeout as u32, None),
+        FUTEX_CMP_REQUEUE => requeue(uaddr, uaddr2, private, val as u32, timeout as u32, Some(val3 as u32)),
+        FUTEX_WAKE_OP => wake_op(uaddr, uaddr2, private, val as u32, timeout as u32, val3 as u32),
         _ => Err(ENOSYS),
     }
 }
 
 fn wait(uaddr: u64, private: bool, val: u32, bitset: u32, deadline: Option<u64>) -> Result<u64, i64> {
     let k = key(uaddr, private)?;
-    let w = Arc::new(Waiter { pid: process::current_pid(), bitset, woken: AtomicBool::new(false), wq: WaitQueue::new() });
+    let w = Arc::new(Waiter { pid: process::current_pid(), bitset, woken: AtomicBool::new(false), key: SpinLock::new(k), wq: WaitQueue::new() });
     {
         let mut t = TABLE.lock();
         // The word can't change under us in a way that matters: a waker must take TABLE.
@@ -106,8 +121,10 @@ fn wait(uaddr: u64, private: bool, val: u32, bitset: u32, deadline: Option<u64>)
     let intr = if deadline.is_none() { ERESTARTSYS } else { EINTR };
     let r = process::wait_interruptible(&[&w.wq], deadline, intr, || w.woken.load(Ordering::Acquire));
     if w.woken.load(Ordering::Acquire) { return Ok(0); } // woken, even if a signal or the timeout also came
-    // Timed out or interrupted: leave the queue (unless a waker just took us off).
+    // Timed out or interrupted: leave the queue (unless a waker just took us off). A
+    // requeue may have moved us to another key.
     let mut t = TABLE.lock();
+    let k = *w.key.lock();
     if let Some(q) = t.get_mut(&k) {
         q.retain(|x| !Arc::ptr_eq(x, &w));
         if q.is_empty() { t.remove(&k); }
@@ -123,21 +140,162 @@ fn wait(uaddr: u64, private: bool, val: u32, bitset: u32, deadline: Option<u64>)
 
 fn wake(uaddr: u64, private: bool, n: u32, bitset: u32) -> Result<u64, i64> {
     let k = key(uaddr, private)?;
-    let mut woken = alloc::vec::Vec::new();
+    let mut woken = Vec::new();
     {
         let mut t = TABLE.lock();
-        if let Some(q) = t.get_mut(&k) {
-            let mut i = 0;
-            while i < q.len() && woken.len() < n as usize {
-                if q[i].bitset & bitset != 0 {
-                    let w = q.remove(i).unwrap();
-                    w.woken.store(true, Ordering::Release);
-                    woken.push(w);
-                } else { i += 1; }
+        take_waiters(&mut t, k, n, bitset, &mut woken);
+    }
+    let count = woken.len() as u64;
+    wake_list(woken);
+    Ok(count)
+}
+
+/// Take up to `n` waiters on `k` whose bitset matches, marking them woken.
+fn take_waiters(t: &mut BTreeMap<Key, VecDeque<Arc<Waiter>>>, k: Key, n: u32, bitset: u32, out: &mut Vec<Arc<Waiter>>) {
+    let Some(q) = t.get_mut(&k) else { return };
+    let mut taken = 0;
+    let mut i = 0;
+    while i < q.len() && taken < n {
+        if q[i].bitset & bitset != 0 {
+            let w = q.remove(i).unwrap();
+            w.woken.store(true, Ordering::Release);
+            out.push(w);
+            taken += 1;
+        } else { i += 1; }
+    }
+    if q.is_empty() { t.remove(&k); }
+}
+
+/// Wake waiters taken off the table (after dropping it: waking takes the scheduler).
+fn wake_list(woken: Vec<Arc<Waiter>>) {
+    for w in &woken { w.wq.wake_all(); let _ = w.pid; }
+}
+
+/// FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake `n` waiters on `uaddr`, move up to `n2` of
+/// the rest to `uaddr2`. CMP: only if `*uaddr` is still `cmp` (else EAGAIN).
+fn requeue(uaddr: u64, uaddr2: u64, private: bool, n: u32, n2: u32, cmp: Option<u32>) -> Result<u64, i64> {
+    let k1 = key(uaddr, private)?;
+    let k2 = key(uaddr2, private)?;
+    let mut woken = Vec::new();
+    let mut moved = 0u64;
+    {
+        let mut t = TABLE.lock();
+        if let Some(c) = cmp {
+            // Checked (made present) by `key` just above.
+            let cur = unsafe { core::ptr::read_volatile(uaddr as *const u32) };
+            if cur != c { return Err(EAGAIN); }
+        }
+        take_waiters(&mut t, k1, n, BITSET_MATCH_ANY, &mut woken);
+        if k1 != k2 {
+            let mut movers = Vec::new();
+            if let Some(q) = t.get_mut(&k1) {
+                while moved < n2 as u64 {
+                    let Some(w) = q.pop_front() else { break };
+                    *w.key.lock() = k2;
+                    movers.push(w);
+                    moved += 1;
+                }
+                if q.is_empty() { t.remove(&k1); }
             }
-            if q.is_empty() { t.remove(&k); }
+            if !movers.is_empty() { t.entry(k2).or_default().extend(movers); }
         }
     }
-    for w in &woken { w.wq.wake_all(); let _ = w.pid; }
-    Ok(woken.len() as u64)
+    let count = woken.len() as u64;
+    wake_list(woken);
+    // CMP_REQUEUE returns woken + requeued; REQUEUE just the woken.
+    Ok(if cmp.is_some() { count + moved } else { count })
+}
+
+/// FUTEX_WAKE_OP: atomically `old = *uaddr2; *uaddr2 = old OP arg`, wake `n` on uaddr,
+/// and if `old CMP cmparg` also `n2` on uaddr2.
+fn wake_op(uaddr: u64, uaddr2: u64, private: bool, n: u32, n2: u32, encoded: u32) -> Result<u64, i64> {
+    let k1 = key(uaddr, private)?;
+    crate::syscall::check_user(uaddr2, 4, true)?;
+    let k2 = key(uaddr2, private)?;
+    let op = (encoded >> 28) & 7;
+    let shift = encoded & (8 << 28) != 0;
+    let cmp = (encoded >> 24) & 15;
+    let mut oparg = (encoded >> 12) & 0xfff;
+    let cmparg = encoded & 0xfff;
+    // Sign-extend the 12-bit arguments.
+    if oparg & 0x800 != 0 { oparg |= !0xfff; }
+    let cmparg = if cmparg & 0x800 != 0 { cmparg | !0xfff } else { cmparg } as i32;
+    if shift { if oparg > 31 { return Err(EINVAL); } oparg = 1 << oparg; }
+    let mut woken = Vec::new();
+    {
+        let mut t = TABLE.lock();
+        let word = unsafe { &*(uaddr2 as *const AtomicU32) };
+        let old = match op {
+            0 => word.swap(oparg, Ordering::SeqCst),          // SET
+            1 => word.fetch_add(oparg, Ordering::SeqCst),     // ADD
+            2 => word.fetch_or(oparg, Ordering::SeqCst),      // OR
+            3 => word.fetch_and(!oparg, Ordering::SeqCst),    // ANDN
+            4 => word.fetch_xor(oparg, Ordering::SeqCst),     // XOR
+            _ => return Err(ENOSYS),
+        } as i32;
+        let hit = match cmp {
+            0 => old == cmparg, 1 => old != cmparg, 2 => old < cmparg,
+            3 => old <= cmparg, 4 => old > cmparg, 5 => old >= cmparg,
+            _ => return Err(ENOSYS),
+        };
+        take_waiters(&mut t, k1, n, BITSET_MATCH_ANY, &mut woken);
+        if hit { take_waiters(&mut t, k2, n2, BITSET_MATCH_ANY, &mut woken); }
+    }
+    let count = woken.len() as u64;
+    wake_list(woken);
+    Ok(count)
+}
+
+/// Wake up to `n` waiters on the current process's word `uaddr`, whether they wait on
+/// it as a private or a shared futex (the kernel's own wakes: thread exit for
+/// pthread_join, robust futexes).
+pub fn wake_any(uaddr: u64, n: u32) {
+    let mut woken = Vec::new();
+    let keys = [key(uaddr, true), key(uaddr, false)];
+    {
+        let mut t = TABLE.lock();
+        for k in keys.into_iter().flatten() {
+            let left = n - woken.len() as u32;
+            take_waiters(&mut t, k, left, BITSET_MATCH_ANY, &mut woken);
+        }
+    }
+    wake_list(woken);
+}
+
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+/// Entries walked at most (Linux's ROBUST_LIST_LIMIT): the list is user memory.
+const ROBUST_LIST_LIMIT: usize = 2048;
+
+/// A thread holding robust mutexes exits (or execs): mark each one it owns
+/// FUTEX_OWNER_DIED and wake a waiter. `head` is its `struct robust_list_head
+/// { next, futex_offset, list_op_pending }`; entries' low bit flags PI mutexes.
+pub fn exit_robust_list(head: u64, tid: u32) {
+    use crate::syscall::read_user;
+    let Ok([first, offset, pending]) = read_user::<[u64; 3]>(head) else { return };
+    let mut entry = first & !1;
+    let pending = pending & !1;
+    for _ in 0..ROBUST_LIST_LIMIT {
+        if entry == head || entry == 0 { break; }
+        let Ok(next) = read_user::<u64>(entry) else { break };
+        if entry != pending { futex_died(entry.wrapping_add(offset), tid); }
+        entry = next & !1;
+    }
+    if pending != 0 { futex_died(pending.wrapping_add(offset), tid); }
+}
+
+fn futex_died(uaddr: u64, tid: u32) {
+    if uaddr % 4 != 0 || crate::syscall::check_user(uaddr, 4, true).is_err() { return; }
+    let word = unsafe { &*(uaddr as *const AtomicU32) };
+    let mut v = word.load(Ordering::SeqCst);
+    loop {
+        if v & FUTEX_TID_MASK != tid { return; }
+        let new = (v & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        match word.compare_exchange(v, new, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(cur) => v = cur,
+        }
+    }
+    if v & FUTEX_WAITERS != 0 { wake_any(uaddr, 1); }
 }

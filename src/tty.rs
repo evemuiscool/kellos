@@ -166,7 +166,7 @@ pub fn interrupt(b: u8) -> bool {
 fn background_check(sig: u8) -> Result<(), i64> {
     let fg = foreground();
     let (pgid, disposition_ok) = process::with_current(|p| {
-        let a = p.sig.actions[sig as usize - 1];
+        let a = p.sig.action(sig);
         (p.pgid, a.handler != crate::signal::SIG_IGN && p.sig.blocked & crate::signal::bit(sig) == 0)
     });
     if fg == 0 || pgid == 0 || pgid == fg { return Ok(()); }
