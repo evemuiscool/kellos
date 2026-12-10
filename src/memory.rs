@@ -390,8 +390,11 @@ pub fn phys_offset() -> u64 { PHYS_OFFSET.load(Ordering::Relaxed) }
 pub fn phys_range_mapped(addr: u64, len: u64) -> bool {
     with(|m| {
         let mapper = unsafe { mapper_for(m.kernel_l4, m.phys_offset) };
+        // addr comes from firmware tables: a range past the end of the address space
+        // is simply not mapped.
+        let Some(end) = addr.checked_add(len.max(1) - 1) else { return false };
         let first = addr & !0xFFF;
-        let last = (addr + len.max(1) - 1) & !0xFFF;
+        let last = end & !0xFFF;
         (first..=last).step_by(4096).all(|p| mapper.translate_addr(m.phys_offset + p).is_some())
     })
 }

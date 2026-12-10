@@ -169,6 +169,7 @@ fn sdt(addr: u64) -> Result<&'static [u8], &'static str> {
 }
 
 fn parse_madt(t: &[u8]) -> Madt {
+    if t.len() < 44 { return Madt::default(); } // no room for the LAPIC address and flags
     let mut m = Madt { lapic_address: u32_at(t, 36) as u64, flags: u32_at(t, 40), ..Default::default() };
     let mut o = 44;
     while o + 2 <= t.len() {

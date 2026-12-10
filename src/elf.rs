@@ -31,13 +31,13 @@ pub struct Elf {
 }
 
 fn u16_at(d: &[u8], o: usize) -> Result<u16, &'static str> {
-    d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or("truncated ELF")
+    d.get(o..o.checked_add(2).ok_or("truncated ELF")?).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or("truncated ELF")
 }
 fn u32_at(d: &[u8], o: usize) -> Result<u32, &'static str> {
-    d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("truncated ELF")
+    d.get(o..o.checked_add(4).ok_or("truncated ELF")?).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("truncated ELF")
 }
 fn u64_at(d: &[u8], o: usize) -> Result<u64, &'static str> {
-    d.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or("truncated ELF")
+    d.get(o..o.checked_add(8).ok_or("truncated ELF")?).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or("truncated ELF")
 }
 
 /// Parse a whole ELF image.
@@ -69,6 +69,10 @@ pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
     let phnum = u16_at(d, 0x38)?;
     if phentsize != 56 { return Err("unexpected program header size"); }
 
+    // The whole table must be in `d`: then every offset below is in range (a huge
+    // e_phoff from the file must not overflow the arithmetic).
+    let table_end = phoff.checked_add(phnum as u64 * 56).ok_or("truncated ELF")?;
+    if table_end > d.len() as u64 { return Err("truncated ELF"); }
     let mut headers = Vec::new();
     for i in 0..phnum as usize {
         let o = phoff as usize + i * 56;
@@ -114,7 +118,7 @@ impl Elf {
     pub fn phdr_vaddr(&self) -> Option<u64> {
         if let Some(h) = self.headers.iter().find(|h| h.kind == PT_PHDR) { return Some(h.vaddr); }
         self.loads()
-            .find(|h| h.offset <= self.phoff && self.phoff < h.offset + h.filesz)
-            .map(|h| h.vaddr + (self.phoff - h.offset))
+            .find(|h| h.offset <= self.phoff && h.offset.checked_add(h.filesz).is_some_and(|end| self.phoff < end))
+            .and_then(|h| h.vaddr.checked_add(self.phoff - h.offset))
     }
 }

@@ -1,8 +1,9 @@
+
 [package]
 name = "rust-os-fuzz"
-version = "0.0.0"
-publish = false
+version = "0.1.0"
 edition = "2021"
+publish = false
 
 [package.metadata]
 cargo-fuzz = true
@@ -10,12 +11,12 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.rust-os]
-path = ".."
-
 [[bin]]
-name = "fuzz_target_1"
-path = "fuzz_targets/fuzz_target_1.rs"
+name = "elf"
+path = "fuzz_targets/elf.rs"
 test = false
 doc = false
 bench = false
+
+[workspace]
+members = ["."]

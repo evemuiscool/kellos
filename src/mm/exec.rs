@@ -222,7 +222,7 @@ fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: 
     words.extend(&envp_ptrs);
     words.push(0);
     words.extend([
-        3, e.phdr_vaddr().map_or(0, |a| a + main.bias), // AT_PHDR
+        3, e.phdr_vaddr().and_then(|a| a.checked_add(main.bias)).unwrap_or(0), // AT_PHDR
         4, e.phentsize as u64,          // AT_PHENT
         5, e.phnum as u64,              // AT_PHNUM
         6, 4096,                        // AT_PAGESZ
