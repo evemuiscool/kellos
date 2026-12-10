@@ -155,7 +155,7 @@ fn z_no_frames_or_address_spaces_leak() {
     let mms = mm::mm_count();
     for _ in 0..3 {
         for args in [&["anon"][..], &["private", "/tmp"], &["shared", "/tmp"], &["sigbus", "/tmp"], &["mprotect"], &["split"],
-                     &["zero"], &["mremap"], &["madvise"], &["stack"], &["highva"]] {
+                     &["zero"], &["mremap"], &["madvise"], &["stack"], &["highva"], &["memfd"]] {
             mmaptest(args);
         }
     }
@@ -168,3 +168,6 @@ fn z_no_frames_or_address_spaces_leak() {
 
 #[test_case]
 fn user_space_spans_128_tib() { mmaptest(&["highva"]); }
+
+#[test_case]
+fn memfd_create_shared_file() { mmaptest(&["memfd"]); }

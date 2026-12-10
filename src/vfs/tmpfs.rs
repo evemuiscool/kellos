@@ -351,5 +351,25 @@ pub fn add_node(dir: &InodeRef, name: &str, mode: u32, rdev: u64) -> InodeRef {
     add_child(dir, name, mode, rdev, Node::Special).expect("tmpfs add_node")
 }
 
+/// memfd_create(2): a regular tmpfs file in no directory, on a kernel-internal tmpfs
+/// (Linux's shm_mnt). Its dentry is named "memfd:<name>" (readlink /proc/self/fd/N
+/// shows "/memfd:<name> (deleted)" on Linux; here "/memfd:<name>"). Sealing is not
+/// supported (F_ADD_SEALS fails with EINVAL).
+pub fn new_memfd(name: &str) -> super::FileRef {
+    static MNT: spin::Once<Arc<super::mount::Mount>> = spin::Once::new();
+    let m = MNT.call_once(|| {
+        let (sb, root) = new_instance("memfd", 0, 0o1777);
+        super::mount::kern_mount(sb, root)
+    });
+    let root = m.root.inode().expect("memfd root");
+    let inode = new_inode(&m.sb, &ops_of(&root).fs, S_IFREG | 0o777, 0, Node::File(Arc::new(SpinLockNoIrq::new(None))), root.ino);
+    inode.meta.lock().nlink = 0;
+    let mut dname = String::from("memfd:");
+    dname.push_str(name);
+    let d = super::dentry::Dentry::new_anon(&m.sb, Some(m.root.clone()), &dname, inode);
+    let path = super::mount::Path { mnt: m.clone(), dentry: d };
+    File::new(path, super::O_RDWR, Arc::new(TmpFile))
+}
+
 /// Is `i` a tmpfs inode?
 pub fn is_tmpfs(i: &Inode) -> bool { i.ops.as_any().is::<TmpOps>() }

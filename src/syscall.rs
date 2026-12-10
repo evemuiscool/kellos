@@ -131,6 +131,7 @@ pub mod nr {
     pub const PIPE2: u64 = 293;
     pub const EVENTFD: u64 = 284;
     pub const EVENTFD2: u64 = 290;
+    pub const MEMFD_CREATE: u64 = 319;
     pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
     pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
     pub const SOCKET: u64 = 41;

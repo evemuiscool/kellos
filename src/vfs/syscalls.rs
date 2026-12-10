@@ -197,6 +197,7 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::PIPE2 => sys_pipe2(a0, a1),
         nr::EVENTFD => sys_eventfd2(a0, 0),
         nr::EVENTFD2 => sys_eventfd2(a0, a1),
+        nr::MEMFD_CREATE => sys_memfd_create(a0, a1),
         nr::IOCTL => sys_ioctl(a0, a1, a2),
         nr::FLOCK => get_file(a0).map(|_| 0), // advisory locks: accepted, not enforced
         nr::SENDFILE => sys_sendfile(a0, a1, a2, a3),
@@ -662,6 +663,17 @@ fn sys_eventfd2(initval: u64, flags: u64) -> SysResult {
     let flags = flags as u32;
     if flags & !(O_CLOEXEC | O_NONBLOCK | super::eventfd::EFD_SEMAPHORE) != 0 { return Err(EINVAL); }
     install_fd(super::eventfd::new_eventfd(initval as u32, flags), flags & O_CLOEXEC != 0, 0)
+}
+
+fn sys_memfd_create(name: u64, flags: u64) -> SysResult {
+    const MFD_CLOEXEC: u64 = 1; const MFD_ALLOW_SEALING: u64 = 2; const MFD_HUGETLB: u64 = 4;
+    const MFD_NOEXEC_SEAL: u64 = 8; const MFD_EXEC: u64 = 0x10;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 { return Err(EINVAL); }
+    if flags & MFD_HUGETLB != 0 { return Err(EINVAL); }
+    // Linux: the name is at most 249 bytes (NAME_MAX minus "memfd:").
+    let name = read_cstr(name, 250).map_err(|e| if e == ENAMETOOLONG { EINVAL } else { e })?;
+    if name.len() > 249 { return Err(EINVAL); }
+    install_fd(super::tmpfs::new_memfd(&name), flags & MFD_CLOEXEC != 0, 0)
 }
 
 // ---------------- poll / select ----------------
