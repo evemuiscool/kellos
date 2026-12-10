@@ -328,6 +328,8 @@ void up(struct semaphore *s);
 struct rw_semaphore { spinlock_t lock; long count; unsigned int writers_waiting; wait_queue_head_t wq; };
 static inline void init_rwsem(struct rw_semaphore *s) { spin_lock_init(&s->lock); s->count = 0; s->writers_waiting = 0; init_waitqueue_head(&s->wq); }
 void rwsem_destroy(struct rw_semaphore *s);
+/* Turn a held write lock into a read lock without letting another writer in. */
+void downgrade_write(struct rw_semaphore *s);
 void down_read(struct rw_semaphore *s);
 int down_read_trylock(struct rw_semaphore *s);
 void up_read(struct rw_semaphore *s);
@@ -418,17 +420,23 @@ void rk_init_delayed_work(struct delayed_work *w, void (*fn)(struct work_struct 
 #define INIT_DELAYED_WORK(w, fn) rk_init_delayed_work(w, fn)
 bool schedule_delayed_work_ms(struct delayed_work *w, unsigned int delay_ms);
 bool cancel_delayed_work_sync(struct delayed_work *w);
+/* Stop it without waiting for a run in progress (doesn't sleep). */
+bool cancel_delayed_work(struct delayed_work *w);
 void destroy_delayed_work(struct delayed_work *w);
 
 /* ---------------- kernel threads and CPUs ---------------- */
 
-struct task_struct; /* opaque */
+/* A task's C view (src/kc/mm.rs): opaque here; nvidia-uvm's uvm-os.h shows its
+ * Linux-like fields. The thread a kthread_* call returns is the same object as
+ * `current` in it. */
+struct task_struct;
 struct task_struct *rk_kthread_create(int (*fn)(void *), void *data, const char *name, int cpu);
 /* Started at once. ERR_PTR on failure. `cpu` < 0: any CPU. */
 struct task_struct *kthread_run(int (*fn)(void *), void *data, const char *namefmt, ...) __printf(3, 4);
 struct task_struct *kthread_run_on_cpu(int (*fn)(void *), void *data, int cpu, const char *namefmt, ...) __printf(4, 5);
 bool kthread_should_stop(void);
-/* Ask it to stop, wake it, wait for it to exit; returns fn's result. Frees the task. */
+/* Ask it to stop, wake it, wait for it to exit; returns fn's result. The task pointer
+ * is invalid afterwards. */
 int kthread_stop(struct task_struct *t);
 void wake_up_process(struct task_struct *t);
 pid_t task_pid_nr(struct task_struct *t);

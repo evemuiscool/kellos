@@ -256,11 +256,11 @@ static __poll_t edu_poll(struct file *f, poll_table *pt) {
 /* EDU_MMAP_FAULT: page 0 is uc_page (RAM made uncached, as GPU drivers do with
  * memory the device reads without snooping), page 1 BAR0's first page. Both live as
  * long as the device, so the mapping needs no reference to them. */
-static int edu_vm_fault(struct vm_area_struct *vma, unsigned long pgoff, bool write, unsigned long *pfn) {
-    struct edu *e = vma->vm_private_data;
+static vm_fault_t edu_vm_fault(struct vm_fault *vmf) {
+    struct edu *e = vmf->vma->vm_private_data;
     atomic64_inc(&e->vm_faults);
-    if (pgoff == 0) *pfn = e->uc_page >> PAGE_SHIFT;
-    else if (pgoff == 1) *pfn = pci_resource_start(e->pdev, 0) >> PAGE_SHIFT;
+    if (vmf->pgoff == 0) vmf->pfn = e->uc_page >> PAGE_SHIFT;
+    else if (vmf->pgoff == 1) vmf->pfn = pci_resource_start(e->pdev, 0) >> PAGE_SHIFT;
     else return RK_FAULT_SIGBUS;
     return RK_FAULT_PFN;
 }

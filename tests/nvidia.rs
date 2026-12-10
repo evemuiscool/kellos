@@ -212,6 +212,37 @@ fn modeset_repeated_opens_do_not_leak() {
     serial_println!("(skipped: built without nv-modeset-kernel.o)");
 }
 
+/// nvidia-uvm (RUSTOS_NVIDIA_UVM=1), compiled from NVIDIA's source against
+/// csrc/nvidia-uvm: user/c/uvmtest.c through /dev/nvidia-uvm: UVM_INITIALIZE and
+/// managed memory, whose pages UVM's CPU fault handler supplies (vm_insert_page),
+/// split by munmap, write-protected by mprotect. No GPU needed.
+#[test_case]
+fn uvm_managed_memory() {
+    #[cfg(rustos_nvidia_uvm)]
+    {
+        let (st, out) = nv::run(&["/usr/bin/uvmtest"]);
+        serial_println!("{}", out.trim_end());
+        assert_eq!(st, process::exited(0), "uvmtest:\n{}\nlog:\n{}", out, nv::log());
+        assert!(out.contains("uvmtest: ok"), "{}", out);
+    }
+    #[cfg(not(rustos_nvidia_uvm))]
+    serial_println!("(skipped: built without RUSTOS_NVIDIA_UVM=1)");
+}
+
+#[test_case]
+fn uvm_repeated_runs_do_not_leak() {
+    #[cfg(rustos_nvidia_uvm)]
+    {
+        assert_eq!(nv::run(&["/usr/bin/uvmtest"]).0, process::exited(0));
+        let frames = rust_os::frame::free_frames();
+        for _ in 0..5 { assert_eq!(nv::run(&["/usr/bin/uvmtest"]).0, process::exited(0)); }
+        let after = rust_os::frame::free_frames();
+        assert!(after + 64 >= frames, "5 runs of uvmtest leaked {} frames", frames.saturating_sub(after));
+    }
+    #[cfg(not(rustos_nvidia_uvm))]
+    serial_println!("(skipped: built without RUSTOS_NVIDIA_UVM=1)");
+}
+
 /// NVIDIA's closed nvidia-smi (glibc, NVML) against our driver. No GPU in QEMU.
 #[test_case]
 fn nvidia_smi_runs() {

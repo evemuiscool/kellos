@@ -89,11 +89,16 @@ naturally. Where Linux uses jiffies, the names say the unit: `mod_timer_ns`,
   with `pgprot_noncached`/`pgprot_writecombine`, `poll_wait`, `_IOWR` & co.
   `fget(fd)`/`fput` turn an fd the caller passed in an ioctl into the `struct file`
   of a C character device (NULL for any other kind of file).
-- **Mappings with a fault hook**: mmap may set `vma->vm_ops` (`open`/`close`/`fault`)
-  instead of mapping up front: `fault` returns a frame number per page (or
-  `RK_FAULT_RETRY`), with the cache type from `vm_page_prot`; `open`/`close` run for
-  each fork copy, split piece and unmap. `rk_unmap_vmas` unmaps a driver's pages in
-  every process (Linux's `unmap_mapping_range`: revocation).
+- **Mappings with a fault hook**: mmap runs as on Linux, with `vm_start` known and
+  the mmap lock held, and may set `vma->vm_ops` (`open`/`close`/`fault`/
+  `page_mkwrite`) instead of mapping up front: `fault(struct vm_fault *)` sets
+  `vmf->pfn` and returns `RK_FAULT_PFN`, or maps pages itself (`vm_insert_page`, with
+  write access from `vm_page_prot`) and returns `RK_FAULT_NOPAGE`. The
+  `vm_area_struct` is one object per VMA for its lifetime (`vm_file`, `vm_mm`); `open`
+  runs for each fork copy and split piece (as Linux's `__split_vma`: before the
+  original shrinks), `close` for each that goes. `rk_unmap_vmas` and
+  `unmap_mapping_range` (by the file's `f_mapping`) unmap a driver's pages in every
+  process without taking any mmap lock (revocation).
 - **User pages**: `rk_pin_user_pages`/`rk_unpin_user_page` (Linux's
   `pin_user_pages(FOLL_LONGTERM)`: pinned frames outlive the process's mapping),
   `rk_follow_pfn` (the frame behind a device mapping), `rk_is_ram`.

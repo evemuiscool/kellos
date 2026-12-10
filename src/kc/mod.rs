@@ -23,6 +23,7 @@ pub mod chrdev;
 pub mod firmware;
 pub mod mem;
 pub mod pci;
+pub mod mm;
 pub mod sync;
 
 /// The canary `-fstack-protector-strong -mstack-protector-guard=global` checks.
@@ -42,11 +43,11 @@ struct Initcall { f: extern "C" fn() -> c_int, name: *const c_char, level: c_lon
 extern "C" {
     static __start_kc_initcalls: Initcall;
     static __stop_kc_initcalls: Initcall;
-    static rk_c_layout: [u32; 35];
+    static rk_c_layout: [u32; 41];
 }
 
 /// Sizes and offsets the C headers must agree with (same order as `rk_c_layout`).
-fn rust_layout() -> [u32; 35] {
+fn rust_layout() -> [u32; 41] {
     use core::mem::{offset_of, size_of};
     use chrdev::{CFile, CFileOps, CVma, PollTable};
     use pci::{CDevice, CPciDev, CPciDeviceId, CPciDriver};
@@ -65,7 +66,11 @@ fn rust_layout() -> [u32; 35] {
         s(offset_of!(CPciDev, driver)), s(offset_of!(CPciDev, rk)),
         s(size_of::<CPciDeviceId>()), s(size_of::<CPciDriver>()), s(offset_of!(CPciDriver, rk)),
         s(size_of::<CFile>()), s(offset_of!(CFile, rk)),
-        s(size_of::<CVma>()), s(offset_of!(CVma, vm_page_prot)), s(offset_of!(CVma, rk)),
+        s(offset_of!(CFile, f_op)),
+        // CVma: the C struct, then fields of ours from `key` on.
+        s(offset_of!(CVma, key)), s(offset_of!(CVma, vm_page_prot)), s(offset_of!(CVma, rk)), s(offset_of!(CVma, vm_mm)),
+        s(size_of::<mm::CVmOps>()), s(offset_of!(mm::CVmOps, page_mkwrite)),
+        s(size_of::<mm::CVmFault>()), s(offset_of!(mm::CVmFault, pfn)),
         s(size_of::<CFileOps>()), s(offset_of!(CFileOps, poll)),
         s(size_of::<PollTable>()),
         0xC0FFEE,

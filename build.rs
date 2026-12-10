@@ -217,6 +217,10 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
     }
     flags.push(format!("-DNV_VERSION_STRING=\"{}\"", version.trim()));
     println!("cargo:rustc-env=RUSTOS_NVIDIA_VERSION={}", version.trim());
+    println!("cargo:rerun-if-env-changed=RUSTOS_NVIDIA_UVM");
+    let uvm_enabled = env::var("RUSTOS_NVIDIA_UVM").is_ok_and(|v| v == "1");
+    // The glue's side of UVM (nv-uvm-interface.c): NVIDIA's nv_uvm_interface.c, or no-ops.
+    flags.push(format!("-DRUSTOS_NVIDIA_UVM={}", uvm_enabled as u8));
 
     let mut objs = Vec::new();
     let mut srcs: Vec<PathBuf> = fs::read_dir(&glue).unwrap().map(|e| e.unwrap().path())
@@ -251,6 +255,18 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
         println!("cargo:rustc-cfg=rustos_nvidia_modeset");
     }
 
+    // nvidia-uvm (RUSTOS_NVIDIA_UVM=1): compiled from NVIDIA's source by us, so its
+    // undefined symbols get stubs like the prebuilt cores'.
+    println!("cargo::rustc-check-cfg=cfg(rustos_nvidia_uvm)");
+    if uvm_enabled {
+        let uvm = build_nvidia_uvm(root, &flags, out, &kopen, version.trim());
+        let all = out.join("nvidia-uvm-all.o");
+        let st = Command::new("ld").arg("-r").arg("-o").arg(&all).args(&uvm).status().expect("ld");
+        assert!(st.success(), "ld -r of nvidia-uvm failed");
+        cores.push(all);
+        println!("cargo:rustc-cfg=rustos_nvidia_uvm");
+    }
+
     // Undefined in nv-kernel.o and not defined by the glue -> weak panicking stub.
     let syms = |args: &[&str], files: &[PathBuf]| -> std::collections::BTreeSet<String> {
         let o = Command::new("nm").args(args).args(files).output().expect("nm");
@@ -282,5 +298,62 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
 
     objs.push(stub_o);
     objs.extend(cores);
+    objs
+}
+
+/// nvidia-uvm: NVIDIA's kernel-open/nvidia-uvm/*.c (the list in its Kbuild file, less
+/// nvstatus.c, which nv-kernel.o already has) compiled against our Linux API for it,
+/// csrc/nvidia-uvm/include/uvm-os.h, plus our C half of that API (csrc/nvidia-uvm/*.c).
+/// NVIDIA's code is compiled as NVIDIA's Kbuild does (warnings are not errors); ours
+/// with the usual -Werror. About 100 files: compiled on all CPUs.
+fn build_nvidia_uvm(root: &std::path::Path, flags: &[String], out: &std::path::Path, kopen: &std::path::Path, version: &str) -> Vec<PathBuf> {
+    let ours = root.join("csrc/nvidia-uvm");
+    let dir = kopen.join("nvidia-uvm");
+    let kbuild = fs::read_to_string(dir.join("nvidia-uvm-sources.Kbuild")).expect("nvidia-uvm-sources.Kbuild");
+    let mut jobs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut common: Vec<String> = flags.iter()
+        .filter(|f| !f.starts_with("-I") && !f.starts_with("-iquote") && !f.starts_with("-DRUSTOS_NVIDIA_UVM")).cloned().collect();
+    common.splice(0..0, [format!("-I{}", ours.join("include").display())]);
+    common.push(format!("-I{}", root.join("csrc/include").display()));
+    common.push(format!("-I{}", kopen.join("common/inc").display()));
+    common.push(format!("-I{}", dir.display()));
+    for d in ["-D__KERNEL__", "-DMODULE", "-DNVRM", "-DNV_UVM_ENABLE", "-DNV_KERNEL_INTERFACE_LAYER", "-DNV_SPECTRE_V2=0",
+              "-DNVIDIA_UVM_ENABLED", "-DNVIDIA_UNDEF_LEGACY_BIT_MACROS", "-DLinux", "-D__linux__"] {
+        common.push(d.to_string());
+    }
+    common.push(format!("-DNV_VERSION_STRING=\"{}\"", version));
+    let nvidia: Vec<String> = common.iter().filter(|f| *f != "-Werror" && *f != "-Wextra").cloned()
+        .chain(["-Wno-unused-function", "-Wno-cast-qual", "-Wno-format-extra-args", "-Wno-unused-but-set-variable",
+                "-Wno-unused-variable", "-Werror=undef"].iter().map(|s| s.to_string())).collect();
+    for line in kbuild.lines() {
+        let Some(f) = line.strip_prefix("NVIDIA_UVM_SOURCES += nvidia-uvm/") else { continue };
+        if f.trim() == "nvstatus.c" { continue; }
+        jobs.push((dir.join(f.trim()), nvidia.clone()));
+    }
+    let mut mine: Vec<PathBuf> = fs::read_dir(&ours).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "c")).collect();
+    mine.sort();
+    for src in mine { jobs.push((src, common.clone())); }
+    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rerun-if-changed={}", ours.display());
+
+    let objs: Vec<PathBuf> = jobs.iter().map(|(src, _)| out.join(format!("uvm-{}.o", src.file_stem().unwrap().to_str().unwrap()))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    std::thread::scope(|sc| {
+        for _ in 0..cpus {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((src, fl)) = jobs.get(i) else { break };
+                let o = Command::new("gcc").args(fl).arg("-c").arg(src).arg("-o").arg(&objs[i]).output().expect("gcc");
+                if !o.status.success() {
+                    failed.lock().unwrap().push(format!("{}:\n{}", src.display(), String::from_utf8_lossy(&o.stderr)));
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "compiling nvidia-uvm failed:\n{}", failed.join("\n"));
     objs
 }

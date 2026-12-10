@@ -135,6 +135,10 @@ pub const BUS_OBJERR: i32 = 3;
 pub trait VmOps: Send + Sync {
     /// Page `addr` of `vma` was touched and isn't mapped: provide it.
     fn fault(&self, vma: &Vma, addr: u64, write: bool) -> Result<FaultPage, FaultError> { Err(FaultError::Bus(BUS_ADRERR)) }
+    /// A write to a page mapped read-only in a shared VMA of this driver. None: just
+    /// make it writable. Some(Ok(true)): make it writable; Some(Ok(false)): the hook
+    /// handled it (retry the access).
+    fn page_mkwrite(&self, vma: &Vma, addr: u64) -> Option<Result<bool, FaultError>> { None }
     /// A copy of the VMA was made (fork, or a split by munmap/mprotect).
     fn open(&self, vma: &Vma) {}
     /// A VMA (or a piece of one) went away.
@@ -168,12 +172,17 @@ pub struct Vma {
     pub pfn: Option<u64>,
     /// Cache type of PFN mappings.
     pub cache: CacheType,
+    /// The C view of this VMA (Linux's vm_area_struct, `kc::mm::CVma`): made by a C
+    /// driver's mmap, or on demand when C code looks the VMA up. One object per VMA for
+    /// its lifetime (it is boxed: the address stays put); `sync_cview` keeps its bounds
+    /// and flags current.
+    pub cview: Option<Box<crate::kc::mm::CVma>>,
     counted: bool,
 }
 
 impl Vma {
     pub fn new(start: u64, end: u64, flags: u32) -> Vma {
-        Vma { start, end, flags, pgoff: 0, file: None, mapping: None, ops: None, pfn: None, cache: CacheType::WriteBack, counted: false }
+        Vma { start, end, flags, pgoff: 0, file: None, mapping: None, ops: None, pfn: None, cache: CacheType::WriteBack, cview: None, counted: false }
     }
 
     pub fn len(&self) -> u64 { self.end - self.start }
@@ -221,15 +230,52 @@ impl Vma {
             }
     }
 
-    /// The piece `[at, end)` (this becomes `[start, at)`).
+    /// The piece `[at, end)` (this becomes `[start, at)`). As Linux's __split_vma, the
+    /// new piece's `open` hook runs while this one still has its old bounds.
     fn split_off(&mut self, at: u64) -> Vma {
         debug_assert!(self.start < at && at < self.end);
-        let mut hi = self.clone();
+        let mut hi = self.clone_raw();
         hi.start = at;
         hi.pgoff = self.index_of(at);
         hi.pfn = self.pfn.map(|p| p + (at - self.start) / PAGE);
+        hi.sync_cview();
+        hi.list_cview();
+        if let Some(o) = &hi.ops { o.open(&hi); }
         self.end = at;
+        self.sync_cview();
         hi
+    }
+
+    /// A driver VMA's new C view goes on its file's list (unmap_mapping_range).
+    fn list_cview(&mut self) {
+        if let Some(c) = &mut self.cview { crate::kc::mm::i_mmap_add(c); }
+    }
+
+    /// A copy without running the driver's `open` hook (the caller runs it once the
+    /// copy is where it belongs). The C view, if any, is a new object.
+    fn clone_raw(&self) -> Vma {
+        let v = Vma {
+            start: self.start, end: self.end, flags: self.flags, pgoff: self.pgoff, file: self.file.clone(),
+            mapping: self.mapping.clone(), ops: self.ops.clone(), pfn: self.pfn, cache: self.cache,
+            cview: self.cview.clone(), counted: self.counted,
+        };
+        if v.counted { SHARED_WRITABLE.fetch_add(1, Ordering::Relaxed); }
+        v
+    }
+
+    /// The copy of this VMA in another address space (fork).
+    pub fn clone_into(&self, mm: &Mm) -> Vma {
+        let mut v = self.clone_raw();
+        if let Some(c) = &mut v.cview { c.vm_mm = mm.cmm(); }
+        v.list_cview();
+        if let Some(o) = &v.ops { o.open(&v); }
+        v
+    }
+
+    /// Bring the C view up to date with the VMA (after a split or an mprotect).
+    pub fn sync_cview(&mut self) {
+        let (s, e, p, f) = (self.start, self.end, self.pgoff, self.flags);
+        if let Some(c) = &mut self.cview { crate::kc::mm::cview_update(c, s, e, p, f); }
     }
 }
 
@@ -245,11 +291,8 @@ pub fn cache_bits(c: CacheType) -> u64 {
 
 impl Clone for Vma {
     fn clone(&self) -> Vma {
-        let v = Vma {
-            start: self.start, end: self.end, flags: self.flags, pgoff: self.pgoff, file: self.file.clone(),
-            mapping: self.mapping.clone(), ops: self.ops.clone(), pfn: self.pfn, cache: self.cache, counted: self.counted,
-        };
-        if v.counted { SHARED_WRITABLE.fetch_add(1, Ordering::Relaxed); }
+        let mut v = self.clone_raw();
+        v.list_cview();
         if let Some(o) = &v.ops { o.open(&v); }
         v
     }
@@ -258,6 +301,7 @@ impl Clone for Vma {
 impl Drop for Vma {
     fn drop(&mut self) {
         if self.counted { SHARED_WRITABLE.fetch_sub(1, Ordering::Relaxed); }
+        if let Some(c) = &mut self.cview { crate::kc::mm::i_mmap_remove(c); }
         if let Some(o) = self.ops.take() { o.close(self); }
     }
 }
@@ -359,6 +403,8 @@ impl VmState {
 
 /// A user address space.
 pub struct Mm {
+    /// The C view (Linux's mm_struct, `kc::mm::CMm`).
+    pub c: crate::kc::mm::CMm,
     pub l4: PhysFrame,
     pub vm: Mutex<VmState>,
     /// Pages mapped (resident).
@@ -379,8 +425,11 @@ impl Mm {
     pub fn new() -> Result<MmRef, i64> {
         let l4 = memory::with(|m| pt::new_l4(m)).ok_or(ENOMEM)?;
         MMS.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(Mm { l4, vm: Mutex::new(VmState::new()), rss: AtomicU64::new(0), total_vm: AtomicU64::new(0) }))
+        Ok(Arc::new(Mm { c: crate::kc::mm::CMm::new(), l4, vm: Mutex::new(VmState::new()), rss: AtomicU64::new(0), total_vm: AtomicU64::new(0) }))
     }
+
+    /// The C `struct mm_struct *` of this address space.
+    pub fn cmm(&self) -> *mut crate::kc::mm::CMm { &self.c as *const _ as *mut _ }
 
     pub fn update_total(&self, vm: &VmState) { self.total_vm.store(vm.total_pages(), Ordering::Relaxed); }
 
@@ -396,6 +445,10 @@ impl Mm {
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        // Off unmap_mapping_range's lists before the page tables go.
+        for v in self.vm.get_mut().vmas.values_mut() {
+            if let Some(c) = &mut v.cview { crate::kc::mm::i_mmap_remove(c); }
+        }
         let mut dirty = Vec::new();
         memory::with(|m| {
             if pt::is_active(self.l4) { crate::tlb::load_cr3(m.kernel_l4); }
@@ -662,7 +715,7 @@ pub fn fork_mm(parent: &Mm) -> Result<MmRef, i64> {
         true
     });
     if ok {
-        for v in vm.vmas.values().filter(|v| v.flags & VM_DONTCOPY == 0) { cvm.vmas.insert(v.start, v.clone()); }
+        for v in vm.vmas.values().filter(|v| v.flags & VM_DONTCOPY == 0) { cvm.vmas.insert(v.start, v.clone_into(&child)); }
         child.update_total(&cvm);
     }
     drop(cvm);

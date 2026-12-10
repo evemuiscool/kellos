@@ -56,6 +56,10 @@ pub const PG_LRU: u32 = 1 << 6;
 pub const PG_WRITEBACK: u32 = 1 << 7;
 /// Referenced since the reclaim scan last looked (second chance).
 pub const PG_REFERENCED: u32 = 1 << 8;
+/// The first frame of a compound block C code allocated (alloc_pages with
+/// __GFP_COMP: kc::mm); `index` holds the block's order. Its references are the
+/// block's: when the last goes, so do the other frames' allocation references.
+pub const PG_C_COMPOUND: u32 = 1 << 9;
 /// Bits 16..24: which of the 8 sectors of the page are dirty.
 const DIRTY_SHIFT: u32 = 16;
 const DIRTY_MASK: u32 = 0xFF << DIRTY_SHIFT;
@@ -82,6 +86,8 @@ pub struct Page {
 
 const _: () = assert!(core::mem::size_of::<Page>() == 40);
 
+/// The array's address (frame 0's entry): C's `struct page *rk_vmemmap`.
+#[export_name = "rk_vmemmap"]
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAX_PFN: AtomicU64 = AtomicU64::new(0);
 
@@ -206,7 +212,13 @@ pub fn put_page(addr: PhysAddr) -> u32 {
     let p = page(addr);
     let old = p.refcount.fetch_sub(1, Ordering::AcqRel);
     assert!(old != 0, "put_page on free frame {:#x}", addr.as_u64());
-    if old == 1 { crate::frame::free_frame_unchecked(addr); }
+    if old == 1 {
+        // A C compound block's first frame: the block's other frames go too (each
+        // when nothing else holds it).
+        let order = if p.test(PG_C_COMPOUND) { p.index.load(Ordering::Relaxed) } else { 0 };
+        crate::frame::free_frame_unchecked(addr);
+        for i in 1..1u64 << order { put_page(PhysAddr::new(addr.as_u64() + i * 4096)); }
+    }
     old - 1
 }
 

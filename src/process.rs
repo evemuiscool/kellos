@@ -258,6 +258,12 @@ pub struct Process {
     pub exit_signal: u8,
     /// vfork / CLONE_VFORK: the parent sleeps until this child execs or exits.
     vfork_done: Option<Arc<crate::sync::Completion>>,
+    /// The C view of this task (`kc::mm::CTaskStruct`, made on first use; 0 = none).
+    pub ctask: usize,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) { if self.ctask != 0 { crate::kc::mm::release_ctask(self.ctask); } }
 }
 
 impl Process {
@@ -271,7 +277,7 @@ impl Process {
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
             strace: false, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
-            exit_signal: crate::signal::SIGCHLD, vfork_done: None,
+            exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }

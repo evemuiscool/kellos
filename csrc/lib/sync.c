@@ -131,6 +131,15 @@ void up_write(struct rw_semaphore *s) {
     wake_up_all(&s->wq);
 }
 
+void downgrade_write(struct rw_semaphore *s) {
+    unsigned long flags;
+    spin_lock_irqsave(&s->lock, flags);
+    BUG_ON(s->count != -1);
+    s->count = 1;
+    spin_unlock_irqrestore(&s->lock, flags);
+    wake_up_all(&s->wq); /* other readers may join (unless a writer waits) */
+}
+
 void rwsem_destroy(struct rw_semaphore *s) { rk_waitqueue_destroy(&s->wq); }
 
 /* ---------------- completion ---------------- */

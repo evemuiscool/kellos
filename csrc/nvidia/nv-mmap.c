@@ -123,13 +123,14 @@ NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, Nv
 
 /* ---------------- GPU (BAR) mappings ---------------- */
 
-static int nv_gpu_vma_fault(struct vm_area_struct *vma, unsigned long pgoff, bool write, unsigned long *pfn) {
-    nv_file_t *nvf = vma->vm_private_data;
+static vm_fault_t nv_gpu_vma_fault(struct vm_fault *vmf) {
+    nv_file_t *nvf = vmf->vma->vm_private_data;
     nv_dev_t *d = nvf->dev;
     nv_state_t *nv = &d->nv_state;
 
-    /* nv_revoke_gpu_mappings holds mmap_lock while it unmaps, which takes the VMA
-     * lock this runs under: only try it. */
+    /* Only try it: nv_revoke_gpu_mappings holds it while it unmaps, and the fault
+     * handler may be waited for there (Linux's fault takes the semaphore too, but its
+     * unmap_mapping_range never waits for a fault). */
     if (down_trylock(&d->mmap_lock)) return RK_FAULT_RETRY;
     if (!d->safe_to_mmap) {
         /* The GPU is powered down: have RM wake it, and fault again meanwhile. */
@@ -150,11 +151,11 @@ static int nv_gpu_vma_fault(struct vm_area_struct *vma, unsigned long pgoff, boo
     down_read(&nvf->va_lock);
     struct nv_mmap_ctx *ctx = nvf->mmap_ctx;
     if (ctx) {
-        NvU64 off = (NvU64)pgoff << PAGE_SHIFT, cur = 0;
+        NvU64 off = (NvU64)vmf->pgoff << PAGE_SHIFT, cur = 0;
         for (NvU64 i = 0; i < ctx->c.memArea.numRanges; i++) {
             MemoryRange *r = &ctx->c.memArea.pRanges[i];
             if (off < cur + r->size) {
-                *pfn = (unsigned long)((r->start + (off - cur)) >> PAGE_SHIFT);
+                vmf->pfn = (unsigned long)((r->start + (off - cur)) >> PAGE_SHIFT);
                 ret = RK_FAULT_PFN;
                 break;
             }
@@ -218,10 +219,10 @@ static int nv_mmap_gpu(nv_file_t *nvf, struct vm_area_struct *vma, nv_alloc_mapp
 
 /* ---------------- system memory mappings (control device) ---------------- */
 
-static int nv_sysmem_vma_fault(struct vm_area_struct *vma, unsigned long pgoff, bool write, unsigned long *pfn) {
-    nv_sysmem_t *m = vma->vm_private_data;
-    if (pgoff >= m->num_pages) return RK_FAULT_SIGBUS;
-    *pfn = (unsigned long)(m->phys[pgoff] >> PAGE_SHIFT);
+static vm_fault_t nv_sysmem_vma_fault(struct vm_fault *vmf) {
+    nv_sysmem_t *m = vmf->vma->vm_private_data;
+    if (vmf->pgoff >= m->num_pages) return RK_FAULT_SIGBUS;
+    vmf->pfn = (unsigned long)(m->phys[vmf->pgoff] >> PAGE_SHIFT);
     return RK_FAULT_PFN;
 }
 

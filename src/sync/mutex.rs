@@ -64,6 +64,23 @@ impl<T: ?Sized> Mutex<T> {
         (self.is_locked(), self.owner.load(Ordering::Relaxed), self.wq.try_len())
     }
     pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
+
+    /// Lock without a guard (C's lock/unlock pairs): `unlock_raw` releases it.
+    #[track_caller]
+    pub fn lock_raw(&self) { core::mem::forget(self.lock()); }
+    pub fn try_lock_raw(&self) -> bool { self.try_lock().map(core::mem::forget).is_some() }
+    /// Release a lock taken with `lock_raw`/`try_lock_raw`.
+    ///
+    /// # Safety
+    /// The caller holds it, and no guard of it exists.
+    pub unsafe fn unlock_raw(&self) { drop(MutexGuard { m: self, _not_send: core::marker::PhantomData }); }
+    /// The data, for a caller that holds the lock some other way (`lock_raw`, or a
+    /// guard further up its stack).
+    ///
+    /// # Safety
+    /// The lock is held by the caller's task, and no other reference to the data is
+    /// in use meanwhile.
+    pub unsafe fn data_locked(&self) -> &mut T { unsafe { &mut *self.data.get() } }
 }
 
 impl<T: ?Sized> Deref for MutexGuard<'_, T> {

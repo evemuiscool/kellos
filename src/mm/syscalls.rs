@@ -122,8 +122,10 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -
             vma.flags &= !VM_MAYEXEC;
         }
         vma.file = Some(f.clone());
-        f.fops.mmap(&f, &mut vma)?;
-        if vma.mapping.is_none() && vma.pfn.is_none() && vma.ops.is_none() && vma.file.is_some() { return Err(ENODEV); }
+        if !f.fops.mmap_late() {
+            f.fops.mmap(&f, &mut vma)?;
+            if vma.mapping.is_none() && vma.pfn.is_none() && vma.ops.is_none() && vma.file.is_some() { return Err(ENODEV); }
+        }
     } else if shared {
         make_shmem(&mut vma);
     } else {
@@ -150,6 +152,20 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -
     mm.zap(start, end);
     vma.start = start;
     vma.end = end;
+    // A C driver's mmap runs here, as on Linux: with the address known and the mmap
+    // lock held (the old mapping is gone even if it fails, as on Linux).
+    if let Some(f) = vma.file.clone().filter(|f| f.fops.mmap_late()) {
+        let r = f.fops.mmap(&f, &mut vma).and_then(|()| {
+            if vma.mapping.is_none() && vma.pfn.is_none() && vma.ops.is_none() { Err(ENODEV) } else { Ok(()) }
+        });
+        if let Err(e) = r {
+            mm.update_total(&vm);
+            drop(vm);
+            drop(dead);
+            drop(vma);
+            return Err(e);
+        }
+    }
     let populate_pfn = vma.pfn.is_some();
     let populate = flags & (MAP_POPULATE | MAP_LOCKED) != 0 && flags & MAP_NONBLOCK == 0;
     let copy = if populate_pfn { Some(vma.clone()) } else { None };
@@ -216,6 +232,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
         let v = vm.vmas.get_mut(k).unwrap();
         v.flags = (v.flags & !VM_ACCESS) | want;
         v.recount();
+        v.sync_cview();
         let (vs, ve) = (v.start, v.end);
         let (shared, special_writable) = (v.is_shared(), want & VM_WRITE != 0);
         let base = v.pte_flags();
@@ -286,6 +303,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u6
             vm.split(old);
             let v = vm.vmas.get_mut(&old).unwrap();
             v.end = grow_end;
+            v.sync_cview();
             mm.update_total(&vm);
             return Ok(old);
         }
@@ -311,6 +329,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u6
     if !ok { mm.zap(old, old + keep); }
     moved.start = to;
     moved.end = to + new_len;
+    moved.sync_cview();
     vm.insert(moved);
     mm.update_total(&vm);
     drop(vm);

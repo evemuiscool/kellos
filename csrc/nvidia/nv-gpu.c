@@ -34,6 +34,9 @@ static irqreturn_t nvidia_isr(int irq, void *arg) {
     NvU32 need_bh = 0, faults = 0;
 
     rm_gpu_handle_mmu_faults(NULL, nv, &faults);
+    /* UVM's top half first (replayable faults, access counters): NV_OK if it was
+     * UVM's interrupt. */
+    NvBool uvm_handled = nv_uvm_event_interrupt(nv_get_cached_uuid(nv)) == NV_OK;
     NvBool handled = rm_isr(NULL, nv, &need_bh);
 
     if (need_bh)
@@ -43,7 +46,7 @@ static irqreturn_t nvidia_isr(int irq, void *arg) {
 
     /* An MSI is never someone else's (Linux counts unhandled ones and claims them). */
     if (nv->flags & NV_FLAG_USES_MSI) return IRQ_HANDLED;
-    return (handled || faults || need_bh) ? IRQ_HANDLED : IRQ_NONE;
+    return (handled || uvm_handled || faults || need_bh) ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static void nvidia_isr_bh(void *arg) {

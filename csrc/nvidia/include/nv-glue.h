@@ -115,6 +115,11 @@ typedef struct nv_file {
 static inline nv_file_t *nv_file_of(nv_file_private_t *nvfp) { return container_of(nvfp, nv_file_t, nvfp); }
 
 int nv_module_state_init(nvidia_stack_t *sp);
+/* The nvUvmInterface layer's state (nv-uvm-interface.c; nv-proto.h on Linux), and
+ * UVM's interrupt top half: NV_OK if the interrupt was UVM's. */
+int nv_uvm_init(void);
+void nv_uvm_exit(void);
+NV_STATUS nv_uvm_event_interrupt(const NvU8 *uuid);
 /* nvidia's module_init result (nv.c): 1 loaded, <0 the error, 0 not run. */
 extern int rk_nv_rm_state;
 

@@ -87,6 +87,22 @@ impl Work {
     pub fn is_pending(&self) -> bool { let _q = Q.lock(); self.0.pending.get() }
     pub fn is_running(&self) -> bool { let _q = Q.lock(); self.0.running.get() }
 
+    /// Dequeue if pending, without waiting for a run in progress. Returns whether it
+    /// was pending. Doesn't sleep.
+    pub fn cancel(&self) -> bool {
+        let was = {
+            let mut q = Q.lock();
+            let was = self.0.pending.replace(false);
+            if was {
+                q.list.retain(|w| !Arc::ptr_eq(w, &self.0));
+                for s in self.0.seqs.borrow_mut().drain(..) { q.outstanding.remove(&s); }
+            }
+            was
+        };
+        if was { DONE_WQ.wake_all(); }
+        was
+    }
+
     /// Dequeue if pending and wait until it isn't running. Returns whether it was
     /// pending. Process context (sleeps); not from the item itself.
     #[track_caller]
@@ -143,6 +159,14 @@ impl DelayedWork {
     }
 
     /// Disarm the timer, dequeue, and wait for a running instance. Process context.
+    /// Stop the timer and dequeue the work, without waiting for either to finish
+    /// running (Linux's cancel_delayed_work). Doesn't sleep.
+    pub fn cancel(&self) -> bool {
+        let t = self.timer.del_timer();
+        let w = self.work.cancel();
+        t || w
+    }
+
     pub fn cancel_sync(&self) -> bool {
         let t = self.timer.del_timer_sync();
         let w = self.work.cancel_sync();

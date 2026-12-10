@@ -167,86 +167,17 @@ pub struct CFile {
     pub minor: c_uint,
     pad: c_uint,
     pub rk: *mut c_void,
+    /// What unmap_mapping_range calls this file's mappings (NULL: the file itself).
+    pub f_mapping: *mut c_void,
+    /// The driver's file_operations (an identity for C).
+    pub f_op: *const c_void,
 }
 
 #[repr(C)]
 pub struct PollTable { rk: *mut Vec<PollWait> }
 
-#[repr(C)]
-pub struct CVma {
-    pub vm_start: c_ulong,
-    pub vm_end: c_ulong,
-    pub vm_pgoff: c_ulong,
-    pub vm_flags: c_ulong,
-    pub vm_page_prot: c_ulong,
-    pub vm_private_data: *mut c_void,
-    pub vm_ops: *const CVmOps,
-    pub rk: *mut Vma,
-}
-
-/// A C driver's vm_operations_struct.
-#[repr(C)]
-pub struct CVmOps {
-    pub open: Option<unsafe extern "C" fn(*mut CVma)>,
-    pub close: Option<unsafe extern "C" fn(*mut CVma)>,
-    pub fault: Option<unsafe extern "C" fn(*mut CVma, c_ulong, bool, *mut c_ulong) -> c_int>,
-}
-
-/// fault's results (rustos/fs.h).
-const RK_FAULT_PFN: c_int = 0;
-const RK_FAULT_RETRY: c_int = 1;
-
-/// The hooks a C driver's mmap left on a VMA: every piece and copy of the VMA shares
-/// this (`open` runs for each new one, `close` for each that goes).
-pub struct CMapping {
-    ops: *const CVmOps,
-    private: *mut c_void,
-    prot: c_ulong,
-}
-
-// The driver's hooks and private data are its business to make thread-safe (as in Linux).
-unsafe impl Send for CMapping {}
-unsafe impl Sync for CMapping {}
-
-impl CMapping {
-    fn cvma(&self, v: &Vma) -> CVma {
-        CVma {
-            vm_start: v.start, vm_end: v.end, vm_pgoff: v.pgoff, vm_flags: v.flags as c_ulong,
-            vm_page_prot: self.prot, vm_private_data: self.private, vm_ops: self.ops, rk: core::ptr::null_mut(),
-        }
-    }
-    fn ops(&self) -> &CVmOps { unsafe { &*self.ops } }
-}
-
-impl mm::VmOps for CMapping {
-    fn fault(&self, vma: &Vma, addr: u64, write: bool) -> core::result::Result<mm::FaultPage, mm::FaultError> {
-        let Some(f) = self.ops().fault else { return Err(mm::FaultError::Bus(mm::BUS_ADRERR)) };
-        let mut cv = self.cvma(vma);
-        let mut pfn: c_ulong = 0;
-        match unsafe { f(&mut cv, vma.index_of(addr), write, &mut pfn) } {
-            RK_FAULT_PFN => Ok(mm::FaultPage::Pfn(pfn)),
-            RK_FAULT_RETRY => Ok(mm::FaultPage::Retry),
-            _ => Err(mm::FaultError::Bus(mm::BUS_ADRERR)),
-        }
-    }
-    fn open(&self, vma: &Vma) {
-        if let Some(f) = self.ops().open { let mut cv = self.cvma(vma); unsafe { f(&mut cv) }; }
-    }
-    fn close(&self, vma: &Vma) {
-        if let Some(f) = self.ops().close { let mut cv = self.cvma(vma); unsafe { f(&mut cv) }; }
-    }
-    fn as_any(&self) -> Option<&dyn core::any::Any> { Some(self) }
-}
-
-/// Unmap every page of the VMAs a C driver mapped with `ops` (and, unless NULL,
-/// `private`) in every process. The VMAs stay; touching them runs `fault` again.
-#[no_mangle]
-extern "C" fn rk_unmap_vmas(ops: *const CVmOps, private: *mut c_void) {
-    mm::zap_vmas(|v| {
-        v.ops.as_ref().and_then(|o| o.as_any()).and_then(|a| a.downcast_ref::<CMapping>())
-            .is_some_and(|c| c.ops == ops && (private.is_null() || c.private == private))
-    });
-}
+pub use super::mm::CVma;
+use super::mm::CMapping;
 
 type Isize = isize;
 
@@ -314,13 +245,19 @@ impl FileOps for CDevFile {
         let r = unsafe { io(self.file(f), cmd as c_uint, arg) };
         if r < 0 { Err(-r) } else { Ok(r as u64) }
     }
+    fn mmap_late(&self) -> bool { true }
     fn mmap(&self, f: &File, vma: &mut Vma) -> Result<()> {
         let Some(mm_hook) = self.ops().mmap else { return Err(ENODEV) };
-        let mut cv = CVma {
-            vm_start: vma.start, vm_end: vma.end, vm_pgoff: vma.pgoff, vm_flags: vma.flags as c_ulong,
-            vm_page_prot: 0, vm_private_data: core::ptr::null_mut(), vm_ops: core::ptr::null(), rk: vma,
-        };
-        let r = unsafe { mm_hook(self.file(f), &mut cv) };
+        // Runs as on Linux: vm_start is known and the caller holds the mmap lock.
+        let cur = mm::current_mm().ok_or(EINVAL)?;
+        let mut cv = alloc::boxed::Box::new(CVma::of(vma, &cur));
+        drop(cur);
+        cv.vm_page_prot &= !super::mm::PGPROT_WRITE; // the driver sets it (vm_get_page_prot) if it wants
+        cv.vm_page_prot |= if vma.flags & mm::VM_SHARED != 0 && vma.flags & mm::VM_WRITE != 0 { super::mm::PGPROT_WRITE } else { 0 };
+        cv.vm_file = self.file(f);
+        cv.rk = vma;
+        let r = unsafe { mm_hook(self.file(f), &mut *cv) };
+        cv.rk = core::ptr::null_mut();
         if r < 0 { return Err(-r as i64); }
         // The driver may add "don't copy/expand", I/O and PFN-map bits, and drop access
         // and MAY* bits (a read-only mapping); nothing else.
@@ -332,10 +269,14 @@ impl FileOps for CDevFile {
         vma.pgoff = cv.vm_pgoff;
         if !cv.vm_ops.is_null() {
             // Pages come from the driver's fault hook, with the cache type it set.
-            let Some(cache) = super::mem::cache_type(cv.vm_page_prot as u32) else { return Err(EINVAL) };
+            let Some(cache) = super::mem::cache_type((cv.vm_page_prot & super::mm::PGPROT_CACHE_MASK) as u32) else { return Err(EINVAL) };
             vma.cache = cache;
-            vma.ops = Some(Arc::new(CMapping { ops: cv.vm_ops, private: cv.vm_private_data, prot: cv.vm_page_prot }));
+            vma.ops = Some(Arc::new(CMapping { ops: cv.vm_ops }));
         }
+        let (s, e, p, fl) = (vma.start, vma.end, vma.pgoff, vma.flags);
+        super::mm::cview_update(&mut cv, s, e, p, fl);
+        super::mm::i_mmap_add(&mut cv);
+        vma.cview = Some(cv);
         if vma.pfn.is_none() && vma.ops.is_none() {
             crate::serial_println!("[kc] C mmap hook mapped nothing; the mapping is anonymous memory");
         }
@@ -396,7 +337,10 @@ unsafe extern "C" fn register_chrdev(major: c_uint, name: *const c_char, fops: *
     let hook: vchr::DynOpenHook = Arc::new(move |minor| {
         Ok(Arc::new(CDevFile {
             fops: fops_addr as *const CFileOps,
-            cf: UnsafeCell::new(CFile { private_data: core::ptr::null_mut(), f_flags: 0, major, minor, pad: 0, rk: core::ptr::null_mut() }),
+            cf: UnsafeCell::new(CFile {
+                private_data: core::ptr::null_mut(), f_flags: 0, major, minor, pad: 0, rk: core::ptr::null_mut(),
+                f_mapping: core::ptr::null_mut(), f_op: fops_addr as *const c_void,
+            }),
         }) as Arc<dyn FileOps>)
     });
     match vchr::register_dyn(major, name, hook) {
@@ -421,12 +365,18 @@ unsafe extern "C" fn rk_devfs_remove(name: *const c_char) { crate::vfs::devfs::r
 
 // ---------------- mmap ----------------
 
-unsafe fn vma_of<'a>(cv: *mut CVma) -> &'a mut Vma { unsafe { &mut *(*cv).rk } }
+/// The VMA a driver's mmap hook is setting up (these calls are only for that).
+unsafe fn vma_of<'a>(cv: *mut CVma) -> &'a mut Vma {
+    let v = unsafe { (*cv).rk };
+    assert!(!v.is_null(), "remap_pfn_range/dma_mmap_coherent outside a driver's mmap hook");
+    unsafe { &mut *v }
+}
 
 #[no_mangle]
 unsafe extern "C" fn remap_pfn_range(cv: *mut CVma, addr: c_ulong, pfn: c_ulong, size: c_ulong, prot: c_ulong) -> c_int {
     let vma = unsafe { vma_of(cv) };
     if addr != vma.start { return -EINVAL as c_int; }
+    let prot = prot & super::mm::PGPROT_CACHE_MASK; // the write bit: VM_WRITE decides
     let Some(cache) = super::mem::cache_type(prot as u32) else { return -EINVAL as c_int };
     let Some(phys) = pfn.checked_mul(4096) else { return -EINVAL as c_int };
     // Same policy as /dev/mem: kernel-managed RAM only under a hypervisor... unless it's
@@ -435,7 +385,7 @@ unsafe extern "C" fn remap_pfn_range(cv: *mut CVma, addr: c_ulong, pfn: c_ulong,
         return -EINVAL as c_int; // RAM must be mapped write-back (no cache-type aliases)
     }
     match mm::remap_pfn_range(vma, phys, size, cache) {
-        Ok(()) => { unsafe { (*cv).vm_flags = vma.flags as c_ulong; (*cv).vm_page_prot = prot }; 0 }
+        Ok(()) => { unsafe { (*cv).vm_flags = vma.flags as c_ulong | ((*cv).vm_flags & super::mm::VM_C_ONLY); (*cv).vm_page_prot = prot }; 0 }
         Err(e) => -e as c_int,
     }
 }
@@ -450,7 +400,7 @@ unsafe extern "C" fn dma_mmap_coherent(_d: *mut c_void, cv: *mut CVma, cpu: *mut
     let vma = unsafe { vma_of(cv) };
     let off = unsafe { (*cv).vm_pgoff } * 4096; // as the driver left it (an offset into the buffer)
     match crate::dma::dma_mmap_coherent(vma, cpu as u64, size, off) {
-        Ok(()) => { unsafe { (*cv).vm_flags = vma.flags as c_ulong }; 0 }
+        Ok(()) => { unsafe { (*cv).vm_flags = vma.flags as c_ulong | ((*cv).vm_flags & super::mm::VM_C_ONLY) }; 0 }
         Err(e) => -e as c_int,
     }
 }

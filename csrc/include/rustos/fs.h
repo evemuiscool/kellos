@@ -60,12 +60,19 @@ int rk_follow_pfn(unsigned long uaddr, unsigned long *pfn);
 #define O_NONBLOCK 04000
 
 /* One open file of a C character device. Layout shared with src/kc/chrdev.rs. */
+struct address_space;
 struct file {
     void *private_data;   /* the driver's */
     unsigned int f_flags; /* O_* */
     unsigned int major, minor;
     unsigned int pad;
     void *rk;
+    /* Names the VMAs mapping this file for unmap_mapping_range (Linux's f_mapping).
+     * NULL: the file itself. A driver may point it at an address_space of its own. */
+    struct address_space *f_mapping;
+    /* The driver's file operations, as an identity (Linux's f_op): set by the
+     * registration glue, NULL otherwise. */
+    const void *f_op;
 };
 static inline unsigned int iminor(const struct file *f) { return f->minor; }
 static inline unsigned int imajor(const struct file *f) { return f->major; }
@@ -92,42 +99,79 @@ void fput(struct file *f);
 #define VM_DONTDUMP 0x4000000UL
 
 /* Page protections carry just a cache type here (RK_CACHE_* in rustos/io.h). */
+/* Page protections: a cache type (RK_CACHE_* in rustos/io.h) in the low bits, and
+ * RK_PGPROT_WRITE if pages are mapped writable. Only vm_insert_page looks at the write
+ * bit (Linux's vm_get_page_prot); the other mapping calls take writability from the
+ * VMA's flags. */
 typedef struct { unsigned long cache; } pgprot_t;
-static inline pgprot_t pgprot_noncached(pgprot_t p) { (void)p; return (pgprot_t){ 2 }; }
-static inline pgprot_t pgprot_writecombine(pgprot_t p) { (void)p; return (pgprot_t){ 1 }; }
-static inline pgprot_t pgprot_cached(pgprot_t p) { (void)p; return (pgprot_t){ 0 }; }
+#define RK_PGPROT_CACHE_MASK 0xfUL
+#define RK_PGPROT_WRITE 0x100UL
+static inline pgprot_t __rk_pgprot_cache(pgprot_t p, unsigned long c) { return (pgprot_t){ (p.cache & ~RK_PGPROT_CACHE_MASK) | c }; }
+static inline pgprot_t pgprot_noncached(pgprot_t p) { return __rk_pgprot_cache(p, 2); }
+static inline pgprot_t pgprot_writecombine(pgprot_t p) { return __rk_pgprot_cache(p, 1); }
+static inline pgprot_t pgprot_cached(pgprot_t p) { return __rk_pgprot_cache(p, 0); }
 
 struct vm_operations_struct;
+struct mm_struct;
 
-/* The mapping being created by mmap(). vm_flags may be changed by the driver (the
- * VM_DONT* / VM_IO / VM_PFNMAP bits are kept; access bits may be dropped, not added).
- * Inside mmap, vm_start is not known yet (it is 0): map with remap_pfn_range or set
- * vm_ops and let the fault hook provide pages, rather than computing addresses. */
+/* A mapping of a C character device, as in Linux: one object per VMA, which lives from
+ * mmap until close and is the same pointer in every hook. vm_start/vm_end/vm_pgoff
+ * follow the VMA as it is split (by munmap/mprotect); fork's copy is a new object (its
+ * open hook sees vm_private_data copied from the original). Inside mmap the VMA is not
+ * in the address space yet, but vm_start and vm_end are final.
+ * In mmap the driver may change vm_flags (the VM_DONT* / VM_IO / VM_PFNMAP / VM_MIXEDMAP
+ * bits are kept; access bits may be dropped, not added), vm_page_prot, vm_private_data
+ * and vm_ops; later, only vm_private_data. Read it in the hooks or holding the mm's
+ * mmap lock. */
 struct vm_area_struct {
     unsigned long vm_start, vm_end;
-    unsigned long vm_pgoff;     /* the mmap offset in pages */
+    unsigned long vm_pgoff;     /* the mmap offset in pages, of vm_start */
     unsigned long vm_flags;
     pgprot_t vm_page_prot;      /* write-back unless the driver changes it */
     void *vm_private_data;
     const struct vm_operations_struct *vm_ops;
-    void *rk;                   /* NULL in the vm_ops hooks */
+    void *rk;
+    struct file *vm_file;       /* the device file (the VMA holds a reference) */
+    struct mm_struct *vm_mm;    /* the address space it is in */
 };
 
-/* A driver's hooks for a mapping (set vma->vm_ops in mmap). They get a copy of the VMA
- * (vm_private_data and vm_page_prot as mmap left them); changes to it are ignored. */
-#define RK_FAULT_PFN 0     /* *pfn is mapped (no page reference: the driver keeps it alive until close) */
-#define RK_FAULT_RETRY 1   /* nothing mapped now; the access faults again (Linux's VM_FAULT_NOPAGE) */
-#define RK_FAULT_SIGBUS -1
+/* One page fault in a VMA (Linux's struct vm_fault). */
+struct page;
+typedef int vm_fault_t;
+struct vm_fault {
+    struct vm_area_struct *vma;
+    unsigned int flags;         /* FAULT_FLAG_WRITE (0x1) */
+    unsigned long pgoff;        /* vm_pgoff + page index of the address in the VMA */
+    unsigned long address;      /* page-aligned faulting address */
+    struct page *page;          /* unused here: return a pfn, or map pages yourself */
+    unsigned long pfn;          /* rust-os: the frame to map when returning RK_FAULT_PFN */
+};
+/* What fault returns: */
+#define RK_FAULT_PFN 0           /* map vmf->pfn (no page reference: the driver keeps it alive until close) */
+#define RK_FAULT_NOPAGE 0x100    /* the hook mapped what it wanted (vm_insert_page), or nothing and the access faults again (Linux's VM_FAULT_NOPAGE) */
+#define RK_FAULT_RETRY RK_FAULT_NOPAGE
+#define RK_FAULT_OOM 0x1         /* any of Linux's VM_FAULT_ERROR bits: SIGBUS */
+#define RK_FAULT_SIGBUS 0x2
+#ifndef FAULT_FLAG_WRITE
+#define FAULT_FLAG_WRITE 0x01
+#endif
 struct vm_operations_struct {
-    /* A new VMA shares the mapping: a fork's copy, or a piece split off by munmap or
-     * mprotect. Not called for the VMA mmap made. */
+    /* A new VMA shares the mapping: a fork's copy, or the piece split off by munmap or
+     * mprotect (the original object keeps the rest). Not called for the VMA mmap made.
+     * Runs with the mmap lock held. */
     void (*open)(struct vm_area_struct *vma);
-    /* A VMA (or piece) went away; its pages were unmapped before. May sleep. */
+    /* The VMA is going away; its pages were unmapped before. May sleep. Runs with the
+     * mmap lock held, or with no address space (current->mm NULL) at process exit. */
     void (*close)(struct vm_area_struct *vma);
-    /* Page `pgoff` of the mapping (vm_pgoff at mmap + page index, so stable across
-     * splits) was touched. Runs with the process's VMA lock held: a lock that is also
-     * held around rk_unmap_vmas must only be try-locked here (RK_FAULT_RETRY on failure). */
-    int (*fault)(struct vm_area_struct *vma, unsigned long pgoff, bool write, unsigned long *pfn);
+    /* A page of the VMA was touched with nothing mapped there. Runs with the mmap lock
+     * held: a lock that is also held around unmapping must only be try-locked here
+     * (RK_FAULT_NOPAGE on failure). */
+    vm_fault_t (*fault)(struct vm_fault *vmf);
+    /* A write to a page mapped read-only in a shared, writable VMA (vm_insert_page
+     * with a read-only vm_page_prot). NULL, or a return of 0: the page is made
+     * writable; RK_FAULT_NOPAGE: the hook dealt with it (the access is retried).
+     * Same rules as fault. */
+    vm_fault_t (*page_mkwrite)(struct vm_fault *vmf);
 };
 /* Unmap the pages of every VMA mapped with `ops` (and `private`, unless NULL) in every
  * process (Linux's unmap_mapping_range): the next access runs the fault hook again. */

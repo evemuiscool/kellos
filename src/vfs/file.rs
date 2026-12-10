@@ -58,6 +58,10 @@ pub trait FileOps: Send + Sync + 'static {
     /// the address space). Page-cache files point it at their pages
     /// (`generic_file_mmap`); drivers call `mm::remap_pfn_range` or install `VmOps`.
     fn mmap(&self, f: &File, vma: &mut crate::mm::Vma) -> Result<()> { Err(ENODEV) }
+    /// Call `mmap` only once the mapping's address is chosen, with the address space's
+    /// VMA lock held (Linux's order; C drivers need it). Such an mmap must not take
+    /// locks that come before `Mm::vm` (an inode's).
+    fn mmap_late(&self) -> bool { false }
     fn fsync(&self, f: &File, datasync: bool) -> Result<()> { Ok(()) }
     /// The last reference to the open file is gone.
     fn release(&self, f: &File) {}

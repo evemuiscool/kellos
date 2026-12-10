@@ -119,6 +119,10 @@ static int nvidia_init_module(void) {
     rc = nv_module_state_init(sp);
     if (rc < 0) goto fail_rm;
 
+    /* The nvUvmInterface layer (nv-uvm-interface.c; a no-op without UVM). */
+    rc = nv_uvm_init();
+    if (rc < 0) goto fail_rm;
+
     /* The driver-wide work queue (Linux's nv_kthread_q). */
     rc = nvq_init(&nv_global_queue, "nv_queue");
     if (rc < 0) goto fail_rm;
@@ -139,6 +143,7 @@ static int nvidia_init_module(void) {
     return 0;
 
 fail_rm:
+    nv_uvm_exit();
     nvq_stop(&nv_global_queue);
     rm_shutdown_rm(sp);
 fail_caps:

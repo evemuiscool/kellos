@@ -50,7 +50,8 @@ headers, so struct layouts are theirs.
 | `os-interface.c` | memory, user copies, strings, mutex/semaphore/rwlock/spinlock, wait queues, time and delays, CPUs, port I/O, `os_map_kernel_space` (ioremap), process identity, registry init, debug |
 | `platform.c` | ACPI RSDP, SMBIOS entry point, chassis and power-management queries |
 | `acpi.c` | ACPI methods: all `NV_ERR_NOT_SUPPORTED` (no AML interpreter), as NVIDIA's own glue on a kernel without ACPI events |
-| `unsupported.c` | features this machine doesn't have, answering as Linux's glue does with the matching kernel config off: libspdm crypto (confidential computing), NVLink/NVSwitch, Tegra/SoC display, NUMA/EGM/CXL, cgroups, IMEX, vGPU, crash log, I2C, dma-buf, peer-to-peer, UVM, runtime power management |
+| `unsupported.c` | features this machine doesn't have, answering as Linux's glue does with the matching kernel config off: libspdm crypto (confidential computing), NVLink/NVSwitch, Tegra/SoC display, NUMA/EGM/CXL, cgroups, IMEX, vGPU, crash log, I2C, dma-buf, peer-to-peer, runtime power management |
+| `nv-uvm-interface.c` | with `RUSTOS_NVIDIA_UVM=1`: NVIDIA's own `nv_uvm_interface.c` (the `nvUvmInterface*` calls nvidia-uvm makes into RM, UVM's interrupt top half) plus finding and holding a GPU by UUID (Linux's `nvidia_dev_get_uuid` & co.); see `csrc/nvidia-uvm/README.md`. Otherwise RM's UVM hooks are no-ops |
 
 **ioctls** (`nv-chrdev.c`, after Linux's `nvidia_ioctl`): the argument is copied in
 (through `NV_ESC_IOCTL_XFER_CMD` when it is larger than an ioctl number can describe),

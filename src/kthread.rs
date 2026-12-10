@@ -43,6 +43,8 @@ impl Kthread {
     }
 
     pub fn has_exited(&self) -> bool { self.info.gone.is_done() }
+    /// Set the stop flag without waiting (`stop` does both).
+    pub fn request_stop(&self) { self.info.should_stop.store(true, Ordering::Release); }
     pub fn wake(&self) { process::wake_up_process(self.pid); }
 }
 

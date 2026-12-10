@@ -24,6 +24,7 @@ for src in c/*.c; do
     [ "$name" = nvctl ] && extra=("${NVINC[@]}")
     [ "$name" = nvkms ] && extra=("${NVKMSINC[@]}")
     [ "$name" = nvscan ] && extra=("${NVINC[@]}" "${NVKMSINC[@]}")
+    [ "$name" = uvmtest ] && extra=("${NVINC[@]}" -I$NV/kernel-open/nvidia-uvm)
     gcc "${CFLAGS[@]}" "${extra[@]}" c/crt.c "$src" -o "bin/$name"
 done
 

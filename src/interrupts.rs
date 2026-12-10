@@ -414,6 +414,7 @@ extern "x86-interrupt" fn page_fault_handler(mut frame: InterruptStackFrame, cod
     hlt_loop();
 }
 
+#[export_name = "jiffies"] // C: `extern volatile unsigned long jiffies` (HZ 100)
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
 fn lapic_error() -> u8 {

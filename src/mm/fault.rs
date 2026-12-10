@@ -28,11 +28,18 @@ pub static MAJOR_FAULTS: AtomicU64 = AtomicU64::new(0);
 pub fn handle(mm: &Mm, addr: u64, acc: Access) -> Result<(), FaultError> {
     FAULTS.fetch_add(1, Ordering::Relaxed);
     if !(USER_START..USER_END).contains(&addr) { return Err(FaultError::Segv(SEGV_MAPERR)); }
-    let page = page_down(addr);
     // Keep the free-frame reserve up before taking locks that can't reclaim.
     if crate::frame::free_frames() < pagecache::low_watermark() { pagecache::ensure_free(16); }
     let mut vm = mm.vm.lock();
-    if vm.find(addr).is_none() { grow_stack(&mut vm, addr)?; mm.update_total(&vm); }
+    handle_locked(mm, &mut vm, addr, acc)
+}
+
+/// `handle` with the VMA lock already held (C drivers' handle_mm_fault and
+/// get_user_pages: Linux's callers hold the mmap lock).
+pub fn handle_locked(mm: &Mm, vm: &mut VmState, addr: u64, acc: Access) -> Result<(), FaultError> {
+    if !(USER_START..USER_END).contains(&addr) { return Err(FaultError::Segv(SEGV_MAPERR)); }
+    let page = page_down(addr);
+    if vm.find(addr).is_none() { grow_stack(vm, addr)?; mm.update_total(vm); }
     let vma = vm.find(addr).ok_or(FaultError::Segv(SEGV_MAPERR))?;
     if !acc.force {
         let need = if acc.write { VM_WRITE } else if acc.exec { VM_EXEC } else { VM_READ };
@@ -80,6 +87,9 @@ pub fn handle(mm: &Mm, addr: u64, acc: Access) -> Result<(), FaultError> {
 fn write_protect_fault(mm: &Mm, vma: &Vma, page: u64, e: u64) -> Result<(), FaultError> {
     if vma.is_shared() {
         if e & pt::SPECIAL != 0 || vma.mapping.is_none() {
+            if let Some(r) = vma.ops.as_ref().and_then(|o| o.page_mkwrite(vma, page)) {
+                if !r? { return Ok(()); }
+            }
             return set_writable(mm, page);
         }
         return shared_mkwrite(mm, vma, page);
@@ -130,7 +140,7 @@ pub fn wp_private(m: &mut memory::Memory, l4: PhysFrame, page: u64) -> bool {
 }
 
 /// Install a new entry (the page wasn't mapped).
-fn install(mm: &Mm, page: u64, entry: u64) -> Result<(), FaultError> {
+pub(crate) fn install(mm: &Mm, page: u64, entry: u64) -> Result<(), FaultError> {
     memory::with(|m| {
         let e = pt::entry(m, mm.l4, page, true).ok_or(FaultError::Oom)?;
         debug_assert!(!pt::is_mapped(*e));
@@ -142,7 +152,7 @@ fn install(mm: &Mm, page: u64, entry: u64) -> Result<(), FaultError> {
 }
 
 /// A mapping's reference to a frame with a `struct Page`.
-fn take_map_ref(pa: u64) {
+pub(crate) fn take_map_ref(pa: u64) {
     page::get_page(PhysAddr::new(pa));
     page::page(PhysAddr::new(pa)).mapcount.fetch_add(1, Ordering::Relaxed);
 }

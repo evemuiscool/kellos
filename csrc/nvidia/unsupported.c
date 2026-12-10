@@ -238,7 +238,7 @@ NV_STATUS NV_API_CALL nv_i2c_bus_status(nv_state_t *nv, NvU32 port, NvS32 *scl, 
 
 /* ---------------- dma-buf, peer-to-peer, UVM ----------------
  * No dma-buf framework (os_dma_buf_enabled is false), no peer GPUs or third-party
- * PCIe peers, and no nvidia-uvm module to forward faults to. */
+ * PCIe peers. (UVM's hooks are in nv-uvm-interface.c.) */
 NV_STATUS NV_API_CALL nv_dma_import_dma_buf(nv_dma_device_t *d, struct dma_buf *buf, NvBool ro, NvU32 *size,
                                             struct sg_table **sgt, nv_dma_buf_t **h) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL nv_dma_import_from_fd(nv_dma_device_t *d, NvS32 fd, NvBool ro, NvU32 *size,
@@ -253,9 +253,6 @@ void NV_API_CALL nv_dma_put_dev_pagemap(void *pgmap) {}
 NvBool NV_API_CALL nv_grdma_pci_topology_supported(nv_state_t *nv, nv_dma_device_t *d) { return NV_FALSE; }
 NV_STATUS NV_API_CALL nv_register_peer_io_mem(nv_state_t *nv, NvU64 *phys, NvU64 pages, void **priv) { return NV_ERR_NOT_SUPPORTED; }
 void NV_API_CALL nv_unregister_peer_io_mem(nv_state_t *nv, void *priv) {}
-void NV_API_CALL nv_schedule_uvm_isr(nv_state_t *nv) {}
-NV_STATUS NV_API_CALL nv_schedule_uvm_drain_p2p(NvU8 *uuid) { return NV_ERR_NOT_SUPPORTED; }
-void NV_API_CALL nv_schedule_uvm_resume_p2p(NvU8 *uuid) {}
 NV_STATUS NV_API_CALL nv_acquire_fabric_mgmt_cap(int fd, int *duped_fd) { return NV_ERR_NOT_SUPPORTED; }
 
 /* ---------------- runtime power management ----------------

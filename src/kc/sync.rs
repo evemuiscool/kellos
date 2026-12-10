@@ -270,6 +270,9 @@ unsafe fn dwork<'a>(w: *const CDelayedWork) -> &'a DelayedWork {
 unsafe extern "C" fn schedule_delayed_work_ms(w: *mut CDelayedWork, ms: u32) -> bool { unsafe { dwork(w) }.queue(ms as u64) }
 
 #[no_mangle]
+unsafe extern "C" fn cancel_delayed_work(w: *mut CDelayedWork) -> bool { unsafe { dwork(w) }.cancel() }
+
+#[no_mangle]
 unsafe extern "C" fn cancel_delayed_work_sync(w: *mut CDelayedWork) -> bool { unsafe { dwork(w) }.cancel_sync() }
 
 #[no_mangle]
@@ -283,34 +286,18 @@ unsafe extern "C" fn destroy_delayed_work(w: *mut CDelayedWork) {
 
 // ---------------- kernel threads ----------------
 
-/// C's opaque `struct task_struct`.
-pub struct CTask(Kthread);
+/// C's `struct task_struct`: the task's C view (kc::mm).
+pub use super::mm::CTaskStruct as CTask;
 
 #[no_mangle]
 unsafe extern "C" fn rk_kthread_create(f: Option<unsafe extern "C" fn(*mut c_void) -> c_int>, data: *mut c_void, name: *const c_char, cpu: c_int) -> *mut CTask {
     let Some(f) = f else { return (-22isize) as *mut CTask };
     let name = String::from(unsafe { super::cstr(name) });
-    if cpu >= 0 && !crate::sync::percpu::is_online(cpu as usize) { return (-22isize) as *mut CTask; }
-    let data = data as usize;
-    let body = move || unsafe { f(data as *mut c_void) };
-    let t = if cpu >= 0 { kthread::spawn_on(cpu as usize, &name, body) } else { kthread::spawn(&name, body) };
-    Box::into_raw(Box::new(CTask(t)))
+    super::mm::kthread_create(f, data, &name, cpu, false)
 }
 
 #[no_mangle]
 extern "C" fn kthread_should_stop() -> bool { kthread::kthread_should_stop() }
-
-#[no_mangle]
-unsafe extern "C" fn kthread_stop(t: *mut CTask) -> c_int {
-    let t = unsafe { Box::from_raw(t) };
-    t.0.stop()
-}
-
-#[no_mangle]
-unsafe extern "C" fn wake_up_process(t: *mut CTask) { unsafe { &*t }.0.wake(); }
-
-#[no_mangle]
-unsafe extern "C" fn task_pid_nr(t: *mut CTask) -> c_int { unsafe { &*t }.0.pid as c_int }
 
 #[no_mangle]
 extern "C" fn rk_current_pid() -> c_int { process::current_pid() as c_int }
