@@ -390,6 +390,52 @@ mod strace {
             _ => alloc::format!(" [rm esc {:#x}]", nr),
         }
     }
+    /// nvidia-uvm ioctls (/dev/nvidia-uvm, -tools) are bare numbers, no _IOC type
+    /// byte, and like RM they return 0 and put the real result (an NV_STATUS) in the
+    /// params, at `rmStatus`: decode the name and that status, as
+    /// ` [uvm NAME status=...]`. Offsets are from NVIDIA's uvm_ioctl.h (610.43.02,
+    /// x86_64), by offsetof(); `<not uvm>` marks a number no UVM ioctl has.
+    pub fn nv_uvm(req: u64, arg: u64) -> Option<alloc::string::String> {
+        if !(req <= 0x7ff || req == 0x3000_0001 || req == 0x3000_0002) { return None; }
+        let (name, off): (&str, u64) = match req {
+            0x1 => ("RESERVE_VA", 16), 0x2 => ("RELEASE_VA", 16), 0x3 => ("REGION_COMMIT", 40),
+            0x4 => ("REGION_DECOMMIT", 16), 0x5 => ("REGION_SET_STREAM", 40),
+            0x6 => ("SET_STREAM_RUNNING", 8), 0x7 => ("SET_STREAM_STOPPED", 264),
+            0xa => ("ADD_SESSION", 4), 0xc => ("ENABLE_COUNTERS", 900), 0xd => ("MAP_COUNTER", 32),
+            0xe => ("CREATE_EVENT_QUEUE", 36), 0xf => ("REMOVE_EVENT_QUEUE", 4),
+            0x10 => ("MAP_EVENT_QUEUE", 48), 0x11 => ("EVENT_CTRL", 12),
+            0x14 => ("GET_GPU_UUID_TABLE", 516),
+            0x19 => ("REGISTER_GPU_VASPACE", 28), 0x1a => ("UNREGISTER_GPU_VASPACE", 16),
+            0x1b => ("REGISTER_CHANNEL", 48), 0x1c => ("UNREGISTER_CHANNEL", 8),
+            0x1d => ("ENABLE_PEER_ACCESS", 32), 0x1e => ("DISABLE_PEER_ACCESS", 32),
+            0x21 => ("MAP_EXTERNAL_ALLOCATION", 9260), 0x22 => ("FREE", 8), 0x23 => ("MEM_MAP", 16),
+            0x25 => ("REGISTER_GPU", 36), 0x26 => ("UNREGISTER_GPU", 16),
+            0x27 => ("PAGEABLE_MEM_ACCESS", 4),
+            0x2a => ("SET_PREFERRED_LOCATION", 36), 0x2b => ("UNSET_PREFERRED_LOCATION", 16),
+            0x2c => ("ENABLE_READ_DUPLICATION", 16), 0x2d => ("DISABLE_READ_DUPLICATION", 16),
+            0x2e => ("SET_ACCESSED_BY", 32), 0x2f => ("UNSET_ACCESSED_BY", 32),
+            0x33 => ("MIGRATE", 72),
+            0x38 => ("TOOLS_INIT_EVENT_TRACKER", 48), 0x39 => ("TOOLS_SET_NOTIFICATION_THRESHOLD", 4),
+            0x3a => ("TOOLS_EVENT_QUEUE_ENABLE_EVENTS", 8), 0x3b => ("TOOLS_EVENT_QUEUE_DISABLE_EVENTS", 8),
+            0x3c => ("TOOLS_ENABLE_COUNTERS", 8), 0x3d => ("TOOLS_DISABLE_COUNTERS", 8),
+            0x3e => ("TOOLS_READ_PROCESS_MEMORY", 32), 0x3f => ("TOOLS_WRITE_PROCESS_MEMORY", 32),
+            0x40 => ("TOOLS_GET_PROCESSOR_UUID_TABLE", 8),
+            0x41 => ("MAP_DYNAMIC_PARALLELISM_REGION", 32), 0x42 => ("UNMAP_EXTERNAL", 32),
+            0x43 => ("TOOLS_FLUSH_EVENTS", 0), 0x44 => ("ALLOC_SEMAPHORE_POOL", 9240),
+            0x45 => ("CLEAN_UP_ZOMBIE_RESOURCES", 0), 0x46 => ("PAGEABLE_MEM_ACCESS_ON_GPU", 20),
+            0x47 => ("POPULATE_PAGEABLE", 20), 0x48 => ("VALIDATE_VA_RANGE", 16),
+            0x49 => ("CREATE_EXTERNAL_RANGE", 16), 0x4a => ("MAP_EXTERNAL_SPARSE", 32),
+            0x4b => ("MM_INITIALIZE", 4), 0x4e => ("ALLOC_DEVICE_P2P", 52),
+            0x4f => ("CLEAR_ALL_ACCESS_COUNTERS", 0), 0x50 => ("DISCARD", 24),
+            0x51 => ("QUERY_RESIDENCY", 76), 0x7ff => ("IS_8_SUPPORTED", 4),
+            0x3000_0001 => ("INITIALIZE", 8),
+            0x3000_0002 => return Some(" [uvm DEINITIALIZE]".into()),
+            _ => return Some(alloc::format!(" [uvm <not uvm> {:#x}]", req)),
+        };
+        let st = crate::syscall::read_user::<u32>(arg + off).unwrap_or(0xdead_dead);
+        let bad = if st != 0 { " <-- FAILED" } else { "" };
+        Some(alloc::format!(" [uvm {} status={:#x}{}]", name, st, bad))
+    }
     pub fn wanted(n: u64, ret: u64) -> bool {
         (ret as i64) < 0 && (ret as i64) > -4096 || n == nr::IOCTL || matches!(n, nr::MMAP)
     }
@@ -571,7 +617,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         match &path {
             Some(p) => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}) {:?} = {}", process::current_pid(), name, nr_in, a0, a1, a2, p, r),
             None => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}, {:#x}) = {}{}", process::current_pid(), name, nr_in, a0, a1, a2, a3, r,
-                                    if nr_in == nr::IOCTL { strace::nv_rm(a1, a2) } else { alloc::string::String::new() }),
+                                    if nr_in == nr::IOCTL { strace::nv_uvm(a1, a2).unwrap_or_else(|| strace::nv_rm(a1, a2)) } else { alloc::string::String::new() }),
         }
     }
     // A safe point (no locks held): bottom halves raised during the call run now.
