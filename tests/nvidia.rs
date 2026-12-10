@@ -25,6 +25,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    let _ = rust_os::ext2::init(); // the test disk: glibc + nvidia-smi, when installed
     process::init();
     kc::init(); // runs nvidia_init_module -> rm_init_rm(), /dev/nvidiactl
     test_main();
@@ -87,6 +88,19 @@ mod nv {
         assert!(out.contains("nvscan: no GPU"), "{}", out);
         assert_eq!(run(&["/usr/bin/nvscan"]).0, exited(2), "nvscan without a version must print its usage");
         assert_eq!(run(&["/usr/bin/nvscan", VERSION, "12x"]).0, exited(2), "a bad size must be refused");
+    }
+
+    /// NVIDIA's own nvidia-smi + NVML (tools/install-nvidia-smi.sh), when on the test disk.
+    pub fn nvidia_smi() -> Option<(i32, String)> {
+        use alloc::string::ToString;
+        let have = rust_os::ext2::with(|fs| fs.walk(&["bin".to_string(), "nvidia-smi".to_string()]).map(|_| ())).is_ok();
+        if !have {
+            serial_println!("(skipped: run tools/install-nvidia-smi.sh target/test-disk.img)");
+            return None;
+        }
+        let (st, out) = run(&["/bin/sh", "-c", "RUSTOS_STRACE=1 exec /disk/bin/nvidia-smi"]);
+        serial_println!("nvidia-smi status {:#x}:\n{}", st, out.trim_end());
+        Some((st, out))
     }
 
     pub fn log() -> String { String::from_utf8_lossy(&rust_os::klog::snapshot()).into_owned() }
@@ -196,6 +210,17 @@ fn modeset_repeated_opens_do_not_leak() {
     }
     #[cfg(not(rustos_nvidia_modeset))]
     serial_println!("(skipped: built without nv-modeset-kernel.o)");
+}
+
+/// NVIDIA's closed nvidia-smi (glibc, NVML) against our driver. No GPU in QEMU.
+#[test_case]
+fn nvidia_smi_runs() {
+    #[cfg(rustos_nvidia)]
+    if let Some((st, out)) = nv::nvidia_smi() {
+        let _ = (st, out);
+    }
+    #[cfg(not(rustos_nvidia))]
+    skipped();
 }
 
 #[test_case]

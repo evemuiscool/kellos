@@ -137,7 +137,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -
         if flags & MAP_FIXED_NOREPLACE != 0 && !vm.is_free(s, e) { return Err(EEXIST); }
         s
     } else {
-        let (lo, hi) = if flags & MAP_32BIT != 0 { (USER_START, 0x8000_0000) } else { (MMAP_BASE, MMAP_TOP) };
+        let (lo, hi) = if flags & MAP_32BIT != 0 { (0x4000_0000, 0x8000_0000) } else { (MMAP_BASE, MMAP_TOP) }; // MAP_32BIT: Linux's 1-2 GiB window
         let hint = page_down(addr);
         if hint >= USER_START && hint.checked_add(len).is_some_and(|e| e <= MMAP_TOP) && vm.is_free(hint, hint + len) {
             hint

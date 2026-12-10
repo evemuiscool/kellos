@@ -23,9 +23,11 @@
 //! reaps orphans. The idle task of each CPU is a hidden task (`Kind::Idle`).
 //!
 //! Address space layout (per process):
-//!   0x0000_0000..0x4000_0000      first GiB: unmapped (null-pointer guard)
-//!   0x4000_0000..0x80_0000_0000   user space, private to the process (~511 GiB)
-//!     0x4040_0000                 programs are linked here (< 2 GiB for the small code model)
+//!   0x0000_0000..0x0001_0000      first 64 KiB: unmapped (null-pointer guard, Linux's
+//!                                 vm.mmap_min_addr)
+//!   0x0001_0000..0x80_0000_0000   user space, private to the process (~512 GiB)
+//!     0x40_0000                   non-PIE glibc programs are linked here (e.g. nvidia-smi)
+//!     0x4040_0000                 our programs are linked here (< 2 GiB for the small code model)
 //!     after the program           brk heap ([heap] VMA)
 //!     0x10_0000_0000              mmap() region (gaps found first-fit above it)
 //!     0x7F_FFFF_F000              top of the user stack (guard page above): a VMA of
@@ -56,7 +58,10 @@ use x86_64::structures::paging::{
 };
 use x86_64::VirtAddr;
 
-pub const USER_START: u64 = 0x4000_0000;
+/// The lowest user address, Linux's default vm.mmap_min_addr: pages below it stay
+/// unmapped so null-pointer dereferences fault. Non-PIE programs (glibc's default link
+/// address is 0x40_0000) load above it.
+pub const USER_START: u64 = 0x1_0000;
 pub const USER_END: u64 = 1 << 39;
 pub const STACK_TOP: u64 = USER_END - 0x1000;
 pub const STACK_SIZE: u64 = 256 * 1024;
@@ -210,6 +215,9 @@ pub struct Process {
     sleep_timer: Option<crate::timer::Timer>,
     /// Kernel threads: stop flag and exit notification.
     pub kthread: Option<Arc<crate::kthread::KthreadInfo>>,
+    /// Log this process's syscalls (see `syscall::strace`): set by execve when the
+    /// environment has RUSTOS_STRACE=1, inherited by fork.
+    pub strace: bool,
 }
 
 impl Process {
@@ -222,6 +230,7 @@ impl Process {
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
+            strace: false,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
@@ -944,10 +953,10 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
 
 /// fork(): duplicate the current process. The child returns 0 from the syscall.
 pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
-    let (ppid, parent_mm, fds, fsc, pgid, mut sig, name, cmdline, exe, exe_path, umask) = with_current(|p| {
+    let (ppid, parent_mm, fds, fsc, pgid, mut sig, name, cmdline, exe, exe_path, umask, strace) = with_current(|p| {
         let sp = p.space.clone().expect("fork from kernel thread");
         (p.pid, sp, p.fds.clone(), p.fs.clone(), p.pgid, p.sig.clone(),
-         p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(), p.umask)
+         p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(), p.umask, p.strace)
     });
     sig.pending = 0;
     sig.alarm = None;
@@ -971,6 +980,7 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
     p.space = Some(child_mm);
     p.fs_base = FsBase::read().as_u64();
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
+    p.strace = strace;
     with_sched(|s| { s.procs.insert(pid, Box::new(p)); s.enqueue(pid); });
     Ok(pid)
 }
@@ -1004,6 +1014,8 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         e.errno
     })?;
     drop(exe);
+    let strace = envp.iter().any(|e| e == "RUSTOS_STRACE=1");
+    if strace { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
     let new_l4 = loaded.mm.l4;
     // Point of no return: the old program is gone.
     let (old, fx_init, _closed, _old_exe) = with_sched(|s| {
@@ -1011,6 +1023,7 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
+        p.strace |= strace;
         p.sig.exec_reset();
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();

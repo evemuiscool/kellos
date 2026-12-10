@@ -333,9 +333,42 @@ unsafe extern "C" fn syscall_entry() {
 
 pub static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Set once any process has been traced (RUSTOS_STRACE=1), so untraced runs never look.
+pub static STRACE_USED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Syscall tracing for programs we can't see into (NVIDIA's closed libraries on bare
+/// metal, where the kernel log on the USB stick is all there is): run a program with
+/// RUSTOS_STRACE=1 in its environment and the kernel logs, for it and its children,
+/// every syscall that takes a path (with the path), every ioctl, and every call that
+/// fails: `[strace] pid name nr(args) [path] = result`.
+mod strace {
+    use super::nr;
+    /// The argument holding a path, for syscalls that take one.
+    pub fn path_arg(n: u64, a: &[u64; 6]) -> Option<u64> {
+        Some(match n {
+            nr::OPEN | nr::STAT | nr::LSTAT | nr::ACCESS | nr::READLINK | nr::EXECVE | nr::CHDIR
+            | nr::MKDIR | nr::UNLINK | nr::RMDIR | nr::RENAME | nr::CREAT | nr::TRUNCATE
+            | nr::STATFS => a[0],
+            nr::OPENAT | nr::NEWFSTATAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT
+            | nr::STATX | nr::MKDIRAT | nr::UNLINKAT => a[1],
+            _ => return None,
+        })
+    }
+    pub fn wanted(n: u64, ret: u64) -> bool {
+        (ret as i64) < 0 && (ret as i64) > -4096 || n == nr::IOCTL || matches!(n, nr::MMAP)
+    }
+}
+
 extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
     let (a0, a1, a2, a3, a4, a5) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    let traced = STRACE_USED.load(Ordering::Relaxed) && process::with_current(|p| p.strace);
+    let (nr_in, args) = (f.rax, [a0, a1, a2, a3, a4, a5]);
+    let path = if traced { strace::path_arg(nr_in, &args).map(|p| read_cstr(p, 4096).unwrap_or_else(|e| alloc::format!("<bad path {}>", e))) } else { None };
+    if traced && nr_in == nr::EXECVE {
+        // On success there is no return to log.
+        serial_println!("[strace] {} {}: execve({:?})", process::current_pid(), process::with_current(|p| p.name.clone()), path.as_deref().unwrap_or(""));
+    }
     let r: SysResult = (|| -> SysResult {
         if let Some(r) = crate::vfs::syscalls::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
         Ok(match f.rax {
@@ -454,6 +487,14 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         Ok(v) => v,
         Err(e) => (-e) as u64,
     };
+    if traced && (path.is_some() || strace::wanted(nr_in, ret)) {
+        let name = process::with_current(|p| p.name.clone());
+        let r = if (ret as i64) < 0 && (ret as i64) > -4096 { alloc::format!("-{}", -(ret as i64)) } else { alloc::format!("{:#x}", ret) };
+        match &path {
+            Some(p) => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}) {:?} = {}", process::current_pid(), name, nr_in, a0, a1, a2, p, r),
+            None => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}, {:#x}) = {}", process::current_pid(), name, nr_in, a0, a1, a2, a3, r),
+        }
+    }
     // A safe point (no locks held): bottom halves raised during the call run now.
     if crate::sync::percpu::softirq_pending_fast() { crate::softirq::run_pending(false); }
     signal::deliver(f, ret)

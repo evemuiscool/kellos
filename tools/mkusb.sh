@@ -88,6 +88,15 @@ if [ -n "${RUSTOS_NVIDIA:-}" ]; then
   done
   rm -f "$out/fwcheck.bin"
   echo "firmware: ${fws[*]##*/} in /disk$fwdir on the ramdisk"
+
+  # NVIDIA's own nvidia-smi + NVML (glibc programs), when the matching .debs are found
+  # (tools/install-nvidia-smi.sh). Run it with RUSTOS_STRACE=1 to log its syscalls.
+  if NVIDIA_DEB_DIR="${NVIDIA_DEB_DIR:-}" bash -c 'd=${NVIDIA_DEB_DIR:-$(ls -d /var/cuda-repo-*-local 2>/dev/null | head -1)}; [ -f "$d/libnvidia-ml1_'"$ver"'-1_amd64.deb" ]'; then
+    bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img"
+    bash "$ROOT/tools/install-nvidia-smi.sh" "$out/ramdisk.img"
+  else
+    echo "mkusb: no NVIDIA $ver .debs (NVIDIA_DEB_DIR): ramdisk without nvidia-smi"
+  fi
 fi
 
 # Built from outside the kernel tree (see tools/runner.sh).
