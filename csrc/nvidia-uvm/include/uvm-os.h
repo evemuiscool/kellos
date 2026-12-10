@@ -557,7 +557,7 @@ static inline pid_t task_pid_vnr(struct task_struct *t) { return t->pid; }
 static inline pid_t task_tgid_nr(struct task_struct *t) { return t->tgid; }
 static inline pid_t task_tgid_vnr(struct task_struct *t) { return t->tgid; }
 static inline pid_t task_pid_nr_ns(struct task_struct *t, int type, void *ns) { return t->pid; }
-#define TASK_SIZE (1UL << 39)  /* end of user space (process.rs USER_END) */
+#define TASK_SIZE ((1UL << 47) - 0x1000)  /* end of user space: must equal process.rs USER_END */
 #define KSTK_EIP(t) 0UL  /* the user instruction pointer: not tracked */
 #define get_task_comm(buf, t) ({ memcpy(buf, (t)->comm, TASK_COMM_LEN); buf; })
 static inline unsigned int memalloc_noreclaim_save(void) { return 0; }
