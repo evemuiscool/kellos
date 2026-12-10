@@ -260,6 +260,7 @@ pub mod errno {
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
     pub const ETIMEDOUT: i64 = 110;
+    pub const EDEADLK: i64 = 35;
     pub const ECONNREFUSED: i64 = 111;
     pub const EHOSTUNREACH: i64 = 113;
     pub const EALREADY: i64 = 114;

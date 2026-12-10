@@ -289,6 +289,73 @@ static void t_robust(void) {
     ok();
 }
 
+/* ---- priority-inheritance mutexes (FUTEX_LOCK_PI / UNLOCK_PI) ---- */
+static pthread_mutex_t pim;
+static long pi_counter;
+static atomic_int pi_holding;
+static void *pi_worker(void *a) {
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&pim);
+        long v = pi_counter;
+        if (i % 500 == 0) sched_yield(); /* let the others pile up in the kernel */
+        pi_counter = v + 1;
+        pthread_mutex_unlock(&pim);
+    }
+    return 0;
+}
+static void *pi_holder(void *a) {
+    pthread_mutex_lock(&pim);
+    atomic_store(&pi_holding, 1);
+    sleep_ms(150);
+    pthread_mutex_unlock(&pim);
+    return 0;
+}
+static void *pi_robust_owner(void *a) { pthread_mutex_lock(&pim); return 0; /* exits holding it */ }
+static void t_pi(void) {
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    CHECK(pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT) == 0, "setprotocol");
+    int r = pthread_mutex_init(&pim, &ma);
+    CHECK(r == 0, "PI mutex init returned %d (no PI futexes?)", r);
+    /* Contention: the count is exact. */
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, pi_worker, 0);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    CHECK(pi_counter == 8000, "counter %ld, want 8000", pi_counter);
+    /* Held by another thread: trylock is EBUSY, a timed lock times out, a plain lock
+     * sleeps in the kernel until the owner unlocks. */
+    pthread_t h;
+    atomic_store(&pi_holding, 0);
+    pthread_create(&h, 0, pi_holder, 0);
+    while (!atomic_load(&pi_holding)) sched_yield();
+    r = pthread_mutex_trylock(&pim);
+    CHECK(r == EBUSY, "trylock returned %d, want EBUSY", r);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 30 * 1000000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    r = pthread_mutex_timedlock(&pim, &ts);
+    CHECK(r == ETIMEDOUT, "timedlock returned %d, want ETIMEDOUT", r);
+    long t0 = now_ms();
+    CHECK(pthread_mutex_lock(&pim) == 0, "lock");
+    CHECK(now_ms() - t0 >= 50, "lock returned before the owner unlocked");
+    pthread_mutex_unlock(&pim);
+    pthread_join(h, 0);
+    pthread_mutex_destroy(&pim);
+    /* Robust + PI: the owner dies holding it. */
+    pthread_mutexattr_setrobust(&ma, PTHREAD_MUTEX_ROBUST);
+    CHECK(pthread_mutex_init(&pim, &ma) == 0, "robust PI init");
+    pthread_create(&h, 0, pi_robust_owner, 0);
+    pthread_join(h, 0);
+    r = pthread_mutex_lock(&pim);
+    CHECK(r == EOWNERDEAD, "robust PI lock returned %d, want EOWNERDEAD", r);
+    pthread_mutex_consistent(&pim);
+    pthread_mutex_unlock(&pim);
+    CHECK(pthread_mutex_lock(&pim) == 0, "robust PI relock");
+    pthread_mutex_unlock(&pim);
+    ok();
+}
+
 /* ---- TLB shootdown: another CPU must stop seeing a page we replaced ---- */
 static volatile int *page;
 static atomic_int seen;
@@ -509,7 +576,7 @@ static void t_exec_child(const char *want) {
 struct { const char *name; void (*fn)(void); int in_all; } cases[] = {
     { "basic", t_basic, 1 }, { "tls", t_tls, 1 }, { "condvar", t_condvar, 1 }, { "barrier", t_barrier, 1 },
     { "many", t_many, 1 }, { "signal_thread", t_signal_thread, 1 }, { "signal_process", t_signal_process, 1 },
-    { "fds", t_fds, 1 }, { "proc", t_proc, 1 }, { "robust", t_robust, 1 }, { "tlb", t_tlb, 1 },
+    { "fds", t_fds, 1 }, { "proc", t_proc, 1 }, { "robust", t_robust, 1 }, { "pi", t_pi, 1 }, { "tlb", t_tlb, 1 },
     { "fork", t_fork, 1 }, { "stop", t_stop, 1 }, { "spawn", t_spawn, 1 }, { "cancel", t_cancel, 1 }, { "unmap", t_unmap, 1 },
     { "exitgroup", t_exitgroup, 0 }, { "mainexit", t_mainexit, 0 }, { "segv", t_segv, 0 }, { "exec", t_exec, 0 },
 };

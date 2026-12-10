@@ -37,7 +37,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
 
 const CASES: &[&str] = &["basic", "tls", "condvar", "barrier", "many", "signal_thread", "signal_process", "fds",
-                         "proc", "robust", "tlb", "fork", "stop", "spawn", "cancel", "unmap"];
+                         "proc", "robust", "pi", "tlb", "fork", "stop", "spawn", "cancel", "unmap"];
 
 fn have_musl() -> bool {
     let ok = programs::ROOT_FILES.iter().any(|(p, _, _)| *p == "/usr/bin/threadtest");

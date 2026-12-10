@@ -1,6 +1,9 @@
 //! futex(2): FUTEX_WAIT / FUTEX_WAKE and their BITSET forms, with timeouts;
 //! FUTEX_REQUEUE / FUTEX_CMP_REQUEUE and FUTEX_WAKE_OP (condition variables, older
-//! glibc). Priority-inheritance futexes are not supported (ENOSYS).
+//! glibc). Priority-inheritance futexes (FUTEX_LOCK_PI, LOCK_PI2, TRYLOCK_PI,
+//! UNLOCK_PI): the ownership protocol only, with no priority boosting (the scheduler has
+//! no priorities to lend). REQUEUE_PI is not supported (ENOSYS); glibc's condition
+//! variables don't use it.
 //!
 //! Waiters are kept per key in one table. A private futex (FUTEX_PRIVATE_FLAG) is keyed
 //! by (address space, virtual address); a shared one by the physical address of the
@@ -26,7 +29,11 @@ pub const FUTEX_WAKE: u64 = 1;
 pub const FUTEX_REQUEUE: u64 = 3;
 pub const FUTEX_CMP_REQUEUE: u64 = 4;
 pub const FUTEX_WAKE_OP: u64 = 5;
+pub const FUTEX_LOCK_PI: u64 = 6;
+pub const FUTEX_UNLOCK_PI: u64 = 7;
+pub const FUTEX_TRYLOCK_PI: u64 = 8;
 pub const FUTEX_WAIT_BITSET: u64 = 9;
+pub const FUTEX_LOCK_PI2: u64 = 13;
 pub const FUTEX_WAKE_BITSET: u64 = 10;
 pub const FUTEX_PRIVATE_FLAG: u64 = 128;
 pub const FUTEX_CLOCK_REALTIME: u64 = 256;
@@ -103,6 +110,24 @@ pub fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3:
         FUTEX_REQUEUE => requeue(uaddr, uaddr2, private, val as u32, timeout as u32, None),
         FUTEX_CMP_REQUEUE => requeue(uaddr, uaddr2, private, val as u32, timeout as u32, Some(val3 as u32)),
         FUTEX_WAKE_OP => wake_op(uaddr, uaddr2, private, val as u32, timeout as u32, val3 as u32),
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            // Absolute. LOCK_PI's clock is always CLOCK_REALTIME (and FUTEX_CLOCK_REALTIME
+            // is refused with it, as on Linux); LOCK_PI2's is CLOCK_MONOTONIC unless asked.
+            let realtime = op & 127 == FUTEX_LOCK_PI || op & FUTEX_CLOCK_REALTIME != 0;
+            if op & 127 == FUTEX_LOCK_PI && op & FUTEX_CLOCK_REALTIME != 0 { return Err(ENOSYS); }
+            let deadline = if timeout == 0 { None } else {
+                let [s, ns]: [u64; 2] = crate::syscall::read_user(timeout)?;
+                if ns >= 1_000_000_000 { return Err(EINVAL); }
+                let at = s.saturating_mul(1_000_000_000).saturating_add(ns);
+                Some(if realtime {
+                    let now = crate::time::realtime_ns();
+                    crate::time::monotonic_ns().saturating_add(at.saturating_sub(now))
+                } else { at })
+            };
+            lock_pi(uaddr, private, deadline, false)
+        }
+        FUTEX_TRYLOCK_PI => lock_pi(uaddr, private, None, true),
+        FUTEX_UNLOCK_PI => unlock_pi(uaddr, private),
         _ => Err(ENOSYS),
     }
 }
@@ -261,6 +286,110 @@ fn wake_op(uaddr: u64, uaddr2: u64, private: bool, n: u32, n2: u32, encoded: u32
     let count = woken.len() as u64;
     wake_list(woken);
     Ok(count)
+}
+
+/// Is `tid` a live thread (a PI futex's owner must be)?
+fn thread_alive(tid: u32) -> bool {
+    process::with_sched(|s| s.procs.get(&(tid as Pid)).is_some_and(|p| !p.is_dead()))
+}
+
+/// FUTEX_LOCK_PI / LOCK_PI2 / TRYLOCK_PI. The word holds the owner's TID, plus
+/// FUTEX_WAITERS while anyone sleeps here (so its unlock comes to the kernel) and
+/// FUTEX_OWNER_DIED once a robust owner died holding it (kept for the next owner, so
+/// glibc reports EOWNERDEAD). A free word is taken for the caller; otherwise the caller
+/// sets FUTEX_WAITERS, sleeps until an unlock (or a dying owner) wakes it, and tries
+/// again. No handoff: a woken waiter competes like anyone else, which is what keeps
+/// timeouts and robust cleanup simple. Returns 0 holding the lock.
+fn lock_pi(uaddr: u64, private: bool, deadline: Option<u64>, try_only: bool) -> Result<u64, i64> {
+    let k = key(uaddr, private)?;
+    crate::syscall::check_user(uaddr, 4, true)?;
+    let me = process::current_pid() as u32;
+    loop {
+        let w;
+        {
+            let mut t = TABLE.lock();
+            let v = match crate::uaccess::load_u32(uaddr) {
+                Ok(v) => v,
+                Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, true)?; continue; }
+            };
+            let owner = v & FUTEX_TID_MASK;
+            if owner == 0 {
+                let waiting = t.get(&k).is_some_and(|q| !q.is_empty());
+                let new = me | (v & FUTEX_OWNER_DIED) | if waiting { FUTEX_WAITERS } else { 0 };
+                match crate::uaccess::cmpxchg_u32(uaddr, v, new) {
+                    Ok(cur) if cur == v => return Ok(0),
+                    Ok(_) => continue,
+                    Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, true)?; continue; }
+                }
+            }
+            if owner == me { return Err(EDEADLK); }
+            if try_only { return Err(EAGAIN); }
+            // An owner that is gone without robust cleanup can never unlock it. But it may
+            // have unlocked in user space (no syscall, so TABLE doesn't stop it) and exited
+            // since we read the word: then the word has changed, so look again (Linux's
+            // handle_exit_race).
+            if !thread_alive(owner) {
+                match crate::uaccess::load_u32(uaddr) {
+                    Ok(cur) if cur != v => continue,
+                    _ => return Err(ESRCH),
+                }
+            }
+            if v & FUTEX_WAITERS == 0 {
+                match crate::uaccess::cmpxchg_u32(uaddr, v, v | FUTEX_WAITERS) {
+                    Ok(cur) if cur == v => {}
+                    Ok(_) => continue,
+                    Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, true)?; continue; }
+                }
+            }
+            w = Arc::new(Waiter { pid: me as Pid, bitset: BITSET_MATCH_ANY, woken: AtomicBool::new(false), key: SpinLock::new(k), wq: WaitQueue::new() });
+            t.entry(k).or_default().push_back(w.clone());
+        }
+        // Linux restarts an interrupted LOCK_PI whatever the timeout (it is absolute).
+        let r = process::wait_interruptible(&[&w.wq], deadline, ERESTARTSYS, || w.woken.load(Ordering::Acquire));
+        if w.woken.load(Ordering::Acquire) { continue; }
+        let mut t = TABLE.lock();
+        if let Some(q) = t.get_mut(&k) {
+            q.retain(|x| !Arc::ptr_eq(x, &w));
+            if q.is_empty() { t.remove(&k); }
+        }
+        drop(t);
+        if w.woken.load(Ordering::Acquire) { continue; }
+        match r {
+            Ok(true) => continue,
+            Ok(false) => return Err(ETIMEDOUT),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// FUTEX_UNLOCK_PI: the caller must own the word. It becomes free (FUTEX_WAITERS kept
+/// while others still sleep, so their unlock comes here too) and one waiter is woken
+/// to take it.
+fn unlock_pi(uaddr: u64, private: bool) -> Result<u64, i64> {
+    let k = key(uaddr, private)?;
+    crate::syscall::check_user(uaddr, 4, true)?;
+    let me = process::current_pid() as u32;
+    let mut woken = Vec::new();
+    {
+        let mut t = loop {
+            let t = TABLE.lock();
+            let v = match crate::uaccess::load_u32(uaddr) {
+                Ok(v) => v,
+                Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, true)?; continue; }
+            };
+            if v & FUTEX_TID_MASK != me { return Err(EPERM); }
+            let others = t.get(&k).map_or(0, |q| q.len()) > 1;
+            let new = if others { FUTEX_WAITERS } else { 0 };
+            match crate::uaccess::cmpxchg_u32(uaddr, v, new) {
+                Ok(cur) if cur == v => break t,
+                Ok(_) => continue,
+                Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, true)?; }
+            }
+        };
+        take_waiters(&mut t, k, 1, BITSET_MATCH_ANY, &mut woken);
+    }
+    wake_list(woken);
+    Ok(0)
 }
 
 /// Wake up to `n` waiters on the current process's word `uaddr`, whether they wait on
