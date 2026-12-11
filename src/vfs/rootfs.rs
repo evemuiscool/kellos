@@ -65,7 +65,8 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     f("shells", b"/bin/sh\n/bin/ash\n/bin/bash\n");
     f("profile", b"export PS1='\\w \\$ '\n\
 [ -n \"$BASH_VERSION\" ] && [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n\
-cat /etc/motd\n");
+cat /etc/motd\n\
+for f in /disk/etc/profile.d/*.sh; do [ -r \"$f\" ] && . \"$f\"; done; unset f\n");
     // Interactive bash: coloured prompt, history kept on the persistent disk, the usual
     // aliases. ~/.bashrc (if any) is read last, so it can override all of this.
     f("bash.bashrc", br#"export SHELL=/bin/bash
