@@ -3,7 +3,7 @@
 //! through here.
 //!
 //! Registered here: mem (1: mem 1, null 3, zero 5, full 7, random 8, urandom 9, kmsg 11),
-//! tty (4: tty0 0) and tty aux (5: tty 0, console 1), input (13: mice 63, eventN
+//! tty (4: tty0 0) and tty aux (5: tty 0, console 1, ptmx 2), pts (136; pty.rs), input (13: mice 63, eventN
 //! 64 + N; drivers/input), fb (29). C drivers register
 //! through `register_dyn` (src/kc/chrdev.rs, dynamic majors from 254 down); future
 //! /dev/nvidia* (major 195) will come that way.
@@ -66,7 +66,8 @@ pub fn open_fops(rdev: u64) -> Result<Arc<dyn FileOps>> {
 pub fn init() {
     let _ = register(MEM_MAJOR, "mem", open_mem);
     let _ = register(TTY_MAJOR, "tty", open_tty_minor);
-    let _ = register(TTYAUX_MAJOR, "/dev/tty", open_tty_minor);
+    let _ = register(TTYAUX_MAJOR, "/dev/tty", open_ttyaux);
+    crate::pty::init();
     crate::fbdev::init();
     crate::drivers::input::init(); // input (13): /dev/input/mice, /dev/input/eventN
 }
@@ -234,6 +235,20 @@ impl FileOps for TtyDev {
 }
 
 fn open_tty_minor(_minor: u32) -> Result<Arc<dyn FileOps>> { Ok(Arc::new(TtyDev)) }
+
+/// Major 5: /dev/tty (0: the caller's controlling terminal: its pty, else the
+/// console), /dev/console (1), /dev/ptmx (2: a new pseudo-terminal).
+fn open_ttyaux(minor: u32) -> Result<Arc<dyn FileOps>> {
+    match minor {
+        0 => match process::with_current(|p| p.ctty.clone()) {
+            Some(pty) => Ok(crate::pty::slave_of(&pty)),
+            None => Ok(Arc::new(TtyDev)),
+        },
+        1 => Ok(Arc::new(TtyDev)),
+        crate::pty::PTMX_MINOR => crate::pty::open_master(),
+        _ => Err(ENXIO),
+    }
+}
 
 /// /proc/devices.
 pub fn proc_devices() -> Vec<u8> {

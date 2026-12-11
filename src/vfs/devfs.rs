@@ -71,6 +71,7 @@ pub fn mount_on(target: &Path) -> Result<()> {
         ("null", 0o666, MEM_MAJOR, 3), ("zero", 0o666, MEM_MAJOR, 5), ("full", 0o666, MEM_MAJOR, 7),
         ("random", 0o666, MEM_MAJOR, 8), ("urandom", 0o666, MEM_MAJOR, 9), ("kmsg", 0o644, MEM_MAJOR, 11),
         ("tty", 0o666, TTYAUX_MAJOR, 0), ("console", 0o600, TTYAUX_MAJOR, 1), ("tty0", 0o620, TTY_MAJOR, 0),
+        ("ptmx", 0o666, TTYAUX_MAJOR, crate::pty::PTMX_MINOR),
     ] {
         tmpfs::add_node(&root, name, S_IFCHR | mode, makedev(major, minor));
     }
@@ -84,6 +85,7 @@ pub fn mount_on(target: &Path) -> Result<()> {
     tmpfs::add_symlink(&root, "stdout", "/proc/self/fd/1");
     tmpfs::add_symlink(&root, "stderr", "/proc/self/fd/2");
     tmpfs::add_dir(&root, "shm", 0o1777);
+    tmpfs::add_dir(&root, "pts", 0o755);
     for (name, mode, rdev) in core::mem::take(&mut *PENDING.lock()) {
         if let Some((dir, leaf)) = parent_dir(&root, &name, true) {
             tmpfs::add_node(&dir, leaf, S_IFCHR | (mode & 0o7777), rdev);

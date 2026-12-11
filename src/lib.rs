@@ -43,6 +43,7 @@ pub mod page;
 pub mod pat;
 pub mod pci;
 pub mod pipe;
+pub mod pty;
 pub mod process;
 pub mod ramdisk;
 pub mod programs;

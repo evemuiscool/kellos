@@ -492,10 +492,21 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::UMASK => Ok(process::with_current(|p| core::mem::replace(&mut p.umask, a0 as u32 & 0o777)) as u64),
         nr::SETSID => process::with_sched(|s| {
             let tgid = s.procs[&process::current_pid()].tgid;
-            for t in s.group_threads(tgid) { s.procs.get_mut(&t).unwrap().pgid = tgid; }
+            // A process group leader can't (its group would straddle two sessions).
+            if s.procs.values().any(|p| p.pgid == tgid && p.tgid != tgid) { return Err(EPERM); }
+            for t in s.group_threads(tgid) {
+                let p = s.procs.get_mut(&t).unwrap();
+                p.pgid = tgid;
+                p.sid = tgid;
+                p.ctty = None;
+            }
             Ok(tgid)
         }),
-        nr::GETSID => Ok(process::INIT_PID.load(Ordering::Relaxed)),
+        nr::GETSID => process::with_sched(|s| {
+            let pid = if a0 == 0 { process::current_pid() } else { a0 };
+            let p = s.procs.get(&pid).filter(|p| p.pid != 0 && !p.is_dead()).ok_or(ESRCH)?;
+            Ok(if p.sid == 0 { process::INIT_PID.load(Ordering::Relaxed) } else { p.sid })
+        }),
         nr::GETRLIMIT => sys_prlimit(0, a0, 0, a1),
         nr::PRLIMIT64 => sys_prlimit(a0, a1, a2, a3),
         nr::GETRUSAGE => sys_getrusage(a0, a1),

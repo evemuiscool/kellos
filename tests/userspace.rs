@@ -243,6 +243,14 @@ fn eventfd_counter_semaphore_poll() {
 }
 
 #[test_case]
+fn pseudo_terminals() {
+    let (st, out) = run("/usr/bin/ptytest", &["ptytest"], "");
+    assert!(out.contains("all pty tests passed"), "{}", out);
+    assert_eq!(st, exited(0));
+    assert_eq!(rust_os::pty::count(), 0, "ptys left behind");
+}
+
+#[test_case]
 fn unix_sockets() {
     let (st, out) = run("/usr/bin/unixtest", &["unixtest"], "");
     for c in ["pair_stream", "pair_msgs", "path", "abstract_dgram", "rights", "ns"] {

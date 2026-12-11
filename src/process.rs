@@ -204,6 +204,10 @@ pub struct Process {
     /// The parent process (a tgid); the same for every thread of the group.
     pub ppid: Pid,
     pub pgid: Pid,
+    /// Session (setsid); 0: the kernel's, whose terminal is the console.
+    pub sid: Pid,
+    /// Controlling terminal, if a pseudo-terminal (TIOCSCTTY); else the console.
+    pub ctty: Option<Arc<crate::pty::Pty>>,
     pub name: String,
     pub state: State,
     pub kind: Kind,
@@ -274,7 +278,7 @@ impl Process {
     /// A task with nothing in it yet.
     fn new(pid: Pid, ppid: Pid, name: String, kind: Kind, fx: Box<FxArea>) -> Process {
         Process {
-            pid, tgid: pid, ppid, pgid: pid, name, state: State::Running, kind, on_rq: false, on_cpu: false, cpu: 0, affinity: None, wchan: None,
+            pid, tgid: pid, ppid, pgid: pid, sid: 0, ctty: None, name, state: State::Running, kind, on_rq: false, on_cpu: false, cpu: 0, affinity: None, wchan: None,
             kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
             fds: new_fd_table(Vec::new()), fs: None, exe_path: None,
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
@@ -1203,6 +1207,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     if f & CLONE_SIGHAND != 0 && f & CLONE_VM == 0 { return Err(EINVAL); }
     if f & CLONE_SETTLS != 0 && a.tls >= USER_END { return Err(EPERM); } // must be a user address
     let thread = f & CLONE_THREAD != 0;
+    let (sid, ctty) = with_current(|p| (p.sid, p.ctty.clone()));
     let (tgid, my_ppid, parent_mm, fds, fsc, pgid, sig, name, cmdline, exe, exe_path, umask, strace, child_wq, my_esig) = with_current(|p| {
         let sp = p.space.clone().expect("clone from kernel thread");
         let fds = if f & CLONE_FILES != 0 { p.fds.clone() } else { new_fd_table(p.fds.lock().clone()) };
@@ -1233,6 +1238,8 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
         p.exit_signal = if f & CLONE_PARENT != 0 { my_esig } else { a.exit_signal };
     }
     p.pgid = pgid;
+    p.sid = sid;
+    p.ctty = ctty;
     p.kernel_rsp = kernel_rsp;
     p.kstack = Some(kstack);
     p.space = Some(child_mm);
