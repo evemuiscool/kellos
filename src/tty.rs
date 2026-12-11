@@ -278,6 +278,7 @@ fn take_ready(out: &mut [u8], upto_newline: bool) -> usize {
 pub fn read(out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
     if out.is_empty() { return Ok(0); }
     background_check(crate::signal::SIGTTIN)?;
+    crate::splash::end(); // someone wants console input: show them the console
     let t = termios();
     let canon = t.lflag & ICANON != 0;
     let (vmin, vtime) = (t.cc[VMIN] as usize, t.cc[VTIME] as u64);

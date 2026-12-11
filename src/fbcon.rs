@@ -125,6 +125,7 @@ struct Fb {
     scale: usize,
     palette: [u32; 16],
     font: Font,
+    info: FrameBufferInfo,
 }
 
 struct State {
@@ -164,7 +165,7 @@ pub fn init(virt: u64, info: FrameBufferInfo) -> (usize, usize) {
     let rows = (info.height / (font.height * scale)).min(MAX_ROWS);
     let fb = Fb {
         base: virt, pitch: info.stride * info.bytes_per_pixel, bpp: info.bytes_per_pixel,
-        width: info.width, height: info.height, scale, palette, font,
+        width: info.width, height: info.height, scale, palette, font, info,
     };
     // Clear the whole screen once (margins included).
     for y in 0..fb.height {
@@ -197,15 +198,44 @@ pub fn info() -> Option<FbInfo> {
 /// KDSETMODE: in graphics mode the console stops drawing (a program has the screen);
 /// back in text mode it redraws everything.
 pub fn set_graphics(on: bool) {
+    if on { crate::splash::end_quietly(); } // the program draws over it
     let was = GRAPHICS.swap(on, Ordering::AcqRel);
-    if was && !on {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut w = crate::vga::WRITER.lock();
-            { let mut st = FB.lock(); st.shown.fill(0); st.shown_cursor = None; }
-            w.invalidate();
-            w.flush();
-        });
-    }
+    if was && !on { redraw(); }
+}
+
+/// Clear the whole screen (the margins around the cell grid too) and redraw the
+/// console: after graphics mode or the splash.
+pub fn redraw() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut w = crate::vga::WRITER.lock();
+        {
+            let mut st = FB.lock();
+            if let Some(fb) = st.fb.as_ref() {
+                for y in 0..fb.height { for x in 0..fb.width { fb.put_pixel(x, y, fb.palette[0]); } }
+            }
+            st.shown.fill(0);
+            st.shown_cursor = None;
+        }
+        w.invalidate();
+        w.flush();
+    });
+}
+
+/// The framebuffer's size in pixels, if there is one.
+pub fn screen_size() -> Option<(usize, usize)> {
+    FB.lock().fb.as_ref().map(|f| (f.width, f.height))
+}
+
+/// The boot splash: draw pixels `x0..x1` of row `y` straight onto the screen, colour
+/// `f(x)` each, while the splash is up. Checked under the lock `redraw` takes, so once
+/// the splash has ended (and the console was drawn) nothing of it is drawn any more.
+pub fn draw_splash_row(y: usize, x0: usize, x1: usize, mut f: impl FnMut(usize) -> (u8, u8, u8)) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let st = FB.lock();
+        let Some(fb) = st.fb.as_ref() else { return };
+        if graphics() || !crate::splash::active() || y >= fb.height { return; }
+        for x in x0..x1.min(fb.width) { fb.put_pixel(x, y, pixel_value(&fb.info, f(x))); }
+    });
 }
 
 pub fn graphics() -> bool { GRAPHICS.load(Ordering::Acquire) }
@@ -266,8 +296,9 @@ impl Fb {
 
 /// Draw the cells of dirty rows that changed, plus the old and new cursor cells.
 pub fn render(cells: &[u16], stride: usize, dirty: &mut [bool], width: usize, cursor: Option<(usize, usize)>) {
-    // In graphics mode rows stay dirty: they are drawn when text mode comes back.
-    if graphics() { return; }
+    // In graphics mode or under the boot splash rows stay dirty: they are drawn when
+    // the console is shown again.
+    if graphics() || crate::splash::active() { return; }
     let mut guard = FB.lock();
     let st = &mut *guard;
     let Some(fb) = st.fb.as_ref() else { return };

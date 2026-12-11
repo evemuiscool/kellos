@@ -125,6 +125,7 @@ fn keyboard_bh() {
     let mut any = false;
     loop {
         let Some(sc) = RAW.lock().pop() else { break };
+        if crate::splash::key(sc) { continue; }
         let delivered = ctrl_signal_byte(sc).is_some_and(crate::tty::interrupt);
         if !delivered && QUEUE.lock().push(sc) { any = true; }
     }

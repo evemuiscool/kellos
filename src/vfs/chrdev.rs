@@ -229,7 +229,10 @@ impl FileOps for TtyDev {
         }
     }
     fn poll(&self, _f: &File) -> PollState { (tty::available() > 0, true, false) }
-    fn poll_queues(&self, _f: &File) -> Vec<PollWait> { alloc::vec![PollWait::Static(&tty::TTY_WQ)] }
+    fn poll_queues(&self, _f: &File) -> Vec<PollWait> {
+        crate::splash::end(); // waiting for console input (readline polls before it reads)
+        alloc::vec![PollWait::Static(&tty::TTY_WQ)]
+    }
     fn seekable(&self) -> bool { false }
     fn is_tty(&self) -> bool { true }
 }

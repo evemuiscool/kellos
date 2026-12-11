@@ -22,20 +22,28 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let mut w = WRITER.lock();
         w.clear_screen();
     });
+    // The boot log goes to the console grid (and serial, klog, the USB log) but the
+    // screen shows the splash until the GUI takes over (Esc shows the log).
+    #[cfg(not(test))]
+    rust_os::splash::begin();
     println!("rust-os booting (x86_64 long mode)");
 
     rust_os::init(); // GDT/TSS, IDT, SSE, syscalls, 100 Hz timer, PIC, interrupts on
 
     let ram = rust_os::init_memory(boot_info); // heap, then ACPI + APIC + PCIe
+    rust_os::splash::show_logo();
+    rust_os::splash::progress(10);
 
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     keyboard::init(); // scancode queue, before any keyboard can deliver
     println!("usb: {}", rust_os::drivers::usb::init());
+    rust_os::splash::progress(25);
     match rust_os::ext2::init() {
         Ok(desc) => println!("/disk: {}", desc),
         Err(e) => println!("/disk: not mounted ({})", e),
     }
     if let Some(desc) = rust_os::logdisk::start() { println!("log: {}", desc); }
+    rust_os::splash::progress(35);
     let net_up = match rust_os::net::init() {
         Ok(desc) => { println!("net: {}", desc); true }
         Err(e) => { println!("net: down ({})", e); false }
@@ -43,7 +51,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if net_up { rust_os::net::netconsole_from_config(); }
     println!("hardware: {}", rust_os::hw::summary());
     process::init();
+    rust_os::splash::progress(45);
     rust_os::kc::init(); // C init calls (drivers in csrc/)
+    rust_os::splash::progress(80);
     println!("{} MiB RAM, {} MiB kernel heap, {} programs in /bin, CPU ~{} MHz", ram >> 20,
         allocator::heap_size() >> 20, programs::PROGRAMS.len(), rust_os::time::tsc_mhz());
     serial_println!("[serial] kernel up");
@@ -55,6 +65,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     statusbar::start();
     if net_up { rust_os::net::start_background(); }
     rust_os::drivers::usb::start_background();
+    rust_os::splash::done(); // the login shell starts the GUI
     init_supervisor() // pid 0 from here on
 }
 

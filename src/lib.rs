@@ -50,6 +50,7 @@ pub mod programs;
 pub mod serial;
 pub mod signal;
 pub mod smp;
+pub mod splash;
 pub mod statusbar;
 pub mod sync;
 pub mod syscall;
@@ -265,6 +266,9 @@ pub fn panic_to_screen(info: &PanicInfo) {
     unsafe {
         if vga::WRITER.is_locked() { vga::WRITER.force_unlock(); }
         fbcon::force_unlock();
+    }
+    if splash::end_for_panic() {
+        fbcon::redraw();
     }
     let mut w = vga::WRITER.lock();
     let _ = write!(w, "\x1b[0m\x1b[1;37;41mKERNEL PANIC: {}\x1b[0m\n", info);

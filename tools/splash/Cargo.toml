@@ -1,0 +1,11 @@
+[package]
+name = "splash"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host tool: renders src/splash/logo.svg into the kernel's splash asset (see src/main.rs).
+[dependencies]
+resvg = "0.51"
+
+[workspace]
