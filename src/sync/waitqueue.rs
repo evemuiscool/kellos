@@ -14,15 +14,38 @@
 //! still false re-registers on the next loop iteration. Conditions are re-evaluated
 //! after every wakeup, so spurious wakeups are harmless.
 //!
+//! Besides tasks, a queue can hold callbacks (Linux's custom wake functions, which
+//! epoll uses to watch files): every wakeup calls each one, under the queue lock, and
+//! they stay queued until `remove`d. A callback may run in hard-IRQ context, so it may
+//! only take IRQ-safe locks and wake other queues; it must not drop the last reference
+//! to anything (that happens when its owner removes it, in process context).
+//!
 //! Lock order: a queue's lock is taken before the scheduler lock (waking calls into the
-//! scheduler while holding it). Never wake a queue while holding the scheduler lock.
+//! scheduler while holding it). Never wake a queue while holding the scheduler lock. A
+//! callback takes another queue's lock inside this one's; epoll refuses watch loops,
+//! so those nestings never form a cycle.
 use super::spinlock::SpinLock;
 use crate::process::{self, Pid};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-struct Waiter { token: u64, pid: Pid }
+enum Who {
+    Task(Pid),
+    Callback(Arc<dyn Fn() + Send + Sync>),
+}
+
+struct Waiter { token: u64, who: Who }
+
+impl Waiter {
+    /// Wake it: true if it is done with this queue (a task that was asleep).
+    fn wake(&self) -> bool {
+        match &self.who {
+            Who::Task(pid) => process::wake_up_process(*pid),
+            Who::Callback(f) => { f(); false }
+        }
+    }
+}
 
 pub struct WaitQueue { waiters: SpinLock<VecDeque<Waiter>> }
 
@@ -67,14 +90,29 @@ impl WaitQueue {
     /// Register `pid` under `token` (no-op if it already is).
     pub(crate) fn add(&self, token: u64, pid: Pid) {
         let mut w = self.waiters.lock();
-        if !w.iter().any(|x| x.token == token) { w.push_back(Waiter { token, pid }); }
+        if !w.iter().any(|x| x.token == token) { w.push_back(Waiter { token, who: Who::Task(pid) }); }
     }
 
-    pub(crate) fn remove(&self, token: u64) {
-        self.waiters.lock().retain(|x| x.token != token);
+    /// Call `f` at every wakeup of this queue until `remove(token)`.
+    pub fn add_callback(&self, token: u64, f: Arc<dyn Fn() + Send + Sync>) {
+        self.waiters.lock().push_back(Waiter { token, who: Who::Callback(f) });
     }
 
-    /// Wake the oldest waiter that is asleep. Returns whether one was woken.
+    pub fn remove(&self, token: u64) {
+        // A removed callback is dropped after the lock is released.
+        let gone: VecDeque<Waiter>;
+        {
+            let mut w = self.waiters.lock();
+            if !w.iter().any(|x| x.token == token) { return; }
+            let (out, keep): (VecDeque<Waiter>, VecDeque<Waiter>) = core::mem::take(&mut *w).into_iter().partition(|x| x.token == token);
+            *w = keep;
+            gone = out;
+        }
+        drop(gone);
+    }
+
+    /// Wake the oldest waiter that is asleep (and call every callback). Returns whether
+    /// a task was woken.
     ///
     /// Waiters that are not asleep (registered, but still on their way to checking the
     /// condition, or already woken by another queue) are passed over and *stay queued*:
@@ -84,11 +122,16 @@ impl WaitQueue {
     pub fn wake_one(&self) -> bool {
         let mut w = self.waiters.lock();
         let mut i = 0;
+        let mut woke = false;
         while i < w.len() {
-            if process::wake_up_process(w[i].pid) { w.remove(i); return true; }
+            match &w[i].who {
+                Who::Callback(f) => f(),
+                Who::Task(pid) if !woke && process::wake_up_process(*pid) => { w.remove(i); woke = true; continue; }
+                Who::Task(_) => {}
+            }
             i += 1;
         }
-        false
+        woke
     }
 
     /// Wake every waiter. Returns how many were asleep. Waiters not asleep stay queued
@@ -96,7 +139,7 @@ impl WaitQueue {
     pub fn wake_all(&self) -> usize {
         let mut w = self.waiters.lock();
         let before = w.len();
-        w.retain(|x| !process::wake_up_process(x.pid));
+        w.retain(|x| !x.wake());
         before - w.len()
     }
 

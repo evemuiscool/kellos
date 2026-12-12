@@ -213,6 +213,41 @@ exit $?
 }
 
 #[test_case]
+fn python_asyncio_on_epoll() {
+    if !have_python() { return; }
+    let (st, out) = sh(r#"cat > /tmp/a.py <<'PY'
+import asyncio, selectors, select
+print("selector", type(selectors.DefaultSelector()).__name__)
+async def handle(r, w):
+    while data := await r.readline():
+        w.write(data.upper()); await w.drain()
+    w.close()
+async def client(i):
+    r, w = await asyncio.open_connection("127.0.0.1", 8124)
+    got = []
+    for j in range(20):
+        w.write(f"c{i} m{j}\n".encode()); await w.drain()
+        got.append(await r.readline())
+    w.close(); await w.wait_closed()
+    return got[-1].decode().strip()
+async def main():
+    srv = await asyncio.start_server(handle, "127.0.0.1", 8124)
+    res = await asyncio.gather(*(client(i) for i in range(8)))
+    await asyncio.wait_for(asyncio.sleep(0.05), 1)
+    p = await asyncio.create_subprocess_exec("echo", "child", stdout=asyncio.subprocess.PIPE)
+    print("sub", (await p.communicate())[0].decode().strip(), p.returncode)
+    srv.close(); await srv.wait_closed()
+    print("echoed", res[0], res[7], len(res))
+asyncio.run(main())
+PY
+python3 /tmp/a.py
+exit $?
+"#);
+    expect(&out, &["selector EpollSelector", "sub child 0", "echoed C0 M19 C7 M19 8"]);
+    assert_eq!(st, exited(0), "{}", out);
+}
+
+#[test_case]
 fn python_interactive_repl() {
     if !have_python() { return; }
     // `; exit 0` on the same line: the new REPL reads the tty in raw mode and would swallow

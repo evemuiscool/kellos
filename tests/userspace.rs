@@ -243,6 +243,16 @@ fn eventfd_counter_semaphore_poll() {
 }
 
 #[test_case]
+fn epoll() {
+    let (st, out) = run("/usr/bin/epolltest", &["epolltest"], "");
+    for c in ["errors", "level", "edge", "closing", "blocking", "nested", "sockets", "signals"] {
+        assert!(out.contains(&alloc::format!("ok {}", c)), "case {} missing:\n{}", c, out);
+    }
+    assert!(out.contains("epolltest: all ok"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
+#[test_case]
 fn pseudo_terminals() {
     let (st, out) = run("/usr/bin/ptytest", &["ptytest"], "");
     assert!(out.contains("all pty tests passed"), "{}", out);

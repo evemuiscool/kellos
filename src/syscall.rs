@@ -132,6 +132,12 @@ pub mod nr {
     pub const PIPE2: u64 = 293;
     pub const EVENTFD: u64 = 284;
     pub const EVENTFD2: u64 = 290;
+    pub const EPOLL_CREATE: u64 = 213;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const EPOLL_CREATE1: u64 = 291;
+    pub const EPOLL_PWAIT2: u64 = 441;
     pub const MEMFD_CREATE: u64 = 319;
     pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
     pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
@@ -465,6 +471,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     }
     let r: SysResult = (|| -> SysResult {
         if let Some(r) = crate::vfs::syscalls::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
+        if let Some(r) = crate::vfs::epoll::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
         Ok(match f.rax {
         nr::MADVISE => crate::mm::syscalls::sys_madvise(a0, a1, a2),
         nr::MLOCK => crate::mm::syscalls::sys_mlock(a0, a1, 0),

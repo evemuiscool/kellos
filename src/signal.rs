@@ -449,6 +449,18 @@ pub fn sys_rt_sigpending(set: u64, size: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// Block `mask` instead until `restore_temporary_mask`, or until a signal's handler
+/// returns (ppoll/epoll_pwait-style: the handler runs with the old mask saved in its
+/// frame).
+pub fn set_temporary_mask(mask: u64) {
+    process::with_current(|p| { p.sig.saved_mask = Some(p.sig.blocked); p.sig.blocked = mask & !UNBLOCKABLE; });
+}
+
+/// The mask from before `set_temporary_mask` (no signal was taken during the call).
+pub fn restore_temporary_mask() {
+    process::with_current(|p| if let Some(m) = p.sig.saved_mask.take() { p.sig.blocked = m });
+}
+
 /// rt_sigsuspend / pause: wait for a signal (with `mask` temporarily blocked).
 pub fn sys_sigsuspend(mask: Option<u64>) -> Result<u64, i64> {
     if let Some(m) = mask {

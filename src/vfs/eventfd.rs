@@ -5,7 +5,7 @@
 //! one off; it sleeps while the counter is 0. poll: readable while the counter is
 //! non-zero, writable while 1 more fits. NVIDIA's libcuda makes one at cuInit.
 //!
-//! The files live on an internal "anon_inodefs" mount, as on Linux (/proc/<pid>/fd
+//! These files (and epoll's) live on an internal "anon_inodefs" mount, as on Linux (/proc/<pid>/fd
 //! shows "anon_inode:[eventfd]").
 use super::file::{File, FileOps, PollState, PollWait};
 use super::inode::{InodeMeta, InodeOps};
@@ -126,16 +126,22 @@ fn mnt() -> &'static Arc<Mount> {
     })
 }
 
-/// A new eventfd starting at `initval`. `flags`: O_NONBLOCK, EFD_SEMAPHORE.
-pub fn new_eventfd(initval: u32, flags: u32) -> FileRef {
+/// A file on the anon_inodefs mount: `name` is what /proc/<pid>/fd shows after
+/// "anon_inode:" (e.g. "[eventfd]"); `private` goes in `File::private`.
+pub fn new_anon_file(name: &str, flags: u32, fops: Arc<dyn FileOps>, private: Box<dyn core::any::Any + Send>) -> FileRef {
     let m = mnt();
     let now = super::Timespec::now();
     let meta = InodeMeta { mode: 0o600, nlink: 1, atime: now, mtime: now, ctime: now, ..Default::default() };
     let inode: InodeRef = Inode::new(&m.sb, NEXT_INO.fetch_add(1, Ordering::Relaxed), meta, Box::new(AnonInodeOps), None);
-    let d = Dentry::new_anon(&m.sb, Some(m.root.clone()), "[eventfd]", inode);
+    let d = Dentry::new_anon(&m.sb, Some(m.root.clone()), name, inode);
     let path = Path { mnt: m.clone(), dentry: d };
-    let e = Arc::new(EventFd { count: SpinLockNoIrq::new(initval as u64), semaphore: flags & EFD_SEMAPHORE != 0, wq: WaitQueue::new_arc() });
-    let f = File::new(path, (flags & O_NONBLOCK) | O_RDWR, Arc::new(EventFdFile));
-    *f.private.lock() = Some(Box::new(e));
+    let f = File::new(path, flags, fops);
+    *f.private.lock() = Some(private);
     f
+}
+
+/// A new eventfd starting at `initval`. `flags`: O_NONBLOCK, EFD_SEMAPHORE.
+pub fn new_eventfd(initval: u32, flags: u32) -> FileRef {
+    let e = Arc::new(EventFd { count: SpinLockNoIrq::new(initval as u64), semaphore: flags & EFD_SEMAPHORE != 0, wq: WaitQueue::new_arc() });
+    new_anon_file("[eventfd]", (flags & O_NONBLOCK) | O_RDWR, Arc::new(EventFdFile), Box::new(e))
 }

@@ -41,9 +41,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Pseudo-terminals ✅
 - Pipes ✅
 - poll / select ✅
+- epoll (level, edge, one-shot, nested) ✅
 - eventfd, memfd ✅
 - futexes (PI and robust too) ✅
-- epoll ❌
 - Anonymous mmap, private and shared ✅
 - File-backed mmap, private and shared ✅
 - mprotect, mremap, madvise, mincore, msync, mlock ✅

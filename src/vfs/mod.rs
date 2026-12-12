@@ -27,6 +27,7 @@ pub mod bdev;
 pub mod chrdev;
 pub mod dentry;
 pub mod devfs;
+pub mod epoll;
 pub mod eventfd;
 pub mod file;
 pub mod inode;
