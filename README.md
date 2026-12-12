@@ -7,122 +7,137 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 ## Kernel
 
-- UEFI boot (bootloader 0.11, OVMF in QEMU); legacy BIOS boot as a fallback ✅
-- Higher-half kernel (0xFFFF_FFFF_8000_0000), fixed PML4 slot map ✅
-- Paging and per-process address spaces: VMAs (split/merge, gap finder), `/proc/<pid>/maps`, `smaps` ✅
-- Buddy physical frame allocator (4 KiB..4 MiB blocks, DMA32 zone), memory reclaimed on exit/exec/munmap/COW ✅
-- Kernel heap, grows on demand (own PML4 slot, up to 64 GiB) ✅
-- vmalloc / ioremap with guard pages; PAT (WB/WC/UC/UC-/WT) ✅
-- DMA API: coherent buffers, streaming maps, scatter-gather (no IOMMU yet) ✅
+- UEFI boot, legacy BIOS fallback ✅
+- Boot splash (logo + progress bar; Esc shows the log) ✅
+- Higher-half kernel ✅
+- Paging, per-process address spaces ✅
+- Buddy frame allocator ✅
+- Growable kernel heap ✅
+- vmalloc / ioremap, PAT ✅
+- DMA API (coherent, streaming, scatter-gather) ✅
+- IOMMU ❌
 - Copy-on-write fork ✅
-- Demand paging (zero-fill, file pages from the page cache with fault-around, stack growth) ✅
-- Swap: partitions and swap files (`mkswap`/`swapon`/`swapoff`, priorities, `/proc/swaps`); page-table scanning with a second chance (no reverse map), clustered I/O and swap-in read-ahead; `mlock` keeps pages in ✅
-- Preemptive multitasking (100 Hz) ✅
+- Demand paging ✅
+- Swap (partitions and files) ✅
+- Preemptive multitasking ✅
 - Ring 3 user mode ✅
-- Multi-core (SMP): every CPU in the MADT started (INIT-SIPI-SIPI, real-mode trampoline), one shared run queue, per-CPU idle tasks, ticks and clock events, reschedule/timer IPIs, synchronous TLB shootdowns, per-CPU ksoftirqd; `/proc/cpuinfo`, `nproc`, `getcpu` ✅
-- Local APIC (timer = 100 Hz tick) + I/O APIC routing with MADT overrides; 8259 masked ✅
-- MSI / MSI-X with an IDT vector allocator ✅
-- Threads: `clone`/`clone3` with `CLONE_THREAD`, thread groups (getpid/gettid, exit vs exit_group, execve from a thread), per-thread signal masks with process-wide dispositions, tgkill, futex requeue/wake-op, robust futexes, `/proc/<pid>/task`; musl and glibc pthreads (tests/threads.rs) ✅
-- ELF executables, mapped from the page cache (shared between processes): static, PIE, and dynamically linked through their `PT_INTERP` dynamic linker ✅
-- Shared libraries: musl's `libc.so`/dynamic linker in `/lib`, `dlopen`; the host's glibc, libstdc++ and Debian binaries run too (`tools/install-glibc.sh`) ✅
+- SMP (multi-core) ✅
+- Local APIC + I/O APIC ✅
+- MSI / MSI-X ✅
+- Threads (musl and glibc pthreads) ✅
+- ELF executables: static, PIE, dynamic ✅
+- Shared libraries, `dlopen` ✅
+- glibc programs from Debian ✅
 - `#!` scripts ✅
-- Drivers live in `src/drivers/<class>/` (Rust: `block`, `net`, `input`, `usb`) and `csrc/drivers/` (C); the subsystems they plug into (block layer, network stack, VFS) stay outside ✅
-- Freestanding C in the kernel (`csrc/`): Linux-style C API (printk, kmalloc, spinlocks/mutexes/wait queues, timers, work, kthreads, PCI drivers, MSI/MSI-X, DMA, char devices with ioctl/mmap/poll), stack protector, ABI layout checked at boot, prebuilt objects via `RUSTOS_KC_OBJECTS`; reference C driver for QEMU's edu device. See [csrc/README.md](csrc/README.md) ✅
+- C drivers in the kernel (Linux-style API, see [csrc/README.md](csrc/README.md)) ✅
 
 ## System calls and processes
 
-- Linux x86_64 syscall ABI (~100 calls) ✅
-- fork / execve / wait4 / exit ✅
+- Linux x86_64 syscall ABI (see [SYSCALLS.md](SYSCALLS.md)) ✅
+- fork / vfork / execve / wait4 / exit ✅
 - POSIX signals with handlers ✅
-- Job control (Ctrl+Z, `fg`, `bg`, stop/continue) ✅
+- Job control (Ctrl+Z, `fg`, `bg`) ✅
 - Process groups and foreground terminal ✅
+- Pseudo-terminals ✅
 - Pipes ✅
 - poll / select ✅
+- eventfd, memfd ✅
+- futexes (PI and robust too) ✅
 - epoll ❌
 - Anonymous mmap, private and shared ✅
-- File-backed mmap: `MAP_PRIVATE` (copy-on-write) and `MAP_SHARED` (written back by msync/fsync/munmap/exit/flusher; `SIGBUS` past EOF) ✅
-- Enforced mprotect, mremap, madvise, mincore, msync ✅
+- File-backed mmap, private and shared ✅
+- mprotect, mremap, madvise, mincore, msync, mlock ✅
 - Users and permissions (everyone is root) ❌
 
 ## Filesystems
 
-- In-memory root filesystem (`/bin`, `/etc`, `/tmp`) ✅
-- `/proc` (ps, meminfo, uptime, per-process info) ✅
-- `/dev` (null, zero, random, tty, `/dev/fd/N`, `/dev/mem`, `/dev/fb0`, `/dev/input/*`) ✅
-- ext2 read/write at `/disk`: from the bootloader ramdisk, a GPT partition named `RUSTOS`, or (only under a hypervisor) a whole emulated disk ✅
-- GPT partition tables (CRC-checked, backup header), MBR fallback; `/proc/partitions` ✅
-- Kernel log ring: `/proc/kmsg`, `/dev/kmsg`, `dmesg` (syslog(2)) ✅
-- Symlinks ❌
-- Hard links on ext2 ✅
-- ext3 and ext4, read-only (`mount -t ext4`): extent trees, 64-bit block numbers, `flex_bg`, `meta_bg`, inline data, htree directories (read linearly), huge files, nanosecond timestamps, superblock checksum; a journal needing recovery is replayed into memory, never onto the disk ✅
-- ext3/ext4 writing, encrypted files, external journals ❌
-- FAT12/16/32 read/write (`mount -t vfat`, or `msdos` for 8.3 names only): long file names and their `NAME~1.EXT` aliases, case-insensitive lookup, `uid=`/`gid=`/`umask=`/`fmask=`/`dmask=`, the read-only attribute, FSInfo and the dirty bit; no hard links, symlinks or holes, as on Linux ✅
-- FAT ❌
+- In-memory root filesystem (tmpfs) ✅
+- `/proc` ✅
+- `/dev` ✅
+- ext2 read/write ✅
+- ext3 / ext4 read-only (journal replayed in memory) ✅
+- ext3 / ext4 writing ❌
+- FAT12 / FAT16 / FAT32 read/write (`vfat`, `msdos`) ✅
+- Long file names on FAT ✅
+- exFAT, NTFS ❌
+- Symlinks ✅
+- Hard links ✅
+- Page cache with writeback ✅
+- GPT and MBR partitions ✅
+- Persistent `/root` on the boot stick ✅
+- Kernel log (`dmesg`, `/dev/kmsg`) ✅
 
 ## Devices
 
-- Framebuffer console (UEFI GOP / VESA, any pixel format, write-combining, Terminus font) with VT100/ANSI escape codes; VGA text mode fallback ✅
-- PS/2 keyboard (probed: FADT 8042 flag, controller self-test; skipped cleanly if absent) ✅
-- USB: xHCI (BIOS handoff, MSI-X/MSI/INTx), HID boot keyboards with key repeat, one level of USB 2 hubs; `/proc/usb` ✅
-- USB mass storage (bulk-only transport, SCSI; sticks become `usb0`, `usb1`, ...) ✅
-- Kernel log on the boot stick (`RUSTOS-LOG` partition, last 8 boots, panics included; `tools/usblog.py`) ✅
-- Mice: PS/2 (8042 aux port, ImPS/2 wheel) and USB HID boot mice, hot-unplug and replug ✅
-- Input layer the Linux way: `/dev/input/eventN` (evdev: `struct input_event`, EVIOCG* ioctls, EVIOCGRAB, EVIOCSCLOCKID, poll/select), `/dev/input/mice` (merged PS/2 packets, ImPS/2 knock), `/proc/input`; `mousetest` ✅
-- Keyboards in the input layer too: PS/2 and USB keyboards are `/dev/input/eventN` (Linux key codes, autorepeat as value 2); EVIOCGRAB keeps their keys from the console ✅
-- UAS, SuperSpeed hubs, hubs behind hubs ❌
-- Serial port (COM1) ✅
-- ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
-- AHCI SATA (BIOS handoff, DMA, MSI) ✅
-- Block device layer: real disks (AHCI, ATA, NVMe) are read-only on bare metal unless built with `--features real-disk-writes`; RAM disk and QEMU disks writable; device files (`/dev/ahci0p2`) writable when the device is, nothing is mounted from it and it isn't swap ✅
-- NVMe (admin + one I/O queue pair, MSI-X, PRP lists, 512 B and 4 KiB sectors) ✅
-- Bootloader ramdisk as a block device (`ram0`) ✅
+- Framebuffer console (VT100/ANSI) ✅
+- Serial port ✅
+- PS/2 keyboard and mouse ✅
+- USB: xHCI ✅
+- USB keyboards and mice ✅
+- USB hubs (one level, USB 2) ✅
+- USB mass storage ✅
+- UAS, SuperSpeed hubs, nested hubs ❌
+- Input layer: `/dev/input/eventN` (evdev), `/dev/input/mice` ✅
+- Kernel log on the boot stick ✅
+- ATA/IDE disks ✅
+- AHCI SATA ✅
+- NVMe ✅
+- RAM disk ✅
+- Real disks read-only unless built with `real-disk-writes` ✅
 - virtio-blk ❌
-- PCI bus scan ✅
-- ACPI tables (RSDP/RSDT/XSDT, MADT, MCFG, HPET; no AML) ✅
-- PCIe ECAM config access from MCFG, extended capabilities, 64-bit BARs + sizing ✅ (port I/O fallback on i440fx)
+- PCI / PCIe ✅
+- ACPI tables (no AML) ✅
 - e1000 network card ✅
-- Intel igb family: 82576 (QEMU), I350, I210/I211 (MAC from RAL/RAH, NVM or iNVM; advanced descriptors; MSI-X; link handling) ✅
-- Missing PS/2, PIT, HPET, CMOS, VGA, ATA or NIC: logged as skipped (`/proc/hardware`), boot continues ✅
+- Intel igb (82576, I350, I210/I211) ✅
 - virtio-net ❌
-- CMOS real-time clock ✅
-- Framebuffer graphics: `/dev/fb0` (FBIOGET_*SCREENINFO, mmap write-combining), `KDSETMODE` hands the screen over ✅
-- NVIDIA GPU driver (open-gpu-kernel-modules 610.43.02, target RTX 2080 Ti): NVIDIA's resource manager core (`nv-kernel.o`) links into the kernel with our own glue and initialises in QEMU; on the 2080 Ti on bare metal the GPU comes up (GSP firmware boots, `nvctl` gets the GPU's name and memory size through `/dev/nvidia0`). User mappings of video and system memory work on bare metal too. NVIDIA's display core (NVKMS, `nv-modeset-kernel.o`) is linked with its own glue and serves `/dev/nvidia-modeset`; `nvkms` lists the GPU's connectors, connected monitors (EDID) and their modes (works on bare metal). `nvscan` sets a mode and scans out our own surfaces from video memory (register surface, take ownership, set mode, flip); works on bare metal (3840x2160 on HDMI, page flips, console restored afterwards). Optional, built with `RUSTOS_NVIDIA`. See [csrc/nvidia/README.md](csrc/nvidia/README.md) 🚧
-- GPU acceleration ❌
+- Wi-Fi ❌
+- Real-time clock ✅
+- `/dev/fb0` framebuffer ✅
+- Missing hardware skipped cleanly ✅
+- NVIDIA GPU (RTX 2080 Ti, driver 610.43.02, see [csrc/nvidia/README.md](csrc/nvidia/README.md)) ✅
+- NVIDIA display: mode setting, page flips ✅
+- `nvidia-smi` ✅
+- CUDA ✅
+- Vulkan ✅
+- Other GPUs (AMD, Intel) ❌
 - Sound ❌
 
 ## Networking
 
-- Interfaces: `lo` plus an `ethN` for every supported NIC found (e1000, igb family); interrupt-driven receive (NIC interrupt → `net-rx` tasklet) plus a background poll for timers; link up/down tracked, interfaces can be brought up and down, renamed and given another MTU ✅
-- Ethernet, ARP and IPv6 neighbour discovery: one neighbour cache, requests on demand with retries, packets queued while an address resolves, unreachable-host errors, static entries (`arp -s`, `ip neigh`) ✅
-- Routing table for both families: connected, default and static routes, longest prefix then metric, per-route source address, `SO_BINDTODEVICE`; one default route per interface (DHCP metric 100 + n). The machine does not forward packets between interfaces ✅
-- IPv4: unicast, limited and subnet broadcast, multicast groups (`IP_ADD_MEMBERSHIP`); fragmentation on output (unless DF / `IP_MTU_DISCOVER`) and reassembly on input (overlaps dropped, 30 s timeout) ✅
-- IPv6: link-local address, duplicate address detection, router solicitation, SLAAC addresses and default routes from router advertisements (prefixes, MTU, RDNSS DNS servers), MLDv2 reports, extension headers, fragmentation and reassembly, ICMPv6 errors and Packet Too Big; dual-stack sockets (IPv4 peers as `::ffff:a.b.c.d`, `IPV6_V6ONLY`) ✅
-- ICMP and ICMPv6: echo answered, errors reported to the sockets that caused them; Linux "ping sockets" (`SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`), so `ping` and `ping6` work ✅
-- UDP: broadcast, multicast, `SO_REUSEADDR`/`SO_REUSEPORT`, port unreachable ✅
-- TCP: handshake both ways with MSS, window scaling and SACK-permitted options; out-of-order queueing with SACK blocks; NewReno congestion control (slow start, congestion avoidance, fast retransmit and recovery driven by duplicate ACKs or the SACK scoreboard); RFC 6298 retransmission timer with backoff; delayed ACKs; zero-window probes; keepalives (`SO_KEEPALIVE`, `TCP_KEEPIDLE`/`KEEPINTVL`/`KEEPCNT`); `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_INFO`; both close directions, TIME_WAIT, RST for closed ports and for `close` with unread data or `SO_LINGER` 0; `listen` backlog (up to 4096) ✅
-- `shutdown(SHUT_RD / SHUT_WR / SHUT_RDWR)`: half-close sends the FIN while reading carries on; UDP and raw sockets too ✅
-- Socket API (`AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_NETLINK`): `socket`/`bind`/`connect`/`listen`/`accept4`, `send*`/`recv*` including `sendmmsg`/`recvmmsg`, `read`/`write`, `getsockname`/`getpeername`, `poll`/`select`, non-blocking connect (`EINPROGRESS`), `MSG_PEEK`/`MSG_TRUNC`/`MSG_WAITALL`/`MSG_DONTWAIT`/`MSG_NOSIGNAL`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, control messages (`IP_PKTINFO`, `IP_TTL`, `IPV6_PKTINFO`, `IPV6_HOPLIMIT`, `SO_TIMESTAMP`, `PACKET_AUXDATA`), `FIONREAD`/`SIOCOUTQ` ✅
-- Raw sockets: `SOCK_RAW` for any IP protocol (`IP_HDRINCL`, `ICMP_FILTER`, `ICMP6_FILTER`, `IPV6_CHECKSUM`), and packet sockets (`AF_PACKET` `SOCK_RAW`/`SOCK_DGRAM`, `ETH_P_ALL` sees outgoing frames too, promiscuous mode); BusyBox `traceroute`, `traceroute6` and `arping` work ✅
-- Configuration tools: the interface ioctls (`SIOCGIFCONF`, `SIOCGIF*`/`SIOCSIF*` for flags, addresses, netmask, broadcast, MTU, name; MAC address and index read-only), `SIOCADDRT`/`SIOCDELRT`, `SIOC[SGD]ARP`, and rtnetlink (links, addresses, routes, neighbours: dump, add, delete, `ip route get`), so BusyBox `ifconfig`, `route`, `arp`, `ip` (`addr`, `link`, `route`, `neigh`) and `udhcpc` work. Static addresses and routes set this way stop the kernel's DHCP client on that interface. (No change notifications to netlink groups, so `ip monitor` stays quiet.) ✅
-- Linux-format `/proc/net`: `dev`, `route`, `ipv6_route`, `if_inet6`, `arp`, `tcp`, `tcp6`, `udp`, `udp6`, `raw`, `raw6`, `packet`, `unix`, `snmp`, `sockstat`, so `netstat` works (with `-p`: sockets show as `socket:[inode]` in `/proc/<pid>/fd`); `/proc/net/stack` has an overview (interfaces, leases, routes, neighbours, sockets) ✅
-- Loopback: `127.0.0.0/8` and `::1` on `lo`, works before DHCP has an address ✅
-- DHCP client in the kernel on every Ethernet interface (lease renewal/rebinding, up to three DNS servers from option 6); IPv4 and IPv6 DNS servers go into `/etc/resolv.conf` ✅
-- DNS (resolver in user space) ✅
-- TLS / HTTPS in user space: BusyBox `wget https://...` with its built-in TLS client (BusyBox does not check certificates) ✅
-- Netconsole (kernel log as UDP: `RUSTOS_NETCONSOLE=ip:port` at build time, or `/disk/etc/netconsole.conf`) ✅
-- Unix domain sockets (stream, seqpacket, datagram; paths + abstract names; SCM_RIGHTS, SCM_CREDENTIALS, SO_PEERCRED) ✅
+- Loopback ✅
+- Multiple interfaces ✅
+- Ethernet, ARP ✅
+- IPv4 ✅
+- IPv6 (SLAAC, neighbour discovery) ✅
+- Fragmentation and reassembly ✅
+- Routing table ✅
+- Forwarding between interfaces ❌
+- ICMP, ping ✅
+- UDP (broadcast, multicast) ✅
+- TCP (SACK, window scaling, NewReno, keepalives) ✅
+- Raw and packet sockets ✅
+- Unix domain sockets ✅
+- Netlink (`ip` works) ✅
+- `ifconfig`, `route`, `arp`, `netstat` ✅
+- `/proc/net` ✅
+- DHCP client ✅
+- DNS ✅
+- HTTPS (BusyBox `wget`) ✅
+- Netconsole ✅
+- Firewall ❌
 
 ## Userland
 
-- GNU bash 5.3 (login shell) ✅
-- BusyBox 1.37 (ash, coreutils, vi, less, top, wget, httpd, nc...) ✅
+- GNU bash 5.3 ✅
+- BusyBox 1.37 ✅
 - CPython 3.13 ✅
-- Python `sqlite3`, `curses`, `zlib` ✅
-- Python `ctypes`, `ssl` ❌ (`threading` works)
+- Python `sqlite3`, `curses`, `zlib`, `threading` ✅
+- Python `ctypes`, `ssl` ❌
 - pip ❌
-- Terminal job control in the shell ✅
-- Persistent bash history (`/disk/.bash_history`) ✅
-- GUI / window system ❌
+- Persistent bash history ✅
+- GUI: own compositor and toolkit ([rust-os-gui](https://github.com/evemuiscool/rust-os-gui)) ✅
+- GUI apps: terminal, text editor, file manager, taskbar ✅
+- Wayland / X11 ❌
 
 ## Building and running
 
