@@ -332,7 +332,10 @@ fn from_user(frame: &InterruptStackFrame) -> bool {
 }
 
 fn kill_user(frame: &InterruptStackFrame, sig: u8, what: core::fmt::Arguments) -> ! {
-    serial_println!("[proc] pid {}: {} (rip {:#x})", process::current_pid(), what, frame.instruction_pointer.as_u64());
+    let pid = process::current_pid();
+    let rip = frame.instruction_pointer.as_u64();
+    let at = crate::mm::describe_addr(pid, rip).unwrap_or_default();
+    serial_println!("[proc] pid {}: {} (rip {:#x} {})", pid, what, rip, at);
     process::exit_current(process::signaled(sig))
 }
 

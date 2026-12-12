@@ -432,6 +432,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
     const F_GETLK: u64 = 5; const F_SETLK: u64 = 6; const F_SETLKW: u64 = 7;
     const F_OFD_GETLK: u64 = 36; const F_OFD_SETLK: u64 = 37; const F_OFD_SETLKW: u64 = 38;
     const F_GETPIPE_SZ: u64 = 1032; const F_SETPIPE_SZ: u64 = 1031;
+    const F_ADD_SEALS: u64 = 1033; const F_GET_SEALS: u64 = 1034;
     let file = get_file(fd)?;
     match cmd {
         F_DUPFD => install_fd(file, false, arg as usize),
@@ -445,6 +446,8 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
         F_GETLK | F_OFD_GETLK => { write_user(arg, 2u16)?; Ok(0) }
         F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => Ok(0),
         F_GETPIPE_SZ | F_SETPIPE_SZ => Ok(crate::pipe::CAPACITY as u64),
+        F_ADD_SEALS => super::tmpfs::add_seals(&file.inode, arg as u32, file.flags() & 3 != super::O_RDONLY).map(|_| 0),
+        F_GET_SEALS => super::tmpfs::get_seals(&file.inode).map(|s| s as u64),
         _ => Err(EINVAL),
     }
 }
@@ -750,12 +753,14 @@ fn sys_inotify_add_watch(fd: u64, path: u64) -> SysResult {
 fn sys_memfd_create(name: u64, flags: u64) -> SysResult {
     const MFD_CLOEXEC: u64 = 1; const MFD_ALLOW_SEALING: u64 = 2; const MFD_HUGETLB: u64 = 4;
     const MFD_NOEXEC_SEAL: u64 = 8; const MFD_EXEC: u64 = 0x10;
+    // `unsigned int flags`: the register's upper half is whatever the caller left there.
+    let flags = flags as u32 as u64;
     if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 { return Err(EINVAL); }
     if flags & MFD_HUGETLB != 0 { return Err(EINVAL); }
     // Linux: the name is at most 249 bytes (NAME_MAX minus "memfd:").
     let name = read_cstr(name, 250).map_err(|e| if e == ENAMETOOLONG { EINVAL } else { e })?;
     if name.len() > 249 { return Err(EINVAL); }
-    install_fd(super::tmpfs::new_memfd(&name), flags & MFD_CLOEXEC != 0, 0)
+    install_fd(super::tmpfs::new_memfd(&name, flags & MFD_ALLOW_SEALING != 0), flags & MFD_CLOEXEC != 0, 0)
 }
 
 // ---------------- poll / select ----------------

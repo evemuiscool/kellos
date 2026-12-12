@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::{Cr3, Cr4, Cr4Flags};
-use x86_64::registers::model_specific::{Efer, EferFlags, FsBase, LStar, SFMask, Star};
+use x86_64::registers::model_specific::{Efer, EferFlags, FsBase, GsBase, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 use x86_64::structures::paging::{mapper::TranslateResult, Translate};
 use x86_64::VirtAddr;
@@ -131,6 +131,9 @@ pub mod nr {
     pub const PIPE: u64 = 22;
     pub const PIPE2: u64 = 293;
     pub const EVENTFD: u64 = 284;
+    pub const READAHEAD: u64 = 187;
+    pub const IOPRIO_SET: u64 = 251;
+    pub const IOPRIO_GET: u64 = 252;
     pub const TIMERFD_CREATE: u64 = 283;
     pub const TIMERFD_SETTIME: u64 = 286;
     pub const TIMERFD_GETTIME: u64 = 287;
@@ -520,6 +523,9 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
             _ => Err(EOPNOTSUPP),
         },
         nr::FADVISE64 => crate::vfs::syscalls::get_file(a0).map(|_| 0), // advice only
+        nr::READAHEAD => crate::vfs::syscalls::get_file(a0).map(|_| 0), // a hint: pages are read when used
+        // I/O priorities: there is one I/O class; setting is accepted, getting says "none set".
+        nr::IOPRIO_SET | nr::IOPRIO_GET => if a0 > 3 { Err(EINVAL) } else { Ok(0) },
         nr::GETPRIORITY => Ok(20), // nice 0
         nr::GETRESUID | nr::GETRESGID => { write_user(a0, 0u32)?; write_user(a1, 0u32)?; write_user(a2, 0u32)?; Ok(0) }
         nr::GETGROUPS => Ok(0),
@@ -961,6 +967,8 @@ fn sys_uname(buf: u64) -> SysResult {
 fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
     const ARCH_SET_FS: u64 = 0x1002;
     const ARCH_GET_FS: u64 = 0x1003;
+    const ARCH_SET_GS: u64 = 0x1001;
+    const ARCH_GET_GS: u64 = 0x1004;
     match code {
         ARCH_SET_FS => {
             if !(USER_START..USER_END).contains(&addr) { return Err(EFAULT); }
@@ -968,6 +976,14 @@ fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
             Ok(0)
         }
         ARCH_GET_FS => { write_user(addr, FsBase::read().as_u64())?; Ok(0) }
+        // GS: the kernel doesn't use it (see process.rs `gs_base`). Firefox's
+        // WebAssembly code addresses its memory through it.
+        ARCH_SET_GS => {
+            if !(USER_START..USER_END).contains(&addr) && addr != 0 { return Err(EFAULT); }
+            GsBase::write(VirtAddr::new(addr));
+            Ok(0)
+        }
+        ARCH_GET_GS => { write_user(addr, GsBase::read().as_u64())?; Ok(0) }
         _ => Err(EINVAL),
     }
 }

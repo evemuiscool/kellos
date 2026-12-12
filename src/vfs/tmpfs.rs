@@ -154,10 +154,20 @@ struct TmpFile;
 impl FileOps for TmpFile {
     fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { generic_file_read(f, buf, pos) }
     fn write(&self, f: &File, buf: &[u8], pos: &mut u64) -> Result<usize> {
+        let seals = seals(&f.inode);
+        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 && !buf.is_empty() { return Err(EPERM); }
+        if seals & F_SEAL_GROW != 0 {
+            let at = if f.flags() & super::O_APPEND != 0 { f.inode.size() } else { *pos };
+            if at + buf.len() as u64 > f.inode.size() { return Err(EPERM); }
+        }
         materialize(&f.inode)?;
         generic_file_write(f, buf, pos)
     }
     fn mmap(&self, f: &File, vma: &mut crate::mm::Vma) -> Result<()> {
+        if vma.is_shared() && seals(&f.inode) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            if vma.flags & crate::mm::VM_WRITE != 0 { return Err(EPERM); }
+            vma.flags &= !crate::mm::VM_MAYWRITE; // and no mprotect to writable later
+        }
         // Writes through a shared mapping change the file: it can't stay an image.
         if vma.is_shared() && vma.flags & crate::mm::VM_MAYWRITE != 0 { materialize(&f.inode)?; }
         generic_file_mmap(f, vma)
@@ -250,7 +260,11 @@ impl InodeOps for TmpOps {
         Ok(())
     }
     fn setattr(&self, inode: &InodeRef, attr: &super::SetAttr) -> Result<()> {
-        if attr.size.is_some() { materialize(inode)?; }
+        if let Some(size) = attr.size {
+            let (seals, cur) = (seals(inode), inode.size());
+            if (size < cur && seals & F_SEAL_SHRINK != 0) || (size > cur && seals & F_SEAL_GROW != 0) { return Err(EPERM); }
+            materialize(inode)?;
+        }
         super::inode::default_setattr(inode, attr)?;
         let mut m = inode.meta.lock();
         m.blocks = m.size.div_ceil(512);
@@ -351,11 +365,55 @@ pub fn add_node(dir: &InodeRef, name: &str, mode: u32, rdev: u64) -> InodeRef {
     add_child(dir, name, mode, rdev, Node::Special).expect("tmpfs add_node")
 }
 
+// ---------------- memfd seals ----------------
+
+pub const F_SEAL_SEAL: u32 = 1;
+pub const F_SEAL_SHRINK: u32 = 2;
+pub const F_SEAL_GROW: u32 = 4;
+pub const F_SEAL_WRITE: u32 = 8;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+const ALL_SEALS: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+
+/// A memfd's seals, kept in its inode's `private`.
+struct Seals(core::sync::atomic::AtomicU32);
+
+fn seal_state(i: &Inode) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
+    i.private.lock().clone().filter(|p| p.is::<Seals>())
+}
+
+/// The seals on a tmpfs file (0 for anything but a memfd).
+fn seals(i: &Inode) -> u32 {
+    seal_state(i).map(|p| p.downcast_ref::<Seals>().unwrap().0.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(0)
+}
+
+/// fcntl F_GET_SEALS: EINVAL for files that aren't memfds.
+pub fn get_seals(i: &Inode) -> Result<u32> {
+    seal_state(i).map(|p| p.downcast_ref::<Seals>().unwrap().0.load(core::sync::atomic::Ordering::Acquire)).ok_or(EINVAL)
+}
+
+/// fcntl F_ADD_SEALS. `writable`: the file was opened for writing (required). Adding
+/// F_SEAL_WRITE while writable shared mappings exist should fail with EBUSY; that isn't
+/// checked (F_SEAL_FUTURE_WRITE, which leaves them be, is what programs use).
+pub fn add_seals(i: &Inode, add: u32, writable: bool) -> Result<()> {
+    let st = seal_state(i).ok_or(EINVAL)?;
+    if add & !ALL_SEALS != 0 { return Err(EINVAL); }
+    if !writable { return Err(EPERM); }
+    let s = &st.downcast_ref::<Seals>().unwrap().0;
+    let mut cur = s.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        if cur & F_SEAL_SEAL != 0 { return Err(EPERM); }
+        match s.compare_exchange(cur, cur | add, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(c) => cur = c,
+        }
+    }
+}
+
 /// memfd_create(2): a regular tmpfs file in no directory, on a kernel-internal tmpfs
 /// (Linux's shm_mnt). Its dentry is named "memfd:<name>" (readlink /proc/self/fd/N
-/// shows "/memfd:<name> (deleted)" on Linux; here "/memfd:<name>"). Sealing is not
-/// supported (F_ADD_SEALS fails with EINVAL).
-pub fn new_memfd(name: &str) -> super::FileRef {
+/// shows "/memfd:<name> (deleted)" on Linux; here "/memfd:<name>"). Seals
+/// (F_ADD_SEALS) need MFD_ALLOW_SEALING; without it the file starts with F_SEAL_SEAL.
+pub fn new_memfd(name: &str, allow_sealing: bool) -> super::FileRef {
     static MNT: spin::Once<Arc<super::mount::Mount>> = spin::Once::new();
     let m = MNT.call_once(|| {
         let (sb, root) = new_instance("memfd", 0, 0o1777);
@@ -364,6 +422,8 @@ pub fn new_memfd(name: &str) -> super::FileRef {
     let root = m.root.inode().expect("memfd root");
     let inode = new_inode(&m.sb, &ops_of(&root).fs, S_IFREG | 0o777, 0, Node::File(Arc::new(SpinLockNoIrq::new(None))), root.ino);
     inode.meta.lock().nlink = 0;
+    let seals: Arc<dyn core::any::Any + Send + Sync> = Arc::new(Seals(core::sync::atomic::AtomicU32::new(if allow_sealing { 0 } else { F_SEAL_SEAL })));
+    *inode.private.lock() = Some(seals);
     let mut dname = String::from("memfd:");
     dname.push_str(name);
     let d = super::dentry::Dentry::new_anon(&m.sb, Some(m.root.clone()), &dname, inode);

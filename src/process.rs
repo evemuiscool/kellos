@@ -65,7 +65,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::interrupts;
-use x86_64::registers::model_specific::FsBase;
+use x86_64::registers::model_specific::{FsBase, GsBase};
 use x86_64::structures::paging::{
     PageTableFlags as F, PhysFrame,
 };
@@ -227,6 +227,10 @@ pub struct Process {
     /// dropping the last reference unmaps everything, which may do I/O.
     pub space: Option<crate::mm::MmRef>,
     fs_base: u64,
+    /// User GS base (arch_prctl ARCH_SET_GS). The kernel never uses GS (per-CPU data is
+    /// reached through IA32_KERNEL_GS_BASE only around syscall entry), so the register
+    /// holds the user value all the time and is switched with the task.
+    gs_base: u64,
     fx: Box<FxArea>,
     /// Open descriptors. Replaced (the old table dropped outside SCHED) at exit.
     pub fds: FdTable,
@@ -279,7 +283,7 @@ impl Process {
     fn new(pid: Pid, ppid: Pid, name: String, kind: Kind, fx: Box<FxArea>) -> Process {
         Process {
             pid, tgid: pid, ppid, pgid: pid, sid: 0, ctty: None, name, state: State::Running, kind, on_rq: false, on_cpu: false, cpu: 0, affinity: None, wchan: None,
-            kernel_rsp: 0, kstack: None, space: None, fs_base: 0, fx,
+            kernel_rsp: 0, kstack: None, space: None, fs_base: 0, gs_base: 0, fx,
             fds: new_fd_table(Vec::new()), fs: None, exe_path: None,
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
@@ -672,6 +676,7 @@ pub fn schedule() {
         } else {
             let p = s.procs.get_mut(&prev).unwrap();
             p.fs_base = FsBase::read().as_u64();
+            p.gs_base = GsBase::read().as_u64();
             fxsave(&mut p.fx);
             let save: *mut u64 = &mut p.kernel_rsp;
             let kernel_l4 = s.kernel_l4;
@@ -680,6 +685,7 @@ pub fn schedule() {
             n.cpu = percpu::cpu_id();
             fxrstor(&n.fx);
             FsBase::write(VirtAddr::new(n.fs_base));
+            GsBase::write(VirtAddr::new(n.gs_base));
             let l4 = n.space.as_ref().map(|sp| sp.l4).unwrap_or(kernel_l4);
             crate::tlb::load_cr3(l4);
             if let Some(k) = &n.kstack { set_kernel_stack(k.top()); }
@@ -1250,6 +1256,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     p.kstack = Some(kstack);
     p.space = Some(child_mm);
     p.fs_base = if f & CLONE_SETTLS != 0 { a.tls } else { FsBase::read().as_u64() };
+    p.gs_base = GsBase::read().as_u64();
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     p.strace = strace;
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
@@ -1373,6 +1380,7 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     crate::tlb::load_cr3(new_l4);
     drop(old); // the old program's memory
     FsBase::write(VirtAddr::new(0));
+    GsBase::write(VirtAddr::new(0));
     fxrstor(&fx_init);
     *frame = SyscallFrame::default();
     frame.rcx = loaded.entry;

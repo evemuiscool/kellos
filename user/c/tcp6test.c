@@ -1,7 +1,8 @@
 /* TCP over IPv6 loopback and the socket-level TCP features: half-close with
  * shutdown(SHUT_WR) both ways, SHUT_RD, ENOTCONN, keepalive options, TCP_INFO (state,
  * SACK and window scaling negotiated), a non-blocking connect, and an IPv4 client
- * reaching an IPv6 listener as ::ffff:127.0.0.1. Prints "tcp6 ok" on success. */
+ * reaching an IPv6 listener as ::ffff:127.0.0.1; an IPv6 datagram socket reconnected from
+ * ::1 to 127.0.0.1 gets a v4-mapped source. Prints "tcp6 ok" on success. */
 #include "sys.h"
 #include "net.h"
 
@@ -140,6 +141,23 @@ int main(void) {
     close(c);
     close(nb);
     close(ls);
+
+    /* 4. One AF_INET6 datagram socket connected to ::1, dissolved (AF_UNSPEC), then
+     * connected to 127.0.0.1: the source connect chose for ::1 is forgotten, and the
+     * new one is ::ffff:127.0.0.1 (glibc's getaddrinfo asserts exactly this). */
+    int ud = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 u6 = addr6(LOOP, 53);
+    if ((r = syscall3(SYS_connect, ud, &u6, sizeof u6)) != 0) return fail("udp6 connect ::1", r);
+    unsigned char sn[28]; unsigned int snl = sizeof sn;
+    if ((r = syscall3(SYS_getsockname, ud, sn, &snl)) != 0 || sn[23] != 1 || sn[18] != 0) return fail("udp6 source ::1", r);
+    unsigned short unspec = 0;
+    if ((r = syscall3(SYS_connect, ud, &unspec, sizeof unspec)) != 0) return fail("udp6 dissolve", r);
+    struct sockaddr_in u4 = make_addr(lo4, 53);
+    if ((r = syscall3(SYS_connect, ud, &u4, sizeof u4)) != 0) return fail("udp6 connect 127.0.0.1", r);
+    snl = sizeof sn;
+    if ((r = syscall3(SYS_getsockname, ud, sn, &snl)) != 0) return fail("udp6 getsockname", r);
+    if (!(sn[0] == AF_INET6 && sn[18] == 0xff && sn[19] == 0xff && sn[20] == 127 && sn[23] == 1)) return fail("udp6 source not ::ffff:127.0.0.1", sn[20]);
+    close(ud);
     print("tcp6 ok\n");
     return 0;
 }

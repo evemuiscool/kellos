@@ -74,7 +74,7 @@ fi
 # ---- QEMU command line ----
 serial=stdio
 $test_mode || serial="${RUSTOS_SERIAL:-stdio}"
-mem=1G
+mem="${RUSTOS_MEM:-1G}"
 fsck_img=""
 if $test_mode; then
   case "$name" in

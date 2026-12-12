@@ -2,7 +2,8 @@
  * and Firefox need. timerfd: one-shot and periodic expiry counts, blocking read,
  * gettime, disarm, absolute time, poll. signalfd: a blocked signal read as
  * signalfd_siginfo, poll, a blocking read woken by another process's kill, mask
- * change. */
+ * change. memfd seals (F_ADD_SEALS, F_GET_SEALS) and their enforcement. The user GS
+ * base (arch_prctl ARCH_SET_GS), which Firefox's WebAssembly uses. */
 #include "sys.h"
 
 #define SYS_poll 7
@@ -135,6 +136,49 @@ int main(void) {
     close(shm);
     check("unlink", unlink("/dev/shm/fdtimertest") == 0);
     print("ok misc\n");
+
+    /* ---- memfd seals ---- */
+    /* Upper bits of flags (an unsigned int) are ignored, as glibc leaves them. */
+    long m = syscall6(319, (long)"sealtest", 0x100000000L | 2 /* MFD_ALLOW_SEALING */ | 1, 0, 0, 0, 0);
+    check("memfd_create with junk upper bits", m >= 0);
+    check("no seals yet", syscall3(72, m, 1034, 0) == 0);
+    check("ftruncate", syscall3(SYS_ftruncate, m, 4096, 0) == 0);
+    char *w = mmap(0, 4096, 3, 1, m, 0);
+    check("writable shared mmap", (long)w > 0);
+    check("seal shrink|grow|future_write", syscall3(72, m, 1033, 2 | 4 | 0x10) == 0);
+    check("get seals", syscall3(72, m, 1034, 0) == (2 | 4 | 0x10));
+    check("existing mapping still writable", (long)w > 0 && (w[0] = 7, w[0] == 7));
+    check("write(): EPERM", write(m, "x", 1) == -1);
+    check("grow: EPERM", syscall3(SYS_ftruncate, m, 8192, 0) == -1);
+    check("shrink: EPERM", syscall3(SYS_ftruncate, m, 0, 0) == -1);
+    check("new writable shared mmap: EPERM", (long)mmap(0, 4096, 3, 1, m, 0) == -1);
+    char *r = mmap(0, 4096, 1, 1, m, 0);
+    check("read-only shared mmap ok and sees the data", (long)r > 0 && r[0] == 7);
+    check("seal seal", syscall3(72, m, 1033, 1) == 0);
+    check("sealed: no more seals", syscall3(72, m, 1033, 8) == -1);
+    close(m);
+    long ns = syscall6(319, (long)"nosealing", 0, 0, 0, 0, 0);
+    check("without MFD_ALLOW_SEALING: F_SEAL_SEAL", syscall3(72, ns, 1034, 0) == 1 && syscall3(72, ns, 1033, 2) == -1);
+    close(ns);
+    check("F_GET_SEALS on stdin (not a memfd): EINVAL", syscall3(72, 0, 1034, 0) == -EINVAL);
+    print("ok seals\n");
+
+    /* ---- arch_prctl GS base: kept across sleeps (task switches) and fork ---- */
+    static unsigned long gsbuf[4] = { 11, 22, 33, 44 };
+    check("ARCH_SET_GS", syscall3(158, 0x1001, (long)gsbuf, 0) == 0);
+    unsigned long gv, back = 0;
+    __asm__ volatile("movq %%gs:8, %0" : "=r"(gv));
+    check("read through %gs", gv == 22);
+    check("ARCH_GET_GS", syscall3(158, 0x1004, (long)&back, 0) == 0 && back == (unsigned long)gsbuf);
+    sleep_ms(30);
+    __asm__ volatile("movq %%gs:16, %0" : "=r"(gv));
+    check("%gs after a sleep", gv == 33);
+    long gp = fork();
+    if (gp == 0) { unsigned long c; __asm__ volatile("movq %%gs:24, %0" : "=r"(c)); exit(c == 44 ? 0 : 1); }
+    int gst = -1; wait4(gp, &gst, 0, 0);
+    check("fork keeps the GS base", gst == 0);
+    check("ARCH_SET_GS 0", syscall3(158, 0x1001, 0, 0) == 0);
+    print("ok gs\n");
 
     if (fails) { print("fdtimertest: failures\n"); return 1; }
     print("all fdtimer tests passed\n");

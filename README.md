@@ -42,7 +42,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Pipes ✅
 - poll / select ✅
 - epoll (level, edge, one-shot, nested) ✅
-- eventfd, memfd ✅
+- eventfd, memfd (with seals) ✅
 - timerfd, signalfd ✅
 - inotify (accepted, never reports events) ✅
 - futexes (PI and robust too) ✅
@@ -139,6 +139,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Persistent bash history ✅
 - GUI: own compositor and toolkit ([rust-os-gui](https://github.com/evemuiscool/rust-os-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
+- Firefox (Debian's, via Wayland: rust-os-gui's wlbridge) in QEMU ✅, on bare metal ❌
 - Wayland / X11 ❌
 
 ## Building and running
@@ -155,6 +156,7 @@ tools/build-python.sh       # CPython + zlib, ncurses, SQLite
 tools/build-dynamic.sh      # musl libc.so (dynamic linker) + test libraries/programs, embedded
 tools/install-glibc.sh [img] [/usr/bin/prog...]   # host glibc (+ those programs) on disk.img
 tools/install-python.sh     # put Python on disk.img
+tools/install-firefox.sh [img]   # host Firefox ESR + GTK files on disk.img (rebuilds it, ~1.1 GB)
 tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
@@ -192,7 +194,7 @@ QEMU as a USB stick: `RUSTOS_DISK=none RUSTOS_USB=1 RUSTOS_QEMU_EXTRA="-drive if
 
 Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `tools/runner.sh`):
 `RUSTOS_BOOT=bios` (SeaBIOS instead of OVMF), `RUSTOS_MACHINE=pc` (i440fx with PIIX IDE
-instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
+instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RUSTOS_MEM` (RAM, default 1G), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
 `RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
 `RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard and mouse).
 Build-time: `RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager

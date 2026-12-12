@@ -33,6 +33,11 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     // Data files of glibc programs (the Vulkan loader's /usr/share/vulkan/icd.d, ...)
     // live on the data disk, like their libraries (tools/install-vulkan.sh).
     tmpfs::add_symlink(&usr, "share", "/disk/usr/share");
+    // ... and their other files at Debian's paths (tools/install-firefox.sh). /usr/lib
+    // itself holds musl libraries from the kernel image (ROOT_FILES below).
+    let usr_lib = tmpfs::add_dir(&usr, "lib", 0o755);
+    tmpfs::add_symlink(&usr_lib, "firefox-esr", "/disk/usr/lib/firefox-esr");
+    tmpfs::add_symlink(&usr_lib, "x86_64-linux-gnu", "/disk/usr/lib/x86_64-linux-gnu");
     let busybox = programs.iter().find(|(n, _)| *n == "busybox").map(|(_, d)| *d);
     for (name, data) in programs {
         if *name != "busybox" { tmpfs::add_static(&usr_bin, name, 0o755, data); }

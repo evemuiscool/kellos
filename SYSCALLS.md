@@ -24,6 +24,8 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; no PI futexes (`-ENOSYS`) |
 | 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
 | 203 | sched_setaffinity | accepted, not enforced |
+| 187 | readahead | a hint: accepted (pages are read when used) |
+| 251, 252 | ioprio_set, ioprio_get | one I/O class: setting is accepted, getting returns 0 (none set) |
 | 142-145 | sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler | everything is `SCHED_OTHER` priority 0; setting a policy is accepted, not enforced |
 | 146, 147 | sched_get_priority_max, sched_get_priority_min | 0 for `SCHED_OTHER`/`BATCH`/`IDLE`, 99/1 for `SCHED_FIFO`/`RR` |
 | 110 | getppid | |
@@ -53,7 +55,7 @@ enforced: everyone is root.
 | 217 | getdents64 | offsets stay valid while the directory changes |
 | 21, 269, 439 | access, faccessat, faccessat2 | existence (everyone is root) |
 | 32, 33, 292 | dup, dup2, dup3 | |
-| 72 | fcntl | `F_DUPFD(_CLOEXEC) F_GETFD F_SETFD F_GETFL F_SETFL F_GETPIPE_SZ`; record locks (`F_GETLK/F_SETLK(W)`, OFD variants) succeed but are **not enforced** |
+| 72 | fcntl | `F_DUPFD(_CLOEXEC) F_GETFD F_SETFD F_GETFL F_SETFL F_GETPIPE_SZ`; `F_ADD_SEALS`/`F_GET_SEALS` on memfds (shrink, grow, write, future-write, seal; enforced on write, truncate and shared writable mmap); record locks (`F_GETLK/F_SETLK(W)`, OFD variants) succeed but are **not enforced** |
 | 73 | flock | succeeds, **not enforced** |
 | 79, 80, 81, 161 | getcwd, chdir, fchdir, chroot | the cwd and root are (mount, dentry) references: getcwd follows renames |
 | 83, 258, 84 | mkdir, mkdirat, rmdir | |
@@ -107,7 +109,7 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 | 35 | nanosleep | 10 ms resolution (100 Hz PIT) |
 | 228 | clock_gettime | every clock = time since boot (no RTC driver) |
 | 63 | uname | sysname `rust-os` |
-| 158 | arch_prctl | `ARCH_SET_FS` / `ARCH_GET_FS` (TLS) |
+| 158 | arch_prctl | `ARCH_SET_FS` / `ARCH_GET_FS` (TLS), `ARCH_SET_GS` / `ARCH_GET_GS` (per thread, kept across switches and fork; reset by execve) |
 | 318 | getrandom | xorshift seeded from TSC: *not* cryptographic |
 
 Anything else returns `-ENOSYS` and logs `[syscall] unimplemented syscall N` on serial —

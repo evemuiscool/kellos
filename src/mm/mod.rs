@@ -633,6 +633,18 @@ fn vma_name(v: &Vma, root: &crate::vfs::Path) -> String {
     String::new()
 }
 
+/// Where `addr` is in `pid`'s address space, for crash reports: "file+0xoffset" (the
+/// offset in the file, as addr2line wants it) or the area's name.
+pub fn describe_addr(pid: process::Pid, addr: u64) -> Option<String> {
+    let mm = mm_of(pid)?;
+    let root = crate::vfs::current_root();
+    let vm = mm.vm.lock();
+    let v = vm.vmas.values().find(|v| v.start <= addr && addr < v.end)?;
+    let name = vma_name(v, &root);
+    let off = addr - v.start + if v.file.is_some() { v.pgoff * PAGE } else { 0 };
+    Some(alloc::format!("{}+{:#x}", if name.is_empty() { "anon" } else { &name }, off))
+}
+
 /// /proc/<pid>/maps (and smaps with `detail`).
 pub fn proc_maps(pid: process::Pid, detail: bool) -> Option<Vec<u8>> {
     use core::fmt::Write;

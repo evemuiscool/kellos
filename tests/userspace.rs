@@ -245,7 +245,7 @@ fn eventfd_counter_semaphore_poll() {
 #[test_case]
 fn timerfd_signalfd_inotify_shm() {
     let (st, out) = run("/usr/bin/fdtimertest", &["fdtimertest"], "");
-    for c in ["timerfd", "signalfd", "misc"] {
+    for c in ["timerfd", "signalfd", "misc", "seals", "gs"] {
         assert!(out.contains(&alloc::format!("ok {}", c)), "case {} missing:\n{}", c, out);
     }
     assert!(out.contains("all fdtimer tests passed"), "{}", out);

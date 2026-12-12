@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Put the host's Firefox ESR on a rust-os disk image (default disk.img), with the GTK
+# files it needs at their Debian paths, and /disk/bin/firefox to start it. rust-os's
+# /usr/share, /usr/lib/firefox-esr and /usr/lib/x86_64-linux-gnu are links into /disk.
+#
+#   /usr/lib/firefox-esr/                    Firefox itself
+#   /lib/x86_64-linux-gnu/*.so*              every library it and GTK load (as install-glibc.sh)
+#   /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 GTK's image loaders
+#   /usr/share/fonts/truetype/{dejavu,liberation}, /etc/fonts (FONTCONFIG_FILE)
+#   /usr/share/icons/{Adwaita,hicolor}, /usr/share/glib-2.0/schemas, /usr/share/X11/xkb
+#   /bin/firefox                             sets the environment and runs it
+#
+# Firefox shows through wlbridge (rust-os-gui), which sets WAYLAND_DISPLAY:
+#   /disk/gui/wlbridge --exec /disk/bin/firefox [URL]
+#
+# The image is rebuilt rather than patched (~400 MB, thousands of files): its files are
+# dumped with debugfs, these added, and a new ext2 (4 KiB blocks) made from it with
+# mkfs.ext2 -d, keeping the label. Needs glibc on the image (install-glibc.sh) first.
+#
+#   tools/install-firefox.sh [image]
+set -euo pipefail
+export PATH="$PATH:/sbin:/usr/sbin"
+root=$(cd "$(dirname "$0")/.." && pwd)
+img=${1:-$root/disk.img}
+ff=/usr/lib/firefox-esr
+libdir=/lib/x86_64-linux-gnu
+pixbuf=/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0
+[ -x "$ff/firefox-esr" ] || { echo "install-firefox: no $ff (apt install firefox-esr)" >&2; exit 1; }
+[ -f "$img" ] || { echo "install-firefox: no $img" >&2; exit 1; }
+debugfs -R "stat lib64/ld-linux-x86-64.so.2" "$img" 2>/dev/null | grep -q "^Inode:" ||
+    { echo "install-firefox: $img has no glibc: run tools/install-glibc.sh first" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+stage=$tmp/root
+mkdir -p "$stage"
+echo "install-firefox: unpacking $img"
+debugfs -R "rdump / $stage" "$img" >/dev/null 2>&1
+# rdump of / may land in a subdirectory named after it.
+[ -d "$stage/lost+found" ] || { sub=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -1); [ -n "$sub" ] && stage=$sub; }
+[ -d "$stage/lib64" ] || { echo "install-firefox: unpacking $img failed" >&2; exit 1; }
+rm -rf "$stage/lost+found"
+
+echo "install-firefox: adding Firefox and GTK"
+mkdir -p "$stage/usr/lib" "$stage/lib/x86_64-linux-gnu" "$stage/usr/share" "$stage/etc" "$stage/bin" "$stage/usr/lib/x86_64-linux-gnu"
+rm -rf "$stage/usr/lib/firefox-esr"
+cp -a "$ff" "$stage/usr/lib/firefox-esr"
+# Libraries: what every ELF in Firefox and the pixbuf loaders needs.
+declare -A libs=()
+while IFS= read -r -d '' f; do
+    file -b "$f" | grep -q "^ELF" || continue
+    while read -r p; do libs["$p"]=1; done < <(ldd "$f" 2>/dev/null | awk '/=> \// { print $3 }')
+done < <(find "$ff" "$pixbuf" -type f -print0)
+for l in "${!libs[@]}"; do
+    case "$l" in "$ff"/*) continue ;; esac
+    cp -L "$l" "$stage/lib/x86_64-linux-gnu/$(basename "$l")"
+done
+rm -rf "$stage$pixbuf"
+mkdir -p "$(dirname "$stage$pixbuf")"
+cp -a "$pixbuf" "$stage$pixbuf"
+mkdir -p "$stage/usr/share/fonts/truetype" "$stage/usr/share/icons" "$stage/usr/share/glib-2.0"
+for d in dejavu liberation; do
+    [ -d /usr/share/fonts/truetype/$d ] && { rm -rf "$stage/usr/share/fonts/truetype/$d"; cp -aL /usr/share/fonts/truetype/$d "$stage/usr/share/fonts/truetype/"; }
+done
+for d in Adwaita hicolor; do
+    [ -d /usr/share/icons/$d ] && { rm -rf "$stage/usr/share/icons/$d"; cp -aL /usr/share/icons/$d "$stage/usr/share/icons/"; }
+done
+# libxkbcommon won't make a context without its data (GTK then crashes on the NULL).
+mkdir -p "$stage/usr/share/X11"
+rm -rf "$stage/usr/share/X11/xkb"
+cp -aL /usr/share/X11/xkb "$stage/usr/share/X11/"
+rm -rf "$stage/usr/share/glib-2.0/schemas"
+cp -aL /usr/share/glib-2.0/schemas "$stage/usr/share/glib-2.0/"
+rm -rf "$stage/etc/fonts"
+cp -aL /etc/fonts "$stage/etc/fonts"
+# rust-os's /etc is built into the kernel: point fontconfig at this copy
+# (FONTCONFIG_FILE, and FONTCONFIG_PATH for its relative include of conf.d).
+mkdir -p "$stage/usr/share/firefox-rustos"
+cat > "$stage/usr/share/firefox-rustos/user.js" <<'JS'
+// rust-os: software rendering, no sandbox (no seccomp or namespaces), no telemetry
+// or first-run pages, the system title bar (the compositor draws it).
+user_pref("gfx.webrender.software", true);
+user_pref("layers.acceleration.disabled", true);
+user_pref("media.hardware-video-decoding.enabled", false);
+user_pref("security.sandbox.content.level", 0);
+user_pref("browser.tabs.inTitlebar", 0);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("app.update.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+JS
+cat > "$stage/bin/firefox" <<'SH'
+#!/bin/sh
+# Firefox on rust-os (tools/install-firefox.sh). Run it under wlbridge:
+#   /disk/gui/wlbridge --exec /disk/bin/firefox [URL]
+export HOME=${HOME:-/root}
+[ -d "$HOME" ] || HOME=/tmp
+prof=$HOME/.firefox-rustos
+mkdir -p "$prof"
+[ -f "$prof/user.js" ] || cp /usr/share/firefox-rustos/user.js "$prof/user.js"
+export MOZ_ENABLE_WAYLAND=1
+export FONTCONFIG_FILE=/disk/etc/fonts/fonts.conf FONTCONFIG_PATH=/disk/etc/fonts
+export GSETTINGS_BACKEND=memory
+export GDK_BACKEND=wayland
+export NO_AT_BRIDGE=1
+export MOZ_CRASHREPORTER_DISABLE=1
+export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1
+export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1
+export MOZ_SANDBOX_LOGGING=1
+exec /usr/lib/firefox-esr/firefox-esr --no-remote --profile "$prof" "${1:-about:blank}"
+SH
+chmod 755 "$stage/bin/firefox"
+
+label=$(dumpe2fs -h "$img" 2>/dev/null | awk -F': *' '/^Filesystem volume name/ { print $2 }')
+[ "$label" = "<none>" ] && label=""
+kb=$(du -sk "$stage" | cut -f1)
+files=$(find "$stage" | wc -l)
+size=$(( (kb * 5 / 4 + 256 * 1024) / 1024 ))  # +25% and 256 MiB free
+echo "install-firefox: making a ${size} MiB ext2 ($files files)"
+new=$tmp/new.img
+truncate -s ${size}M "$new"
+mkfs.ext2 -q -F -b 4096 -I 128 -O ^dir_index -N $((files * 2 + 16384)) ${label:+-L "$label"} -d "$stage" "$new"
+e2fsck -fn "$new" >/dev/null 2>&1 || { echo "install-firefox: the new image fails fsck" >&2; exit 1; }
+mv "$new" "$img"
+echo "install-firefox: Firefox $("$ff/firefox-esr" --version 2>/dev/null | awk '{ print $NF }'), ${#libs[@]} libraries on $img; run /disk/gui/wlbridge --exec /disk/bin/firefox"

@@ -156,6 +156,9 @@ pub struct Socket {
     pub groups: Vec<(u32, Addr)>,
     /// The socket's inode number (for /proc/net/*, `netstat -p`).
     pub ino: u64,
+    /// bind() gave a specific local address (connect doesn't choose one then, and
+    /// dissolving an association keeps it).
+    pub addr_bound: bool,
 }
 
 impl Socket {
@@ -166,7 +169,7 @@ impl Socket {
             family, ty, protocol, kind,
             local: if family == AF_INET6 { ANY6 } else { ANY4 }, local_port: 0, remote: None, scope: 0,
             rxq: VecDeque::new(), rxq_bytes: 0, opts, err: None, orphan: false, listening: None, parent: None,
-            shut_rd: false, shut_wr: false, groups: Vec::new(), ino: 0,
+            shut_rd: false, shut_wr: false, groups: Vec::new(), ino: 0, addr_bound: false,
         }
     }
 
@@ -600,6 +603,7 @@ pub fn bind(id: u32, a: SockAddr) -> Result<(), i64> {
         let s = n.sock(id)?;
         s.local = addr;
         s.local_port = port;
+        s.addr_bound = !is_any(&addr);
         if is_link_local6(&addr) { s.scope = scope; }
         Ok(())
     })
@@ -615,6 +619,10 @@ pub fn connect(id: u32, a: SockAddr) -> Result<bool, i64> {
             SockAddr::Unspec => {
                 if s.is_tcp() { return Err(EINVAL); }
                 s.remote = None; // dissolve the association
+                // ... and forget the source address connect chose (Linux: unless bound).
+                // glibc's getaddrinfo reuses one AF_INET6 socket for IPv6 then IPv4
+                // peers this way and expects a v4-mapped source for the second.
+                if !s.addr_bound { s.local = if s.family == AF_INET6 { ANY6 } else { ANY4 }; }
                 return Ok(true);
             }
             SockAddr::Netlink { .. } if matches!(s.kind, Kind::Netlink { .. }) => return Ok(true),
