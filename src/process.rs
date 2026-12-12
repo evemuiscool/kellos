@@ -524,6 +524,8 @@ impl Scheduler {
             // is woken. If every thread blocks it, it waits for one to unblock it.
             let b = crate::signal::bit(sig);
             if let Some(&t) = threads.iter().find(|&&t| self.procs[&t].sig.blocked & b == 0) { self.signal_wake(t, false); }
+            let q = self.procs[&first].sig.group.lock().sfd_wq.clone();
+            self.defer_wake(&q); // signalfd
         }
         if continued {
             for &t in &threads {
@@ -546,7 +548,11 @@ impl Scheduler {
         let queued = crate::signal::post(p, sig, true);
         let continued = was_stopped && !p.sig.group.lock().stopped;
         if sig == SIGKILL { self.zap_group(tgid, Some(signaled(SIGKILL)), None); }
-        else if queued { self.signal_wake(tid, false); }
+        else if queued {
+            self.signal_wake(tid, false);
+            let q = self.procs[&tid].sig.group.lock().sfd_wq.clone();
+            self.defer_wake(&q); // signalfd
+        }
         if continued {
             for t in self.group_threads(tgid) {
                 let p = self.procs.get_mut(&t).unwrap();

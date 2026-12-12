@@ -200,6 +200,15 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::EVENTFD => sys_eventfd2(a0, 0),
         nr::EVENTFD2 => sys_eventfd2(a0, a1),
         nr::MEMFD_CREATE => sys_memfd_create(a0, a1),
+        nr::TIMERFD_CREATE => sys_timerfd_create(a0, a1),
+        nr::TIMERFD_SETTIME => sys_timerfd_settime(a0, a1, a2, a3),
+        nr::TIMERFD_GETTIME => sys_timerfd_gettime(a0, a1),
+        nr::SIGNALFD => sys_signalfd4(a0, a1, a2, 0),
+        nr::SIGNALFD4 => sys_signalfd4(a0, a1, a2, a3),
+        nr::INOTIFY_INIT => sys_inotify_init1(0),
+        nr::INOTIFY_INIT1 => sys_inotify_init1(a0),
+        nr::INOTIFY_ADD_WATCH => sys_inotify_add_watch(a0, a1),
+        nr::INOTIFY_RM_WATCH => get_file(a0).and_then(|f| super::inotify::ino(&f)).map(|_| 0),
         nr::IOCTL => sys_ioctl(a0, a1, a2),
         nr::FLOCK => get_file(a0).map(|_| 0), // advisory locks: accepted, not enforced
         nr::SENDFILE => sys_sendfile(a0, a1, a2, a3),
@@ -675,6 +684,67 @@ fn sys_eventfd2(initval: u64, flags: u64) -> SysResult {
     let flags = flags as u32;
     if flags & !(O_CLOEXEC | O_NONBLOCK | super::eventfd::EFD_SEMAPHORE) != 0 { return Err(EINVAL); }
     install_fd(super::eventfd::new_eventfd(initval as u32, flags), flags & O_CLOEXEC != 0, 0)
+}
+
+const NS: u64 = 1_000_000_000;
+
+/// A user `struct itimerspec` (interval, value) as ns.
+fn read_itimerspec(ptr: u64) -> Result<(u64, u64)> {
+    let [is, ins, vs, vns] = read_user::<[i64; 4]>(ptr)?;
+    if is < 0 || vs < 0 || !(0..NS as i64).contains(&ins) || !(0..NS as i64).contains(&vns) { return Err(EINVAL); }
+    Ok(((is as u64).saturating_mul(NS).saturating_add(ins as u64), (vs as u64).saturating_mul(NS).saturating_add(vns as u64)))
+}
+
+fn write_itimerspec(ptr: u64, (left, interval): (u64, u64)) -> Result<()> {
+    write_user(ptr, [(interval / NS) as i64, (interval % NS) as i64, (left / NS) as i64, (left % NS) as i64])
+}
+
+fn sys_timerfd_create(clock: u64, flags: u64) -> SysResult {
+    let flags = flags as u32;
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 { return Err(EINVAL); }
+    install_fd(super::timerfd::new_timerfd(clock as u32, flags)?, flags & O_CLOEXEC != 0, 0)
+}
+
+fn sys_timerfd_settime(fd: u64, flags: u64, new: u64, old: u64) -> SysResult {
+    use super::timerfd::{TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET};
+    if flags as u32 & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 { return Err(EINVAL); }
+    let t = { let f = get_file(fd)?; super::timerfd::tfd(&f)? };
+    let (interval, value) = read_itimerspec(new)?;
+    if old != 0 { check_user(old, 32, true)?; }
+    let prev = t.settime(flags as u32 & TFD_TIMER_ABSTIME != 0, value, interval);
+    if old != 0 { write_itimerspec(old, prev)?; }
+    Ok(0)
+}
+
+fn sys_timerfd_gettime(fd: u64, cur: u64) -> SysResult {
+    let t = { let f = get_file(fd)?; super::timerfd::tfd(&f)? };
+    write_itimerspec(cur, t.gettime())?;
+    Ok(0)
+}
+
+/// signalfd4: a new signalfd (fd -1) or a new mask for an existing one.
+fn sys_signalfd4(fd: u64, mask: u64, size: u64, flags: u64) -> SysResult {
+    let flags = flags as u32;
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 || size != 8 { return Err(EINVAL); }
+    let m: u64 = read_user(mask)?;
+    if fd as i32 == -1 {
+        return install_fd(super::signalfd::new_signalfd(m, flags), flags & O_CLOEXEC != 0, 0);
+    }
+    let s = { let f = get_file(fd)?; super::signalfd::sfd(&f)? };
+    *s.mask.lock() = m & !crate::signal::UNBLOCKABLE;
+    Ok(fd)
+}
+
+fn sys_inotify_init1(flags: u64) -> SysResult {
+    let flags = flags as u32;
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 { return Err(EINVAL); }
+    install_fd(super::inotify::new_inotify(flags), flags & O_CLOEXEC != 0, 0)
+}
+
+fn sys_inotify_add_watch(fd: u64, path: u64) -> SysResult {
+    let i = { let f = get_file(fd)?; super::inotify::ino(&f)? };
+    lookup_at(AT_FDCWD, path, 0, true)?;
+    Ok(i.add_watch() as u64)
 }
 
 fn sys_memfd_create(name: u64, flags: u64) -> SysResult {

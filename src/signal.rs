@@ -68,6 +68,9 @@ pub struct SigGroup {
     pub cont_report: bool,
     /// The group is exiting (exit_group, a fatal signal) with this wait status.
     pub group_exit: Option<i32>,
+    /// Woken whenever a signal is queued for the group or one of its threads: signalfd
+    /// readers and pollers wait here.
+    pub sfd_wq: alloc::sync::Arc<crate::sync::WaitQueue>,
 }
 
 pub type SigGroupRef = alloc::sync::Arc<crate::sync::SpinLock<SigGroup>>;
@@ -76,6 +79,7 @@ impl SigGroup {
     fn new(actions: [SigAction; 64]) -> SigGroupRef {
         alloc::sync::Arc::new(crate::sync::SpinLock::new(SigGroup {
             actions, pending: 0, alarm: None, stopped: false, stop_report: None, cont_report: false, group_exit: None,
+            sfd_wq: crate::sync::WaitQueue::new_arc(),
         }))
     }
 }

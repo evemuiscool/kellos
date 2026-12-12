@@ -24,6 +24,7 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; no PI futexes (`-ENOSYS`) |
 | 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
 | 203 | sched_setaffinity | accepted, not enforced |
+| 142-145 | sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler | everything is `SCHED_OTHER` priority 0; setting a policy is accepted, not enforced |
 | 146, 147 | sched_get_priority_max, sched_get_priority_min | 0 for `SCHED_OTHER`/`BATCH`/`IDLE`, 99/1 for `SCHED_FIFO`/`RR` |
 | 110 | getppid | |
 | 109, 111, 121 | setpgid, getpgrp, getpgid | process groups (used for Ctrl+C job control) |
@@ -72,6 +73,9 @@ enforced: everyone is root.
 | 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
 | 22, 293 | pipe, pipe2 | |
 | 284, 290 | eventfd, eventfd2 | `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`; blocking read/write, poll |
+| 283, 286, 287 | timerfd_create, timerfd_settime, timerfd_gettime | `CLOCK_MONOTONIC`/`BOOTTIME`/`REALTIME`; one-shot and periodic, `TFD_TIMER_ABSTIME`; read returns the expiry count (missed periods counted), blocking, poll, epoll |
+| 282, 289 | signalfd, signalfd4 | reads the caller's pending signals in the mask (block them first) as `signalfd_siginfo` (signal number only, `SI_USER`); blocking, poll, epoll; a new mask for an existing fd |
+| 253, 294, 254, 255 | inotify_init, inotify_init1, inotify_add_watch, inotify_rm_watch | a stub: watches are checked and numbered, but no event is ever reported |
 | 40 | sendfile | |
 | 16 | ioctl | tty: `TCGETS TCSETS[WF] TIOCGWINSZ TIOCSWINSZ TIOCGPGRP TIOCSPGRP FIONREAD TCFLSH ...`; any fd: `FIONBIO FIOCLEX FIONCLEX` |
 | 167, 168 | swapon, swapoff | block devices and regular files (ext2) made by `mkswap`; `SWAP_FLAG_PREFER` priorities; an active swap file refuses writes/truncate (`ETXTBSY`); swapoff reads every page back; `/proc/swaps` |

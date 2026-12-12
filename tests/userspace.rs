@@ -243,6 +243,16 @@ fn eventfd_counter_semaphore_poll() {
 }
 
 #[test_case]
+fn timerfd_signalfd_inotify_shm() {
+    let (st, out) = run("/usr/bin/fdtimertest", &["fdtimertest"], "");
+    for c in ["timerfd", "signalfd", "misc"] {
+        assert!(out.contains(&alloc::format!("ok {}", c)), "case {} missing:\n{}", c, out);
+    }
+    assert!(out.contains("all fdtimer tests passed"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
+#[test_case]
 fn epoll() {
     let (st, out) = run("/usr/bin/epolltest", &["epolltest"], "");
     for c in ["errors", "level", "edge", "closing", "blocking", "nested", "sockets", "signals"] {

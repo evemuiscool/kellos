@@ -43,6 +43,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - poll / select ✅
 - epoll (level, edge, one-shot, nested) ✅
 - eventfd, memfd ✅
+- timerfd, signalfd ✅
+- inotify (accepted, never reports events) ✅
 - futexes (PI and robust too) ✅
 - Anonymous mmap, private and shared ✅
 - File-backed mmap, private and shared ✅

@@ -131,6 +131,19 @@ pub mod nr {
     pub const PIPE: u64 = 22;
     pub const PIPE2: u64 = 293;
     pub const EVENTFD: u64 = 284;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
+    pub const SIGNALFD: u64 = 282;
+    pub const SIGNALFD4: u64 = 289;
+    pub const INOTIFY_INIT: u64 = 253;
+    pub const INOTIFY_ADD_WATCH: u64 = 254;
+    pub const INOTIFY_RM_WATCH: u64 = 255;
+    pub const INOTIFY_INIT1: u64 = 294;
+    pub const SCHED_SETPARAM: u64 = 142;
+    pub const SCHED_GETPARAM: u64 = 143;
+    pub const SCHED_SETSCHEDULER: u64 = 144;
+    pub const SCHED_GETSCHEDULER: u64 = 145;
     pub const EVENTFD2: u64 = 290;
     pub const EPOLL_CREATE: u64 = 213;
     pub const EPOLL_WAIT: u64 = 232;
@@ -488,6 +501,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
         nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
         nr::SCHED_SETAFFINITY => Ok(0), // accepted, not enforced
+        // Scheduling policies: everything runs as SCHED_OTHER; setting one is accepted.
+        nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM => if (a0 as i64) < 0 { Err(EINVAL) } else { Ok(0) },
+        nr::SCHED_GETSCHEDULER => if (a0 as i64) < 0 { Err(EINVAL) } else { Ok(0) },
+        nr::SCHED_GETPARAM => if (a0 as i64) < 0 { Err(EINVAL) } else { write_user(a1, 0u32).map(|_| 0) },
         // SCHED_OTHER, SCHED_BATCH, SCHED_IDLE: 0; SCHED_FIFO, SCHED_RR: 1..=99.
         nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => match a0 {
             0 | 3 | 5 => Ok(0),
