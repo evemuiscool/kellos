@@ -158,6 +158,8 @@ pub mod nr {
     pub const FALLOCATE: u64 = 285;
     pub const MOUNT: u64 = 165;
     pub const UMOUNT2: u64 = 166;
+    pub const SWAPON: u64 = 167;
+    pub const SWAPOFF: u64 = 168;
     pub const REBOOT: u64 = 169;
     pub const WRITE: u64 = 1;
     pub const OPEN: u64 = 2;
@@ -459,9 +461,11 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         if let Some(r) = crate::vfs::syscalls::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
         Ok(match f.rax {
         nr::MADVISE => crate::mm::syscalls::sys_madvise(a0, a1, a2),
-        nr::MLOCK | nr::MLOCK2 => crate::mm::syscalls::sys_mlock(a0, a1),
+        nr::MLOCK => crate::mm::syscalls::sys_mlock(a0, a1, 0),
+        nr::MLOCK2 => crate::mm::syscalls::sys_mlock(a0, a1, a2),
         nr::MUNLOCK => crate::mm::syscalls::sys_munlock(a0, a1),
-        nr::MLOCKALL | nr::MUNLOCKALL => Ok(0),
+        nr::MLOCKALL => crate::mm::syscalls::sys_mlockall(a0),
+        nr::MUNLOCKALL => crate::mm::syscalls::sys_munlockall(),
         nr::MSYNC => crate::mm::syscalls::sys_msync(a0, a1, a2),
         nr::MINCORE => crate::mm::syscalls::sys_mincore(a0, a1, a2),
         nr::MREMAP => crate::mm::syscalls::sys_mremap(a0, a1, a2, a3, a4),
@@ -1211,6 +1215,9 @@ fn sys_sysinfo(buf: u64) -> SysResult {
     b[0..8].copy_from_slice(&up.to_le_bytes());
     b[32..40].copy_from_slice(&total.to_le_bytes());                     // totalram
     b[40..48].copy_from_slice(&total.saturating_sub(used).to_le_bytes()); // freeram
+    let (st, sf) = crate::mm::swap::totals();
+    b[64..72].copy_from_slice(&(st * 4096).to_le_bytes());                // totalswap
+    b[72..80].copy_from_slice(&(sf * 4096).to_le_bytes());                // freeswap
     b[80..82].copy_from_slice(&(process::process_count() as u16).to_le_bytes());
     b[104..108].copy_from_slice(&1u32.to_le_bytes());                    // mem_unit
     copy_to_user(buf, &b)?;

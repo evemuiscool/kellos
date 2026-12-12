@@ -24,6 +24,14 @@
 //!
 //! A *mapped* entry is one with PRESENT or PROTNONE: it holds one reference to its frame
 //! (unless SPECIAL) and counts in the frame's `mapcount`.
+//!
+//! ## Swap entries
+//!
+//! A private anonymous page that was swapped out (swap.rs) leaves a *swap entry*: not
+//! mapped (PRESENT and PROTNONE clear), bit 62 (`SWAPENT`) set, the swap area in bits
+//! 1..4 and the slot in bits 12..52. It holds one count on its slot (`swap::dup`/`free`)
+//! and no frame. Only `fault.rs` turns it back into a page; `zap` frees the slot, fork
+//! copies it (one more count) and mremap moves it.
 use crate::memory::{self, Memory};
 use crate::page;
 use alloc::vec::Vec;
@@ -42,6 +50,11 @@ pub const COW: u64 = 1 << 9;
 pub const SPECIAL: u64 = 1 << 10;
 pub const SHARED: u64 = 1 << 11;
 pub const PROTNONE: u64 = 1 << 58;
+/// A swap entry (only in entries that are not mapped).
+pub const SWAPENT: u64 = 1 << 62;
+const SWP_TYPE_SHIFT: u32 = 1;
+const SWP_TYPE_MASK: u64 = 0x7;
+const SWP_OFF_MASK: u64 = (1 << 40) - 1;
 pub const NX: u64 = 1 << 63;
 pub const ADDR: u64 = memory::pte::ADDR;
 
@@ -53,6 +66,21 @@ pub fn is_mapped(e: u64) -> bool { e & (PRESENT | PROTNONE) != 0 }
 
 #[inline]
 pub fn frame_of(e: u64) -> u64 { e & ADDR }
+
+/// A swapped-out page (see "Swap entries").
+#[inline]
+pub fn is_swap(e: u64) -> bool { e & (PRESENT | PROTNONE) == 0 && e & SWAPENT != 0 }
+
+/// The swap entry for slot `off` of swap area `ty`.
+#[inline]
+pub fn swp_entry(ty: usize, off: u64) -> u64 {
+    debug_assert!((ty as u64) <= SWP_TYPE_MASK && off <= SWP_OFF_MASK);
+    SWAPENT | (ty as u64) << SWP_TYPE_SHIFT | off << 12
+}
+
+/// (area, slot) of a swap entry.
+#[inline]
+pub fn swp_decode(e: u64) -> (usize, u64) { (((e >> SWP_TYPE_SHIFT) & SWP_TYPE_MASK) as usize, (e >> 12) & SWP_OFF_MASK) }
 
 fn table(pa: u64) -> &'static mut [u64; 512] { unsafe { &mut *((memory::phys_offset() + pa) as *mut [u64; 512]) } }
 
@@ -133,7 +161,13 @@ pub fn entry(_m: &mut Memory, l4: PhysFrame, va: u64, alloc: bool) -> Option<&'s
 pub fn get(m: &mut Memory, l4: PhysFrame, va: u64) -> u64 { entry(m, l4, va, false).map(|e| *e).unwrap_or(0) }
 
 /// Call `f(va, entry)` for every mapped entry in `[start, end)` (page aligned).
-pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut f: impl FnMut(u64, &mut u64)) {
+pub fn for_each_mapped(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut f: impl FnMut(u64, &mut u64)) {
+    for_each_entry(m, l4, start, end, |va, e| if is_mapped(*e) { f(va, e) });
+}
+
+/// Call `f(va, entry)` for every non-empty leaf entry in `[start, end)`: mapped ones and
+/// swap entries.
+pub fn for_each_entry(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut f: impl FnMut(u64, &mut u64)) {
     let mut va = start;
     while va < end {
         let Some(l3) = l3_at(l4, va) else { va = next_slot(va); continue };
@@ -147,7 +181,7 @@ pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut
         let stop = end.min(next2);
         while va < stop {
             let e = &mut l1[((va >> 12) & 511) as usize];
-            if is_mapped(*e) { f(va, e); }
+            if *e != 0 { f(va, e); }
             va += 4096;
         }
     }
@@ -158,7 +192,8 @@ pub fn for_each_mapped(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut
 /// has `l4` loaded. Frames and tables are only released after that flush, so no CPU can
 /// still reach them through a stale translation.
 /// Frames of SHARED entries the CPU marked dirty are pushed to `dirty` with a reference
-/// held (the caller tells the page cache, then drops it). Returns the pages unmapped.
+/// held (the caller tells the page cache, then drops it). Swap entries are cleared and
+/// their slots freed. Returns the pages unmapped (resident ones: swap entries don't count).
 pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<u64>) -> u64 {
     let mut release: Vec<u64> = Vec::new();
     let mut tables: Vec<u64> = Vec::new();
@@ -198,6 +233,9 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
                         }
                         release.push(pa);
                     }
+                } else if is_swap(*e) {
+                    crate::mm::swap::free(*e);
+                    *e = 0;
                 }
                 va += 4096;
             }
@@ -238,7 +276,7 @@ fn free_l3_if_empty(l4: PhysFrame, i4: usize, l3pa: u64, va: u64, end: u64, tabl
 /// range must be empty. Returns false if page tables ran out (some entries moved).
 pub fn move_range(m: &mut Memory, l4: PhysFrame, from: u64, to: u64, len: u64) -> bool {
     let mut moves: Vec<(u64, u64)> = Vec::new();
-    for_each_mapped(m, l4, from, from + len, |va, e| moves.push((va, *e)));
+    for_each_entry(m, l4, from, from + len, |va, e| moves.push((va, *e)));
     for (va, e) in moves {
         let Some(dst) = entry(m, l4, to + (va - from), true) else { return false };
         *dst = e;

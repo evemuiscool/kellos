@@ -61,6 +61,7 @@ pub fn handle_locked(mm: &Mm, vm: &mut VmState, addr: u64, acc: Access) -> Resul
         });
         return if acc.write { handle_locked_retry(mm, vma, page) } else { Ok(()) };
     }
+    if pt::is_swap(e) { return super::swap::swap_in(mm, vma, page, e); }
     if let Some(pfn) = vma.pfn {
         let flags = vma.pte_flags() & !pt::PROTNONE | pt::PRESENT | if vma.flags & VM_WRITE != 0 { pt::WRITABLE } else { 0 };
         return install(mm, page, (pfn + (page - vma.start) / PAGE) * PAGE | flags);
@@ -256,7 +257,7 @@ fn map_cache_pages(mm: &Mm, vma: &Vma, page: u64, pg: &PageRef) -> Result<(), Fa
             // locked: a page still owned here is safe to map (it'd be unmapped after).
             if !m.owns(p) { continue; }
             let Some(e) = pt::entry(mem, mm.l4, *va, true) else { break };
-            if pt::is_mapped(*e) { continue; }
+            if *e != 0 { continue; } // mapped, or a swapped-out private copy
             take_map_ref(p.phys().as_u64());
             *e = p.phys().as_u64() | flags;
             mm.rss.fetch_add(1, Ordering::Relaxed);

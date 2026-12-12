@@ -16,7 +16,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - DMA API: coherent buffers, streaming maps, scatter-gather (no IOMMU yet) ✅
 - Copy-on-write fork ✅
 - Demand paging (zero-fill, file pages from the page cache with fault-around, stack growth) ✅
-- Swap ❌
+- Swap: partitions and swap files (`mkswap`/`swapon`/`swapoff`, priorities, `/proc/swaps`); page-table scanning with a second chance (no reverse map), clustered I/O and swap-in read-ahead; `mlock` keeps pages in ✅
 - Preemptive multitasking (100 Hz) ✅
 - Ring 3 user mode ✅
 - Multi-core (SMP): every CPU in the MADT started (INIT-SIPI-SIPI, real-mode trampoline), one shared run queue, per-CPU idle tasks, ticks and clock events, reschedule/timer IPIs, synchronous TLB shootdowns, per-CPU ksoftirqd; `/proc/cpuinfo`, `nproc`, `getcpu` ✅
@@ -72,7 +72,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Serial port (COM1) ✅
 - ATA/IDE disk (bus-master DMA via PIIX, PIO fallback) ✅
 - AHCI SATA (BIOS handoff, DMA, MSI) ✅
-- Block device layer: real disks (AHCI, ATA, NVMe) are read-only on bare metal unless built with `--features real-disk-writes`; RAM disk and QEMU disks writable ✅
+- Block device layer: real disks (AHCI, ATA, NVMe) are read-only on bare metal unless built with `--features real-disk-writes`; RAM disk and QEMU disks writable; device files (`/dev/ahci0p2`) writable when the device is, nothing is mounted from it and it isn't swap ✅
 - NVMe (admin + one I/O queue pair, MSI-X, PRP lists, 512 B and 4 KiB sectors) ✅
 - Bootloader ramdisk as a block device (`ram0`) ✅
 - virtio-blk ❌

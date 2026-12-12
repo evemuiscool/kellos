@@ -270,6 +270,7 @@ pub fn truncate(inode: &InodeRef, size: u64) -> Result<()> {
     if !inode.is_reg() { return Err(EINVAL); }
     if size > super::file::MAX_FILE_SIZE { return Err(EFBIG); }
     inode.sb.check_writable()?;
+    if inode.swapfile.load(core::sync::atomic::Ordering::Acquire) { return Err(ETXTBSY); }
     let _g = inode.lock.lock();
     inode.ops.setattr(inode, &SetAttr { size: Some(size), ..Default::default() })
 }

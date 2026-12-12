@@ -553,6 +553,10 @@ pub fn reclaim(want: usize) -> usize {
         for s in shrinkers { s(1024); }
         freed += scan_lru(want - freed);
     }
+    if freed < want {
+        // The cache is spent: swap out idle anonymous memory (if there is swap).
+        freed += crate::mm::swap::swap_out(want - freed);
+    }
     RECLAIMING.fetch_sub(1, Ordering::AcqRel);
     RECLAIMED.fetch_add(freed as u64, Ordering::Relaxed);
     freed

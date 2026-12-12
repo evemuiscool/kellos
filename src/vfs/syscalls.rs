@@ -193,6 +193,8 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::FSTATFS => get_file(a0).and_then(|f| sys_statfs(&f.inode, a1)),
         nr::MOUNT => sys_mount(a0, a1, a2, a3, a4),
         nr::UMOUNT2 => sys_umount2(a0, a1),
+        nr::SWAPON => sys_swapon(a0, a1),
+        nr::SWAPOFF => sys_swapoff(a0),
         nr::PIPE => sys_pipe2(a0, 0),
         nr::PIPE2 => sys_pipe2(a0, a1),
         nr::EVENTFD => sys_eventfd2(a0, 0),
@@ -634,6 +636,16 @@ fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Sy
     let t = lookup_at(AT_FDCWD, target, 0, true)?;
     let keep = mount::MS_RDONLY | mount::MS_NOSUID | mount::MS_NODEV | mount::MS_NOEXEC | mount::MS_REMOUNT | mount::MS_BIND;
     mount::do_mount(&src, &t, &ty, flags & keep, &data).map(|_| 0)
+}
+
+fn sys_swapon(path: u64, flags: u64) -> SysResult {
+    let p = lookup_at(AT_FDCWD, path, 0, true)?;
+    crate::mm::swap::swapon(&p, flags).map(|_| 0)
+}
+
+fn sys_swapoff(path: u64) -> SysResult {
+    let p = lookup_at(AT_FDCWD, path, 0, true)?;
+    crate::mm::swap::swapoff(&p).map(|_| 0)
 }
 
 fn sys_umount2(target: u64, flags: u64) -> SysResult {

@@ -22,7 +22,9 @@
 //! fsync, sync, the flusher) and when the entry is unmapped.
 //!
 //! Mapped page-cache pages hold a reference and count in `mapcount`, so reclaim leaves
-//! them alone (see pagecache.rs). Truncating a file unmaps the pages past the new end
+//! them alone (see pagecache.rs). Private anonymous pages (including private copies of
+//! file pages) can be swapped out when RAM runs short, leaving a swap entry in the page
+//! table (swap.rs); VM_LOCKED (mlock) areas never are. Truncating a file unmaps the pages past the new end
 //! from every address space (`unmap_mapping_range`): touching them afterwards is SIGBUS.
 //!
 //! ## Locking
@@ -45,6 +47,7 @@
 pub mod exec;
 pub mod fault;
 pub mod pt;
+pub mod swap;
 pub mod syscalls;
 
 use crate::memory;
@@ -554,7 +557,7 @@ pub fn zap_vmas(pred: impl Fn(&Vma) -> bool) {
 }
 
 /// Every user address space (with an extra reference each: drop them outside locks).
-fn all_mms() -> Vec<MmRef> {
+pub(crate) fn all_mms() -> Vec<MmRef> {
     process::with_sched(|s| s.procs.values().filter_map(|p| p.space.clone()).collect())
 }
 
@@ -652,8 +655,10 @@ pub fn proc_maps(pid: process::Pid, detail: bool) -> Option<Vec<u8>> {
         let name = vma_name(v, &root);
         if name.is_empty() { let _ = writeln!(out, "{}", line); } else { let _ = writeln!(out, "{:<72} {}", line, name); }
         if detail {
-            let (mut rss, mut shared, mut dirty, mut anon) = (0u64, 0u64, 0u64, 0u64);
-            memory::with(|m| pt::for_each_mapped(m, mm.l4, v.start, v.end, |_, e| {
+            let (mut rss, mut shared, mut dirty, mut anon, mut swapped) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            memory::with(|m| pt::for_each_entry(m, mm.l4, v.start, v.end, |_, e| {
+                if pt::is_swap(*e) { swapped += 1; return; }
+                if !pt::is_mapped(*e) { return; }
                 rss += 1;
                 if *e & pt::DIRTY != 0 { dirty += 1; }
                 if *e & pt::SPECIAL == 0 {
@@ -662,8 +667,8 @@ pub fn proc_maps(pid: process::Pid, detail: bool) -> Option<Vec<u8>> {
                     if p.test(crate::page::PG_ANON) { anon += 1; }
                 }
             }));
-            let _ = write!(out, "Size:           {:>8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {:>8} kB\nPss:            {:>8} kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:         0 kB\nReferenced:     {:>8} kB\nAnonymous:      {:>8} kB\nSwap:                  0 kB\nShared:         {:>8} kB\nDirty:          {:>8} kB\nLocked:                0 kB\nVmFlags: {}\n",
-                v.len() / 1024, rss * 4, rss * 4, rss * 4, anon * 4, shared * 4, dirty * 4, vm_flags_str(v.flags));
+            let _ = write!(out, "Size:           {:>8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {:>8} kB\nPss:            {:>8} kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:         0 kB\nReferenced:     {:>8} kB\nAnonymous:      {:>8} kB\nSwap:           {:>8} kB\nShared:         {:>8} kB\nDirty:          {:>8} kB\nLocked:                0 kB\nVmFlags: {}\n",
+                v.len() / 1024, rss * 4, rss * 4, rss * 4, anon * 4, swapped * 4, shared * 4, dirty * 4, vm_flags_str(v.flags));
         }
     }
     drop(vm);
@@ -697,15 +702,27 @@ pub fn fork_mm(parent: &Mm) -> Result<MmRef, i64> {
         for v in vm.vmas.values() {
             if v.flags & VM_DONTCOPY != 0 { continue; }
             copies.clear();
-            pt::for_each_mapped(m, parent.l4, v.start, v.end, |va, e| {
+            pt::for_each_entry(m, parent.l4, v.start, v.end, |va, e| {
+                if pt::is_swap(*e) {
+                    // The child gets the swap entry too: one more count on the slot.
+                    swap::dup(*e);
+                    copies.push((va, *e));
+                    return;
+                }
                 if *e & (pt::SHARED | pt::SPECIAL) == 0 && *e & pt::WRITABLE != 0 {
                     *e = (*e & !pt::WRITABLE) | pt::COW;
                 }
                 copies.push((va, *e));
             });
-            for &(va, e) in &copies {
-                let Some(ce) = pt::entry(m, child.l4, va, true) else { return false };
+            for (i, &(va, e)) in copies.iter().enumerate() {
+                let Some(ce) = pt::entry(m, child.l4, va, true) else {
+                    // The swap counts taken for entries not copied go back (the child's
+                    // own are freed when it is dropped).
+                    for &(_, e) in &copies[i..] { if pt::is_swap(e) { swap::free(e); } }
+                    return false;
+                };
                 *ce = e;
+                if pt::is_swap(e) { continue; }
                 if e & pt::SPECIAL == 0 { m.share_frame(PhysFrame::containing_address(PhysAddr::new(pt::frame_of(e)))); }
                 child.rss.fetch_add(1, Ordering::Relaxed);
             }
@@ -715,7 +732,12 @@ pub fn fork_mm(parent: &Mm) -> Result<MmRef, i64> {
         true
     });
     if ok {
-        for v in vm.vmas.values().filter(|v| v.flags & VM_DONTCOPY == 0) { cvm.vmas.insert(v.start, v.clone_into(&child)); }
+        for v in vm.vmas.values().filter(|v| v.flags & VM_DONTCOPY == 0) {
+            let mut c = v.clone_into(&child);
+            c.flags &= !VM_LOCKED; // memory locks are not inherited
+            c.sync_cview();
+            cvm.vmas.insert(v.start, c);
+        }
         child.update_total(&cvm);
     }
     drop(cvm);

@@ -42,7 +42,8 @@
 //! 4a. `mm::Mm::vm` (the mmap lock: one address space's VMAs and page tables; page
 //!    faults take it, so no user memory is touched while holding it. Other processes'
 //!    `vm` are taken under `AddressSpace` truncation and writeback: `try_lock` only
-//!    when harvesting dirty bits)
+//!    when harvesting dirty bits and swapping out, so the swapper may hold another
+//!    process's `vm` across the swap write)
 //! 5. `AddressSpace::wb_lock` (one writeback of a mapping at a time)
 //! 6. page locks (`PG_LOCKED` in `page::Page`, sleeping on `page::PAGE_WQ`): file
 //!    pages, held while a page is read in, written to, written back or truncated.
@@ -84,7 +85,9 @@
 //!    xHCI event work holds its `Xhci` (14) while feeding `RAW`)
 //! 18. `vga::WRITER` -> `fbcon::FB`
 //! 19. `serial::SERIAL1` -> `klog::RING`
-//! 20. `memory::MEMORY` -> heap `allocator::ALLOCATOR` -> `frame::BUDDY`, `vmm::{VMALLOC, IOREMAP}`
+//! 20. `memory::MEMORY` -> `mm::swap::AREAS` (slot counts: zap and fork free and copy
+//!     swap entries under MEMORY; nothing is allocated or freed under AREAS)
+//!     -> heap `allocator::ALLOCATOR` -> `frame::BUDDY`, `vmm::{VMALLOC, IOREMAP}`
 //!     (MEMORY's users allocate; heap growth takes the frame allocator and vmalloc)
 //! 21. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
 //!     `tlb::LOCK` (one shootdown in flight; taken under any lock, interrupts off),

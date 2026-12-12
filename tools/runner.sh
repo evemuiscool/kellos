@@ -31,7 +31,8 @@
 # partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
 # it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
 # (two USB mice, one behind a hub, besides the PS/2 mouse; the test moves them through
-# tools/qmp-mouse.py, writing its commands to the debugcon port 0xE9).
+# tools/qmp-mouse.py, writing its commands to the debugcon port 0xE9), swap* (256 MiB
+# of RAM and a blank 512 MiB scratch disk, target/test-swap.img, as a third AHCI disk).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -79,6 +80,11 @@ if $test_mode; then
       rm -f "$fsck_img"
       truncate -s 512M "$fsck_img"
       PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
+    swap*)
+      # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
+      mem=256M
+      rm -f "$ROOT/target/test-swap.img"
+      truncate -s 512M "$ROOT/target/test-swap.img" ;;
   esac
 fi
 smp="${RUSTOS_SMP:-4}"
@@ -140,6 +146,7 @@ if $test_mode; then
           -qmp "unix:$qmp,server=on,wait=off") ;;
     igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
     ext4*) q+=(-drive "file=$ROOT/target/test-ext.img,format=raw,if=ide,index=2,snapshot=on") ;;
+    swap*) q+=(-drive "file=$ROOT/target/test-swap.img,format=raw,if=ide,index=2") ;;
     usbstick*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-usbstick.img,if=none,id=stick,format=raw"

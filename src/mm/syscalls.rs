@@ -1,4 +1,4 @@
-//! brk, mmap, munmap, mprotect, mremap, msync, madvise, mincore, mlock.
+//! brk, mmap, munmap, mprotect, mremap, msync, madvise, mincore, mlock(all).
 use super::*;
 
 type SysResult = Result<u64, i64>;
@@ -477,13 +477,36 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> SysResult {
 
 // ---------------- mlock ----------------
 
-/// mlock/mlock2: nothing is ever paged out, so locking only faults the range in.
-pub fn sys_mlock(addr: u64, len: u64) -> SysResult {
+/// Set or clear VM_LOCKED on `[start, end)` (which must be covered by VMAs): locked
+/// pages are never swapped out (swap.rs).
+fn set_locked(mm: &Mm, start: u64, end: u64, lock: bool) -> Result<(), i64> {
+    let mut vm = mm.vm.lock();
+    if !vm.covered(start, end) { return Err(ENOMEM); }
+    vm.split(start);
+    vm.split(end);
+    for (_, v) in vm.vmas.range_mut(start..end) {
+        if lock { v.flags |= VM_LOCKED; } else { v.flags &= !VM_LOCKED; }
+        v.sync_cview();
+    }
+    let mut dead = Vec::new();
+    vm.merge_around(start, &mut dead);
+    vm.merge_around(end, &mut dead);
+    drop(vm);
+    drop(dead);
+    Ok(())
+}
+
+const MLOCK_ONFAULT: u64 = 1;
+
+/// mlock/mlock2: the range stays in memory (VM_LOCKED), and is faulted in now unless
+/// MLOCK_ONFAULT.
+pub fn sys_mlock(addr: u64, len: u64, flags: u64) -> SysResult {
+    if flags & !MLOCK_ONFAULT != 0 { return Err(EINVAL); }
     let start = page_down(addr);
     let (start, end) = range(start, len + (addr - start))?;
     let mm = mm()?;
-    if !mm.vm.lock().covered(start, end) { return Err(ENOMEM); }
-    fault::populate(&mm, start, end, false);
+    set_locked(&mm, start, end, true)?;
+    if flags & MLOCK_ONFAULT == 0 { fault::populate(&mm, start, end, false); }
     Ok(0)
 }
 
@@ -491,6 +514,29 @@ pub fn sys_munlock(addr: u64, len: u64) -> SysResult {
     let start = page_down(addr);
     let (start, end) = range(start, len + (addr - start))?;
     let mm = mm()?;
-    if !mm.vm.lock().covered(start, end) { return Err(ENOMEM); }
+    set_locked(&mm, start, end, false)?;
+    Ok(0)
+}
+
+const MCL_CURRENT: u64 = 1;
+const MCL_FUTURE: u64 = 2;
+const MCL_ONFAULT: u64 = 4;
+
+/// mlockall: lock every current mapping (MCL_CURRENT). MCL_FUTURE is accepted, but
+/// mappings made later are not locked.
+pub fn sys_mlockall(flags: u64) -> SysResult {
+    if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT { return Err(EINVAL); }
+    if flags & MCL_CURRENT == 0 { return Ok(0); }
+    let mm = mm()?;
+    let ranges: Vec<(u64, u64)> = mm.vm.lock().vmas.values().map(|v| (v.start, v.end)).collect();
+    for &(s, e) in &ranges { let _ = set_locked(&mm, s, e, true); }
+    if flags & MCL_ONFAULT == 0 { for (s, e) in ranges { fault::populate(&mm, s, e, false); } }
+    Ok(0)
+}
+
+pub fn sys_munlockall() -> SysResult {
+    let mm = mm()?;
+    let ranges: Vec<(u64, u64)> = mm.vm.lock().vmas.values().map(|v| (v.start, v.end)).collect();
+    for (s, e) in ranges { let _ = set_locked(&mm, s, e, false); }
     Ok(0)
 }

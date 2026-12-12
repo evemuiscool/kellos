@@ -74,6 +74,7 @@ enforced: everyone is root.
 | 284, 290 | eventfd, eventfd2 | `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`; blocking read/write, poll |
 | 40 | sendfile | |
 | 16 | ioctl | tty: `TCGETS TCSETS[WF] TIOCGWINSZ TIOCSWINSZ TIOCGPGRP TIOCSPGRP FIONREAD TCFLSH ...`; any fd: `FIONBIO FIOCLEX FIONCLEX` |
+| 167, 168 | swapon, swapoff | block devices and regular files (ext2) made by `mkswap`; `SWAP_FLAG_PREFER` priorities; an active swap file refuses writes/truncate (`ETXTBSY`); swapoff reads every page back; `/proc/swaps` |
 | 169 | reboot | `RESTART`, `POWER_OFF` (exits QEMU), `HALT`: all sync and unmount first |
 
 ## Memory
@@ -92,7 +93,7 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 | 26 | msync | `MS_SYNC`, `MS_ASYNC`, `MS_INVALIDATE` (no-op) |
 | 27 | mincore | |
 | 28 | madvise | `DONTNEED`, `FREE`, `REMOVE`, `WILLNEED`, `DONTFORK`, `DOFORK`, `POPULATE_READ/WRITE`; hints accepted as no-ops |
-| 149, 150, 151, 152, 325 | mlock, munlock, mlockall, munlockall, mlock2 | populate the range; nothing is swapped, so no locking is needed |
+| 149, 150, 151, 152, 325 | mlock, munlock, mlockall, munlockall, mlock2 | `VM_LOCKED`: never swapped out; populated unless `MLOCK_ONFAULT`/`MCL_ONFAULT`; `MCL_FUTURE` accepted but later mappings aren't locked; not inherited by fork |
 
 `/proc/<pid>/maps`, `smaps` and `statm` describe the address space; `/proc/meminfo` has `Mapped:`.
 

@@ -105,6 +105,9 @@ pub trait InodeOps: Send + Sync + 'static {
     /// The file's bytes if they are a static image (the embedded /bin programs): exec
     /// loads those without copying them through the page cache.
     fn static_data(&self) -> Option<&'static [u8]> { None }
+    /// Where block `idx` (of `sb.block_size` bytes) of a regular file is on the disk:
+    /// the device and its first 512-byte sector, None for a hole (swap files, swap.rs).
+    fn bmap(&self, inode: &InodeRef, idx: u64) -> Result<Option<(Arc<crate::block::BlockDevice>, u64)>> { Err(EINVAL) }
     /// For the filesystem to get its own type back (`downcast_ref`).
     fn as_any(&self) -> &dyn Any;
 }
@@ -121,11 +124,13 @@ pub struct Inode {
     pub mapping: Option<Arc<AddressSpace>>,
     /// Per-inode state of the VFS itself: the pipe of a FIFO, a socket's id.
     pub private: SpinLockNoIrq<Option<Arc<dyn Any + Send + Sync>>>,
+    /// An active swap file (mm/swap.rs): writes and truncation are refused (ETXTBSY).
+    pub swapfile: core::sync::atomic::AtomicBool,
 }
 
 impl Inode {
     pub fn new(sb: &Arc<SuperBlock>, ino: u64, meta: InodeMeta, ops: Box<dyn InodeOps>, mapping: Option<Arc<AddressSpace>>) -> InodeRef {
-        Arc::new(Inode { ino, sb: sb.clone(), meta: SpinLockNoIrq::new(meta), lock: Mutex::new(()), ops, mapping, private: SpinLockNoIrq::new(None) })
+        Arc::new(Inode { ino, sb: sb.clone(), meta: SpinLockNoIrq::new(meta), lock: Mutex::new(()), ops, mapping, private: SpinLockNoIrq::new(None), swapfile: core::sync::atomic::AtomicBool::new(false) })
     }
 
     pub fn mode(&self) -> u32 { self.meta.lock().mode }

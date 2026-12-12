@@ -1224,6 +1224,18 @@ impl InodeOps for E2Ops {
         if inode.is_dir() { Arc::new(DirFile) } else { Arc::new(RegularFile) }
     }
 
+    fn bmap(&self, inode: &InodeRef, idx: u64) -> Result<Option<(Arc<BlockDevice>, u64)>> {
+        let fs = self.fs();
+        if !inode.is_reg() { return Err(EINVAL); }
+        // Read-only mounts may shadow blocks with the journal (the disk copy is stale).
+        if fs.ro.load(Ordering::Relaxed) { return Err(EROFS); }
+        if self.node.raw.lock().inline_data() { return Err(EINVAL); }
+        let m = fs.map(&self.node, idx)?;
+        if m.phys == 0 { return Ok(None); }
+        if m.phys >= fs.g.blocks_count { return Err(EIO); }
+        Ok(Some((fs.bdev.dev.clone(), m.phys * (fs.bs() / 512) as u64)))
+    }
+
     fn as_any(&self) -> &dyn core::any::Any { self }
 }
 

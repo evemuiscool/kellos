@@ -6,6 +6,9 @@
 //! page. Changes mark only the 512-byte sectors they touch dirty, and writeback writes
 //! only those, so a 1 KiB bitmap block change writes 1 KiB, not the page.
 //!
+//! Block-device files (/dev/ahci0p2) read through here too, and may be written when the
+//! device is writable, not mounted and not in use as swap (mkswap, dd to a raw disk).
+//!
 //! File data does not go through here: filesystems read and write it directly from the
 //! file's own page cache. A block that stops being metadata (freed) must have its
 //! dirty sectors here dropped (`discard`), or a late writeback would overwrite whatever
@@ -137,7 +140,8 @@ impl Bdev {
 
 // ---------------- block device files ----------------
 
-/// /dev/sda etc.: read-only access to the device's bytes (through the buffer cache).
+/// /dev/sda etc.: the device's bytes, through the buffer cache. Writable only if the
+/// device is (block.rs's policy), nothing is mounted from it and it isn't swap.
 struct BdevFile(Arc<Bdev>);
 
 impl FileOps for BdevFile {
@@ -147,7 +151,34 @@ impl FileOps for BdevFile {
         *pos += n as u64;
         Ok(n)
     }
-    fn write(&self, _f: &File, _buf: &[u8], _pos: &mut u64) -> Result<usize> { Err(EROFS) }
+    fn write(&self, _f: &File, buf: &[u8], pos: &mut u64) -> Result<usize> {
+        let dev = &self.0.dev;
+        if dev.read_only() { return Err(EROFS); }
+        let devno = devno_of(dev);
+        if super::mount::mounts().iter().any(|m| m.sb.dev == devno) { return Err(EBUSY); }
+        if crate::mm::swap::is_swap_device(dev) { return Err(ETXTBSY); }
+        let size = dev.sectors() * 512;
+        if buf.is_empty() { return Ok(0); }
+        if *pos >= size { return Err(ENOSPC); }
+        let mut done = 0;
+        while done < buf.len() && *pos < size {
+            let off = (*pos % PAGE as u64) as usize;
+            let n = (PAGE - off).min(buf.len() - done).min((size - *pos) as usize);
+            if let Err(e) = self.0.modify(*pos, n, |b| b.copy_from_slice(&buf[done..done + n])) {
+                if done == 0 { return Err(e); }
+                break;
+            }
+            done += n;
+            *pos += n as u64;
+        }
+        super::pagecache::balance_dirty(&self.0.mapping);
+        Ok(done)
+    }
+    fn fsync(&self, _f: &File, _datasync: bool) -> Result<()> {
+        self.0.sync()?;
+        self.0.dev.sync();
+        Ok(())
+    }
     fn llseek(&self, _f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
         let size = (self.0.dev.sectors() * 512) as i64;
         let new = match whence { 0 => off, 1 => *pos as i64 + off, 2 => size + off, _ => return Err(EINVAL) };

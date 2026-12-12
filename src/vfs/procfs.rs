@@ -30,7 +30,7 @@ type Gen = fn() -> Vec<u8>;
 const STATIC: &[(&str, Gen)] = &[
     ("cpuinfo", cpuinfo), ("devices", super::chrdev::proc_devices), ("filesystems", filesystems),
     ("hardware", hardware), ("input", input), ("kmsg", crate::klog::snapshot), ("loadavg", loadavg), ("meminfo", meminfo),
-    ("mounts", mounts), ("net", net), ("partitions", partitions), ("ps", ps), ("stat", stat),
+    ("mounts", mounts), ("net", net), ("partitions", partitions), ("ps", ps), ("stat", stat), ("swaps", crate::mm::swap::proc_swaps),
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
 
@@ -349,9 +349,10 @@ pub fn meminfo() -> Vec<u8> {
     let cached = super::pagecache::cached_pages() * 4;
     let dirty = super::pagecache::dirty_pages() * 4;
     let mapped = crate::mm::mapped_file_pages() * 4;
+    let (swap_total, swap_free) = crate::mm::swap::totals();
     format!(
-        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:         {:>8} kB\nDirty:          {:>8} kB\nMapped:         {:>8} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\nDMA32Total:     {:>8} kB\nDMA32Free:      {:>8} kB\n",
-        total, free, free + cached.saturating_sub(dirty).saturating_sub(mapped), cached, dirty, mapped,
+        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:         {:>8} kB\nDirty:          {:>8} kB\nMapped:         {:>8} kB\nSwapTotal:      {:>8} kB\nSwapFree:       {:>8} kB\nHeapTotal:      {:>8} kB\nHeapFree:       {:>8} kB\nShared:         {:>8} kB\nDMA32Total:     {:>8} kB\nDMA32Free:      {:>8} kB\n",
+        total, free, free + cached.saturating_sub(dirty).saturating_sub(mapped), cached, dirty, mapped, swap_total * 4, swap_free * 4,
         crate::allocator::heap_size() / 1024, crate::allocator::heap_free_bytes() / 1024, shared,
         f.dma32_total * 4, f.dma32_free * 4,
     ).into_bytes()
