@@ -18,8 +18,10 @@
 # machine: `nc -klu PORT` (or socat -u UDP-RECV:PORT -).
 #
 # This script only writes image files. To put the image on a stick, find the stick's
-# device with `lsblk` and copy it yourself (destroys everything on that device):
-#   sudo dd if=target/usb/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
+# device with `lsblk` and run tools/flashusb.sh, which keeps (or makes) the stick's
+# RUSTOS-DATA partition, the persistent /root:
+#   sudo tools/flashusb.sh /dev/sdX
+# (A plain dd of the image works too, but drops the data partition from the table.)
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -122,7 +124,7 @@ echo
 echo "USB image: $out/rust-os-usb.img ($(du -h --apparent-size "$out/rust-os-usb.img" | cut -f1))"
 sfdisk -l "$out/rust-os-usb.img" 2>/dev/null | sed -n '/^Device/,$p'
 echo
-echo "Write it to a stick (check the device with lsblk first; this erases it):"
-echo "  sudo dd if=$out/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress"
+echo "Write it to a stick (check the device with lsblk first), keeping its /root data partition:"
+echo "  sudo tools/flashusb.sh /dev/sdX"
 echo "After booting rust-os from it, plug it back in here and read the log with:"
 echo "  sudo tools/usblog.py            (newest boot; --list, --all, --boot N)"

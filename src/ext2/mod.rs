@@ -1739,6 +1739,37 @@ pub fn init() -> core::result::Result<String, &'static str> {
 
 static KEEP: SpinLockNoIrq<Option<(Arc<SuperBlock>, InodeRef)>> = SpinLockNoIrq::new(None);
 
+// ---------------- /root (the stick's data partition) ----------------
+
+/// The partition that may be mounted at /root: GPT name `RUSTOS-DATA` with our data
+/// type GUID (`block::is_data_partition`), writable (on real hardware the block layer
+/// makes it writable only on a USB disk), holding ext2.
+pub fn is_data_device(d: &BlockDevice) -> bool {
+    d.kind() == DiskKind::Partition
+        && d.gpt_name().as_deref() == Some(crate::block::DATA_PARTITION_NAME)
+        && d.gpt_type() == Some(crate::block::GUID_RUSTOS_DATA)
+        && !d.read_only()
+        && has_ext2(d)
+}
+
+/// Mount the boot stick's data partition (tools/flashusb.sh makes it) at `target`
+/// (/root at boot), so the home directory survives a reboot. `None` when there is
+/// no such partition.
+pub fn mount_data(target: &str) -> Option<core::result::Result<String, &'static str>> {
+    let disk = crate::block::devices().into_iter().find(|d| is_data_device(d))?;
+    Some((|| {
+        let source = alloc::format!("/dev/{}", disk.name());
+        let (sb, root) = mount_dev(&disk, 0, &source).map_err(|_| "cannot mount ext2")?;
+        let fs = Ext2::from_sb(sb.clone(), false);
+        let desc = alloc::format!("{} MiB ext2 \"{}\" on {}, {} of {} blocks free",
+            disk.sectors() * 512 >> 20, fs.label(), disk.name(), fs.free_blocks(), fs.total_blocks());
+        let rp = mount::root_path();
+        let at = vfs::namei::lookup_path(&rp, &rp, target, vfs::namei::FOLLOW).map_err(|_| "no mount point")?;
+        mount::mount_sb(sb.clone(), root, &at, sb.flags.load(Ordering::Relaxed)).map_err(|_| "cannot mount")?;
+        Ok(desc)
+    })())
+}
+
 pub fn mounted() -> bool { DISK.lock().as_ref().and_then(|w| w.upgrade()).is_some() }
 
 /// Run `f` on the filesystem mounted at /disk.

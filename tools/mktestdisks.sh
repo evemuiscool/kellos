@@ -10,7 +10,9 @@
 #   target/test-usbstick.img 48 MiB GPT disk for the USB stick tests (tests/usbstick*.rs):
 #                            1 "OTHER" (Linux data, filled with 0xA5), 2 "RUSTOS-LOG"
 #                            (the log type: writable), 3 "RUSTOS-LOG" with the Linux type
-#                            (an impostor: must stay read-only)
+#                            (an impostor: must stay read-only), 4 "RUSTOS-DATA" (data
+#                            type, ext2 with /hello.txt: writable, mounted at /root),
+#                            5 "RUSTOS-DATA" with the Linux type (impostor, ext2)
 #
 # The first three are made once (test-ext.img again when its script changes); the scratch disks are recreated on every call.
 #   tools/mktestdisks.sh [target-dir]
@@ -67,6 +69,18 @@ first-lba: 2048
 start=2048, size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="OTHER"
 start=34816, size=32768, type=20F8B975-F1C5-438A-8C6F-F1ED4FC691A0, name="RUSTOS-LOG"
 start=67584, size=2048, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="RUSTOS-LOG"
+start=69632, size=16384, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="RUSTOS-DATA"
+start=86016, size=8192, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="RUSTOS-DATA"
 GPT
 python3 -c "import sys; sys.stdout.buffer.write(b'\xa5' * (16 << 20))" | dd of="$tmp/stick.img" bs=512 seek=2048 conv=notrunc status=none
+# The data partitions: ext2 with 4 KiB blocks, as tools/flashusb.sh makes it.
+echo "hello from the data partition" > "$tmp/hello.txt"
+for p in "69632 16384 rustos-data" "86016 8192 impostor"; do
+  set -- $p
+  truncate -s $(( $2 * 512 )) "$tmp/data.img"
+  mkfs.ext2 -q -F -b 4096 -O ^dir_index -L "$3" "$tmp/data.img"
+  debugfs -w -R "write $tmp/hello.txt hello.txt" "$tmp/data.img" >/dev/null 2>&1
+  dd if="$tmp/data.img" of="$tmp/stick.img" bs=512 seek="$1" conv=notrunc status=none
+  rm -f "$tmp/data.img"
+done
 mv "$tmp/stick.img" "$T/test-usbstick.img"

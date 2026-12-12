@@ -43,6 +43,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(e) => println!("/disk: not mounted ({})", e),
     }
     if let Some(desc) = rust_os::logdisk::start() { println!("log: {}", desc); }
+    match rust_os::ext2::mount_data("/root") {
+        Some(Ok(desc)) => println!("/root: {}", desc),
+        Some(Err(e)) => println!("/root: data partition not mounted ({})", e),
+        None => {}
+    }
     rust_os::splash::progress(35);
     let net_up = match rust_os::net::init() {
         Ok(desc) => { println!("net: {}", desc); true }

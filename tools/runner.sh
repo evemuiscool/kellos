@@ -226,6 +226,12 @@ if [ "$rc" = 33 ]; then
       grep '^=====' "$log" || cat "$log"
       case "$name" in
         usbstick_log*) grep -q 'usbstick: marker' "$log" || { echo "runner: $name: marker not in the stick's log" >&2; exit 1; } ;;
+        usbstick_data*)
+          # The data partition (4: sectors 69632..86015) must be clean and hold the file.
+          dd if="$ROOT/target/test-usbstick.img" of="$ROOT/target/usbstick-data.img" bs=512 skip=69632 count=16384 status=none
+          PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$ROOT/target/usbstick-data.img" || { echo "runner: $name: e2fsck found problems in the data partition" >&2; exit 1; }
+          PATH="$PATH:/sbin:/usr/sbin" debugfs -R "cat /notes/persist.txt" "$ROOT/target/usbstick-data.img" 2>/dev/null | grep -q 'written on rust-os' \
+            || { echo "runner: $name: /notes/persist.txt is not on the data partition" >&2; exit 1; } ;;
         usbstick_panic*) python3 "$ROOT/tools/usblog.py" "$ROOT/target/test-usbstick.img" | head -1 | grep -q panicked \
                            && grep -q 'deliberate panic for the log test' "$log" \
                            || { echo "runner: $name: the panic is not in the stick's log" >&2; exit 1; } ;;

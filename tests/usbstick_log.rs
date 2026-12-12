@@ -44,7 +44,7 @@ fn a_stick_enumerates_as_a_disk() {
     assert_eq!(d.kind(), DiskKind::Usb);
     assert_eq!(d.sectors(), 48 << 11, "48 MiB");
     assert!(d.model().contains("QEMU"), "model {:?}", d.model());
-    for n in 1..=3 { part(n); }
+    for n in 1..=5 { part(n); }
     assert!(usb::describe().contains("mass storage"), "{}", usb::describe());
 }
 
@@ -96,9 +96,11 @@ fn d_on_bare_metal_only_the_log_partition_is_writable() {
     let (disk, parts) = block::wrap(Arc::new(Again(stick())));
     block::SIMULATE_BARE_METAL.store(false, Ordering::Relaxed);
     assert!(disk.read_only());
-    let (first, count) = disk.write_window().expect("no write window for the log partition");
-    assert_eq!((first, count), (34816, 32768));
-    assert_eq!(parts.len(), 3);
+    assert_eq!(disk.write_windows(), &[(34816, 32768), (69632, 16384)], "log and data partitions");
+    let (first, count) = disk.write_windows()[0];
+    assert_eq!(parts.len(), 5);
+    assert!(!parts[3].read_only(), "the data partition must be writable");
+    assert!(parts[4].read_only(), "a RUSTOS-DATA with the wrong type must be read-only");
     assert!(parts[0].read_only(), "OTHER must be read-only");
     assert!(!parts[1].read_only(), "the log partition must be writable");
     assert!(parts[2].read_only(), "a RUSTOS-LOG with the wrong type must be read-only");

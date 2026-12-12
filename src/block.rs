@@ -15,10 +15,14 @@
 //! - `register` decides that flag; the driver's `write_sectors` is only reachable
 //!   through `BlockDevice::write`, which refuses before any driver code runs. (The
 //!   AHCI/NVMe drivers check a copy of the flag as well, as a second line of defence.)
-//! - A USB disk (`DiskKind::Usb`) is read-only the same way, with one exception: a GPT
-//!   partition named `RUSTOS-LOG` with our log type GUID (`GUID_RUSTOS_LOG`), which
-//!   tools/mkusb.sh puts on the boot stick for the kernel log (logdisk.rs). Its sectors
-//!   become the disk's *write window*; nothing outside it is ever written.
+//! - A USB disk (`DiskKind::Usb`) is read-only the same way, with two exceptions, both
+//!   GPT partitions matched by name *and* our own type GUID:
+//!   - `RUSTOS-LOG` (`GUID_RUSTOS_LOG`), which tools/mkusb.sh puts on the boot stick
+//!     for the kernel log (logdisk.rs), and
+//!   - `RUSTOS-DATA` (`GUID_RUSTOS_DATA`), which tools/flashusb.sh adds to the stick:
+//!     the ext2 filesystem that keeps /root between boots (ext2::mount_data).
+//!   Their sectors become the disk's *write windows*; nothing outside them is ever
+//!   written. Only the first partition of each kind on a disk counts.
 //! - Partitions inherit their disk's flag and write through the disk's `BlockDevice`.
 //! - The RAM disk (`DiskKind::Ram`) is always writable: it is a copy in memory.
 //!
@@ -71,9 +75,9 @@ pub struct BlockDevice {
     drv: Arc<dyn BlockDriver>,
     read_only: bool,
     kind: DiskKind,
-    /// Sectors writable even though the device is read-only: (first, count). Set once,
-    /// by `wrap`, for a USB disk's log partition.
-    write_window: spin::Once<(u64, u64)>,
+    /// Sectors writable even though the device is read-only: (first, count) each. Set
+    /// once, by `wrap`, for a USB disk's log and data partitions.
+    write_windows: spin::Once<Vec<(u64, u64)>>,
 }
 
 impl BlockDevice {
@@ -86,7 +90,7 @@ impl BlockDevice {
             DiskKind::Ram => false,
             DiskKind::Partition => parent_ro,
         };
-        BlockDevice { drv, read_only, kind, write_window: spin::Once::new() }
+        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new() }
     }
 
     pub fn name(&self) -> String { self.drv.name() }
@@ -98,8 +102,9 @@ impl BlockDevice {
     pub fn gpt_type(&self) -> Option<[u8; 16]> { self.drv.gpt_type() }
     /// Writes refused (see the module docs), apart from the write window.
     pub fn read_only(&self) -> bool { self.read_only }
-    pub fn write_window(&self) -> Option<(u64, u64)> { self.write_window.get().copied() }
-    pub fn sync(&self) { if !self.read_only || self.write_window.get().is_some() { self.drv.sync() } }
+    /// The write windows of a read-only disk (empty for most).
+    pub fn write_windows(&self) -> &[(u64, u64)] { self.write_windows.get().map(|v| v.as_slice()).unwrap_or(&[]) }
+    pub fn sync(&self) { if !self.read_only || !self.write_windows().is_empty() { self.drv.sync() } }
 
     /// Read `buf.len() / 512` sectors at `lba`.
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
@@ -112,8 +117,8 @@ impl BlockDevice {
 
     /// Write `data.len() / 512` sectors at `lba`, unless the device is read-only.
     pub fn write(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
-        let in_window = self.write_window.get().is_some_and(|&(first, count)| {
-            let n = (data.len() / SECTOR) as u64;
+        let n = (data.len() / SECTOR) as u64;
+        let in_window = self.write_windows().iter().any(|&(first, count)| {
             lba >= first && lba.checked_add(n).is_some_and(|end| end <= first + count)
         });
         if self.read_only && !in_window {
@@ -164,11 +169,19 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
     let mut out = Vec::new();
     if d.kind() != DiskKind::Partition {
         match scan_partitions(&d) {
-            Ok(parts) => for p in parts {
-                let log = d.kind() == DiskKind::Usb && is_log_partition(&p.scheme) && d.write_window.get().is_none();
-                if log { d.write_window.call_once(|| (p.start, p.count)); }
-                out.push(Arc::new(BlockDevice::new(Arc::new(p), d.read_only() && !log)));
-            },
+            Ok(parts) => {
+                let (mut log, mut data) = (false, false);
+                let mut windows = Vec::new();
+                for p in parts {
+                    let usb = d.kind() == DiskKind::Usb;
+                    let w = if usb && !log && is_log_partition(&p.scheme) { log = true; true }
+                        else if usb && !data && is_data_partition(&p.scheme) { data = true; true }
+                        else { false };
+                    if w { windows.push((p.start, p.count)); }
+                    out.push(Arc::new(BlockDevice::new(Arc::new(p), d.read_only() && !w)));
+                }
+                if !windows.is_empty() { d.write_windows.call_once(|| windows); }
+            }
             Err(e) => crate::serial_println!("[block] {}: partition table unreadable ({})", d.name(), e),
         }
     }
@@ -182,11 +195,18 @@ pub fn is_log_partition(s: &Scheme) -> bool {
 
 pub const LOG_PARTITION_NAME: &str = "RUSTOS-LOG";
 
+/// The data partition tools/flashusb.sh adds to the stick: name and type must both match.
+pub fn is_data_partition(s: &Scheme) -> bool {
+    matches!(s, Scheme::Gpt { type_guid, name } if *type_guid == GUID_RUSTOS_DATA && name == DATA_PARTITION_NAME)
+}
+
+pub const DATA_PARTITION_NAME: &str = "RUSTOS-DATA";
+
 fn add(d: Arc<BlockDevice>) {
     crate::serial_println!("[block] {}: {} MiB{}{}{}", d.name(), d.sectors() * SECTOR as u64 >> 20,
         if d.model().is_empty() { String::new() } else { alloc::format!(" \"{}\"", d.model()) },
         d.label().map(|l| alloc::format!(" {}", l)).unwrap_or_default(),
-        if d.read_only() && d.write_window().is_some() { " (read-only except its log partition)" }
+        if d.read_only() && !d.write_windows().is_empty() { " (read-only except its rust-os partitions)" }
         else if d.read_only() { " (read-only)" } else { "" });
     x86_64::instructions::interrupts::without_interrupts(|| DEVICES.lock().push(d));
 }
@@ -261,9 +281,11 @@ pub const GUID_LINUX: [u8; 16] = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47
 
 /// rust-os kernel log: 20F8B975-F1C5-438A-8C6F-F1ED4FC691A0 (our own, random).
 pub const GUID_RUSTOS_LOG: [u8; 16] = [0x75, 0xB9, 0xF8, 0x20, 0xC5, 0xF1, 0x8A, 0x43, 0x8C, 0x6F, 0xF1, 0xED, 0x4F, 0xC6, 0x91, 0xA0];
+/// rust-os data (/root): 326B31F5-4C58-4EE9-806B-4EBBC6B98DDC (our own, random).
+pub const GUID_RUSTOS_DATA: [u8; 16] = [0xF5, 0x31, 0x6B, 0x32, 0x58, 0x4C, 0xE9, 0x4E, 0x80, 0x6B, 0x4E, 0xBB, 0xC6, 0xB9, 0x8D, 0xDC];
 
 fn guid_type_name(g: &[u8; 16]) -> &'static str {
-    if *g == GUID_ESP { "(EFI system)" } else if *g == GUID_LINUX { "(Linux data)" } else if *g == GUID_RUSTOS_LOG { "(rust-os log)" } else { "" }
+    if *g == GUID_ESP { "(EFI system)" } else if *g == GUID_LINUX { "(Linux data)" } else if *g == GUID_RUSTOS_LOG { "(rust-os log)" } else if *g == GUID_RUSTOS_DATA { "(rust-os data)" } else { "" }
 }
 
 /// CRC-32 (IEEE, reflected), as GPT uses.
