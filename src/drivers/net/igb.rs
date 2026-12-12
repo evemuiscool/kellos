@@ -113,12 +113,17 @@ pub fn family(device: u16) -> Option<Family> {
     })
 }
 
-static MMIO: AtomicU64 = AtomicU64::new(0);
+const MAX: usize = 4;
+/// Register windows of the cards we drive, by slot (the interrupt handlers have no
+/// context, so the "other cause" handler looks at every card).
+static MMIO: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
 /// Link state changed (set by the "other cause" interrupt, logged by `poll_link`).
-static LINK_CHANGED: AtomicBool = AtomicBool::new(false);
+static LINK_CHANGED: [AtomicBool; MAX] = [const { AtomicBool::new(false) }; MAX];
 pub static IRQS: AtomicU64 = AtomicU64::new(0);
-
-fn reg(r: u64) -> *mut u32 { (MMIO.load(Ordering::Relaxed) + r) as *mut u32 }
+/// INTx lines with our handler installed.
+static LINES: crate::sync::SpinLockNoIrq<Vec<u8>> = crate::sync::SpinLockNoIrq::new(Vec::new());
+const RCTL_UPE: u32 = 1 << 3;
+const RCTL_MPE: u32 = 1 << 4;
 
 /// MSI-X vector 0: queue 0 received or sent something. EICR auto-clears (EIAC); the
 /// stack polls the rings, the interrupt only wakes the CPU.
@@ -127,9 +132,12 @@ fn queue_irq() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); crate::net::irq_wak
 /// MSI-X vector 1 (other causes) or the INTx line: reading ICR acknowledges it.
 fn other_irq() -> u8 {
     IRQS.fetch_add(1, Ordering::Relaxed);
-    if MMIO.load(Ordering::Relaxed) == 0 { return 0; }
-    let icr = unsafe { read_volatile(reg(ICR)) };
-    if icr & ICR_LSC != 0 { LINK_CHANGED.store(true, Ordering::Relaxed); }
+    for (slot, m) in MMIO.iter().enumerate() {
+        let m = m.load(Ordering::Relaxed);
+        if m == 0 { continue; }
+        let icr = unsafe { read_volatile((m + ICR) as *const u32) };
+        if icr & ICR_LSC != 0 { LINK_CHANGED[slot].store(true, Ordering::Relaxed); }
+    }
     crate::net::irq_wake();
     crate::interrupts::IRQ_NONE
 }
@@ -148,6 +156,7 @@ pub struct Igb {
     pub mac_source: &'static str,
     irq: String,
     link: bool,
+    slot: usize,
 }
 
 impl Igb {
@@ -155,8 +164,11 @@ impl Igb {
     fn w(&self, r: u64, v: u32) { unsafe { write_volatile((self.mmio + r) as *mut u32, v) } }
     fn flush(&self) { let _ = self.r(STATUS); }
 
-    pub fn probe() -> Option<Device> {
-        pci::scan().into_iter().find(|d| d.vendor == 0x8086 && family(d.device).is_some())
+    pub fn probe() -> Option<Device> { Self::probe_all().into_iter().next() }
+
+    /// Every igb-family card on the bus.
+    pub fn probe_all() -> Vec<Device> {
+        pci::scan().into_iter().filter(|d| d.vendor == 0x8086 && family(d.device).is_some()).collect()
     }
 
     pub fn init(dev: Device) -> Result<Igb, &'static str> {
@@ -178,6 +190,7 @@ impl Igb {
         let mut nic = Igb {
             pci: dev, family: fam, mmio, rx_ring, tx_ring, rx_bufs: bufs()?, tx_bufs: bufs()?,
             rx_next: 0, tx_next: 0, mac: [0; 6], mac_source: "", irq: String::new(), link: false,
+            slot: MMIO.iter().position(|m| m.load(Ordering::Relaxed) == 0).ok_or("igb: too many cards")?,
         };
 
         // 1. Reset.
@@ -223,7 +236,7 @@ impl Igb {
         nic.w(RXDCTL0, XDCTL_ENABLE | 1 << 16); // WTHRESH 1: write back every descriptor
         if !wait(|| nic.r(RXDCTL0) & XDCTL_ENABLE != 0, 10) { return Err("igb: RX queue won't enable"); }
         nic.w(RDT0, (RING - 1) as u32);
-        nic.w(RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC); // 2 KiB buffers (BSIZE 00), no long packets
+        nic.w(RCTL, RCTL_EN | RCTL_MPE | RCTL_BAM | RCTL_SECRC); // all multicast (IPv6 ND), 2 KiB buffers (BSIZE 00), no long packets
 
         // Transmit queue 0: descriptors start "done" (DD) so they're free to use.
         for i in 0..RING {
@@ -240,8 +253,7 @@ impl Igb {
         if !wait(|| nic.r(TXDCTL0) & XDCTL_ENABLE != 0, 10) { return Err("igb: TX queue won't enable"); }
         nic.w(TCTL, TCTL_EN | TCTL_PSP | TCTL_RTLC | 0x0F << 4);
 
-        MMIO.store(mmio, Ordering::Relaxed);
-        crate::net::RX_DD.store(nic.rx_ring + 8, Ordering::Relaxed);
+        MMIO[nic.slot].store(mmio, Ordering::Relaxed);
 
         // 5. Interrupts.
         nic.irq = nic.setup_irqs();
@@ -274,6 +286,8 @@ impl Igb {
                 self.w(GPIE, 0);
                 self.w(IMS, ICR_LSC | ICR_RXT0 | ICR_RXDMT0);
                 use crate::interrupts::{request_irq, IrqSource};
+                if LINES.lock().contains(&line) { return alloc::format!("INTx line {} (shared)", line); }
+                LINES.lock().push(line);
                 match request_irq(IrqSource::PciIntx(line), other_irq) {
                     Ok(v) => alloc::format!("INTx line {} (vector {:#x})", line, v),
                     Err(e) => alloc::format!("no interrupt ({}): polled", e),
@@ -381,8 +395,13 @@ impl NetDevice for Igb {
     fn link_up(&self) -> bool { self.r(STATUS) & STATUS_LU != 0 }
     fn irq_desc(&self) -> String { self.irq.clone() }
 
+    fn set_promisc(&mut self, on: bool) {
+        let r = self.r(RCTL);
+        self.w(RCTL, if on { r | RCTL_UPE } else { r & !RCTL_UPE });
+    }
+
     fn poll_link(&mut self) -> Option<bool> {
-        let changed = LINK_CHANGED.swap(false, Ordering::Relaxed);
+        let changed = LINK_CHANGED[self.slot].swap(false, Ordering::Relaxed);
         let up = self.link_up();
         if changed || up != self.link {
             self.link = up;
@@ -414,7 +433,6 @@ impl NetDevice for Igb {
             }
             let done = self.rx_next;
             self.rx_next = (self.rx_next + 1) % RING;
-            crate::net::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 8, Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::SeqCst);
             self.w(RDT0, done as u32);
             if frame.is_some() { return frame; }

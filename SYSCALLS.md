@@ -12,7 +12,7 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 ## Processes
 | # | Name | Notes |
 |---|------|-------|
-| 57, 58 | fork, vfork | copy-on-write: writable pages are shared read-only until either side writes (`Shared:` in /proc/meminfo) |
+| 57, 58 | fork, vfork | fork: copy-on-write (writable pages are shared read-only until either side writes, `Shared:` in /proc/meminfo); vfork: the child runs in the parent's memory and the parent sleeps until it execs or exits |
 | 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. Namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
 | 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
@@ -123,31 +123,38 @@ that's the to-do list when porting a new program.
 In-memory (lost on reboot): `/bin` (embedded programs), `/etc/motd`, `/tmp`, `/home`,
 and `/proc/{ps,uptime,meminfo}` generated on open.
 
-## Sockets (AF_INET)
+## Sockets (AF_INET, AF_INET6, AF_PACKET, AF_NETLINK; src/net/)
 
 | nr | name | notes |
 |----|------|-------|
-| 41 | socket | `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_DGRAM`+`IPPROTO_ICMP` (Linux "ping socket": kernel sets the echo identifier) |
-| 42 | connect | TCP blocks until the handshake finishes (`ECONNREFUSED`, `ETIMEDOUT`); UDP just records the peer |
-| 44 | sendto | dest address optional once connected |
-| 45 | recvfrom | honours `SO_RCVTIMEO` (`EAGAIN` on timeout) and `MSG_DONTWAIT` |
-| 48 | shutdown | accepted, no-op (close sends the FIN) |
-| 50 | listen | TCP; backlog clamped to 1..128, SYNs beyond it are dropped (client retries) |
-| 43, 288 | accept, accept4 | blocks (honours `SO_RCVTIMEO`); `SOCK_CLOEXEC` |
-| 49 | bind | sets the local port |
-| 51/52 | getsockname / getpeername | |
-| 54 | setsockopt | `SO_RCVTIMEO` implemented; everything else accepted and ignored |
+| 41 | socket | `AF_INET`/`AF_INET6`: `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_DGRAM`+`IPPROTO_ICMP`/`IPPROTO_ICMPV6` (Linux "ping socket": the kernel sets the echo identifier), `SOCK_RAW` with any protocol; `AF_PACKET` `SOCK_RAW`/`SOCK_DGRAM`; `AF_NETLINK` `NETLINK_ROUTE`. `SOCK_NONBLOCK`, `SOCK_CLOEXEC` |
+| 42 | connect | TCP blocks until the handshake finishes (`ECONNREFUSED`, `ETIMEDOUT`, `EHOSTUNREACH`), or `EINPROGRESS` when non-blocking (then `poll` for writable and read `SO_ERROR`); UDP records the peer (`AF_UNSPEC` dissolves it) |
+| 44, 46, 307 | sendto, sendmsg, sendmmsg | dest address optional once connected; `MSG_DONTWAIT`, `MSG_NOSIGNAL` (else `SIGPIPE` with `EPIPE`), `MSG_DONTROUTE`; `IP_PKTINFO`/`IPV6_PKTINFO` choose the source |
+| 45, 47, 299 | recvfrom, recvmsg, recvmmsg | honour `SO_RCVTIMEO` (`EAGAIN` on timeout); `MSG_DONTWAIT`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_WAITALL`; control messages `IP_PKTINFO`, `IP_TTL`, `IP_TOS`, `IPV6_PKTINFO`, `IPV6_HOPLIMIT` (RFC 3542 and 2292 numbering), `IPV6_TCLASS`, `SO_TIMESTAMP`, `PACKET_AUXDATA` |
+| 48 | shutdown | `SHUT_RD` (reads return EOF), `SHUT_WR` (TCP sends its FIN, later writes `EPIPE`), `SHUT_RDWR`; `ENOTCONN` if not connected |
+| 50 | listen | TCP; backlog clamped to 1..4096, SYNs beyond it are dropped (client retries) |
+| 43, 288 | accept, accept4 | blocks (honours `SO_RCVTIMEO` and `O_NONBLOCK`); `SOCK_CLOEXEC`, `SOCK_NONBLOCK` |
+| 49 | bind | local address (must be ours, or any/broadcast/multicast) and port; port 0 picks one from 32768..60999; packet sockets: interface and protocol; netlink: port id |
+| 51/52 | getsockname / getpeername | `sockaddr_in`, `sockaddr_in6` (scope id for link-local), `sockaddr_ll` (with the interface's MAC), `sockaddr_nl` |
+| 54, 55 | setsockopt, getsockopt | `SOL_SOCKET`: `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BINDTODEVICE`/`SO_BINDTOIFINDEX`, `SO_TIMESTAMP`, `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`; `IPPROTO_IP`: `IP_TTL`, `IP_TOS`, `IP_HDRINCL`, `IP_PKTINFO`, `IP_RECVTTL`, `IP_MTU_DISCOVER`, `IP_MTU`, multicast (`IP_ADD/DROP_MEMBERSHIP`, `IP_MULTICAST_IF/TTL/LOOP`); `IPPROTO_IPV6`: `IPV6_V6ONLY`, `IPV6_UNICAST_HOPS`, `IPV6_RECVPKTINFO`, `IPV6_RECVHOPLIMIT`, `IPV6_CHECKSUM`, multicast; `IPPROTO_TCP`: `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_KEEPIDLE`/`KEEPINTVL`/`KEEPCNT`, `TCP_INFO`, `TCP_CONGESTION` (`reno`); `SOL_RAW`: `ICMP_FILTER`, `IPV6_CHECKSUM`; `IPPROTO_ICMPV6`: `ICMP6_FILTER`; `SOL_PACKET`: `PACKET_ADD/DROP_MEMBERSHIP` (promiscuous), `PACKET_AUXDATA`, `PACKET_IGNORE_OUTGOING`; `SOL_NETLINK`: group membership. Other common options are accepted and ignored; unknown ones `ENOPROTOOPT` |
+| 16 | ioctl | `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCATMARK`; `SIOCGIFCONF`, `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOC[GS]IFFLAGS`, `SIOC[GS]IFADDR` (an `in6_ifreq` on `AF_INET6` sockets), `SIOCDIFADDR`, `SIOC[GS]IFNETMASK`, `SIOC[GS]IFBRDADDR`, `SIOCGIFDSTADDR`, `SIOC[GS]IFMTU`, `SIOCGIFHWADDR`, `SIOC[GS]IFTXQLEN`, `SIOCSIFNAME`, `SIOCGIFMETRIC`, `SIOCGIFMAP`; `SIOCADDRT`/`SIOCDELRT` (`rtentry`, or `in6_rtmsg` on `AF_INET6`); `SIOCSARP`/`SIOCGARP`/`SIOCDARP`. The interface requests work on `AF_UNIX` sockets too (musl's `if_nametoindex`). `SIOCETHTOOL` → `EOPNOTSUPP` |
 
 `read`/`write` work on sockets too. `poll`/`select` report a listening socket readable when a connection is waiting.
-Loopback: 127.0.0.0/8 and 10.0.2.15 are delivered locally (127.x is shown as 10.0.2.15 in peer addresses).
-Binding a port only conflicts with another unconnected/listening socket, so servers can restart
-immediately (Linux needs `SO_REUSEADDR` for that).
+Loopback: 127.0.0.0/8 and ::1 are on `lo`; packets to any of our own addresses are delivered locally.
+Binding a TCP port only conflicts with another listening or unconnected socket, so servers can restart
+immediately with connections still in TIME_WAIT (Linux needs `SO_REUSEADDR` for that).
+
+Netlink (`NETLINK_ROUTE`): `RTM_GETLINK`/`NEWLINK`/`SETLINK` (up/down, MTU, name, promiscuous, `NOARP`),
+`RTM_GETADDR`/`NEWADDR`/`DELADDR`, `RTM_GETROUTE` (dump, or a lookup like `ip route get`)/`NEWROUTE`/`DELROUTE`,
+`RTM_GETNEIGH`/`NEWNEIGH`/`DELNEIGH`; dumps end with `NLMSG_DONE`, `NLM_F_ACK` gets an `NLMSG_ERROR`
+acknowledgement. No multicast change notifications.
 
 `cargo run` forwards host `127.0.0.1:8080` → guest port 80 and `127.0.0.1:2323` → guest port 23:
 run `httpd -f -p 80 -h /etc &` in rust-os, then `curl localhost:8080/motd` on the host.
-Network config is static, matching QEMU slirp: 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3.
-
-`getsockopt` (55) on IP sockets answers `SO_ERROR` (0), `SO_SNDBUF`/`SO_RCVBUF`, `SO_DOMAIN`.
+Every Ethernet interface starts with the kernel DHCP client (under QEMU slirp: 10.0.2.15/24, gateway
+10.0.2.2, DNS 10.0.2.3) and IPv6 autoconfiguration (slirp: fec0::/64, router fe80::2, DNS fec0::3); the DNS
+servers are written to `/etc/resolv.conf`. Setting an IPv4 address or route by hand (`ifconfig`, `ip`,
+`route`, `udhcpc`) stops the kernel client on that interface.
 
 ## Unix domain sockets (src/net/unix.rs)
 

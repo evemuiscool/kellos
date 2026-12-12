@@ -81,7 +81,7 @@ fn nic_interrupts_arrive_through_ioapic() {
 
 #[test_case]
 fn arp_learned_the_gateway() {
-    let (_, out) = sh("ping -c 1 10.0.2.2 > /tmp/p\ncat /proc/net\nexit\n");
+    let (_, out) = sh("ping -c 1 10.0.2.2 > /tmp/p\ncat /proc/net/stack\nexit\n");
     assert!(out.contains("10.0.2.2        52:55:0a:00:02:02"), "{}", out);
     assert!(out.contains("link up"), "{}", out);
 }
@@ -121,4 +121,13 @@ fn ping_ourselves() {
     let (st, out) = sh("ping -c 1 127.0.0.1\nexit $?\n");
     assert!(out.contains("1 packets transmitted, 1 received"), "{}", out);
     assert_eq!(st, exited(0));
+}
+
+#[test_case]
+fn tcp6_half_close_shutdown_keepalive_tcp_info() {
+    let (st, out) = sh("tcp6test\nexit $?\n");
+    assert!(out.contains("half-close ok"), "{}", out);
+    assert!(out.contains("shut_rd ok"), "{}", out);
+    assert!(out.contains("tcp6 ok"), "{}", out);
+    assert_eq!(st, exited(0), "{}", out);
 }

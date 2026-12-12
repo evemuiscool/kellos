@@ -16,15 +16,16 @@ pub const SOCKFS_MAGIC: u64 = 0x534F_434B;
 struct SocketFile { id: u32 }
 
 impl FileOps for SocketFile {
-    fn read(&self, _f: &File, out: &mut [u8], _pos: &mut u64) -> Result<usize> {
-        crate::syscall::sock_recv(self.id, out).map(|r| r.0)
+    fn read(&self, f: &File, out: &mut [u8], _pos: &mut u64) -> Result<usize> {
+        crate::net::syscalls::sock_recv(self.id, out, 0, f.flags() & O_NONBLOCK != 0).map(|r| r.n)
     }
-    fn write(&self, _f: &File, data: &[u8], _pos: &mut u64) -> Result<usize> {
-        crate::syscall::sock_send(self.id, data, None).map(|n| n as usize)
+    fn write(&self, f: &File, data: &[u8], _pos: &mut u64) -> Result<usize> {
+        crate::net::syscalls::sock_send(self.id, data, None, 0, f.flags() & O_NONBLOCK != 0, None).map(|n| n as usize)
     }
-    fn poll(&self, _f: &File) -> PollState { crate::net::poll_state(self.id) }
+    fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> { crate::net::ioctl::ioctl(self.id, cmd, arg) }
+    fn poll(&self, _f: &File) -> PollState { crate::net::socket::poll_state(self.id) }
     fn poll_queues(&self, _f: &File) -> Vec<PollWait> { alloc::vec![PollWait::Static(&crate::net::NET_WQ)] }
-    fn release(&self, _f: &File) { crate::net::close(self.id) }
+    fn release(&self, _f: &File) { crate::net::socket::close(self.id) }
     fn seekable(&self) -> bool { false }
     fn socket_id(&self) -> Option<u32> { Some(self.id) }
 }

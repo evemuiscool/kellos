@@ -91,16 +91,24 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 ## Networking
 
-- ARP / IPv4 / ICMP (ping) ✅
-- UDP ✅
-- TCP client ✅
-- TCP server (`listen` / `accept`) ✅
-- Loopback (127.0.0.1) ✅
+- Interfaces: `lo` plus an `ethN` for every supported NIC found (e1000, igb family); interrupt-driven receive (NIC interrupt → `net-rx` tasklet) plus a background poll for timers; link up/down tracked, interfaces can be brought up and down, renamed and given another MTU ✅
+- Ethernet, ARP and IPv6 neighbour discovery: one neighbour cache, requests on demand with retries, packets queued while an address resolves, unreachable-host errors, static entries (`arp -s`, `ip neigh`) ✅
+- Routing table for both families: connected, default and static routes, longest prefix then metric, per-route source address, `SO_BINDTODEVICE`; one default route per interface (DHCP metric 100 + n). The machine does not forward packets between interfaces ✅
+- IPv4: unicast, limited and subnet broadcast, multicast groups (`IP_ADD_MEMBERSHIP`); fragmentation on output (unless DF / `IP_MTU_DISCOVER`) and reassembly on input (overlaps dropped, 30 s timeout) ✅
+- IPv6: link-local address, duplicate address detection, router solicitation, SLAAC addresses and default routes from router advertisements (prefixes, MTU, RDNSS DNS servers), MLDv2 reports, extension headers, fragmentation and reassembly, ICMPv6 errors and Packet Too Big; dual-stack sockets (IPv4 peers as `::ffff:a.b.c.d`, `IPV6_V6ONLY`) ✅
+- ICMP and ICMPv6: echo answered, errors reported to the sockets that caused them; Linux "ping sockets" (`SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`), so `ping` and `ping6` work ✅
+- UDP: broadcast, multicast, `SO_REUSEADDR`/`SO_REUSEPORT`, port unreachable ✅
+- TCP: handshake both ways with MSS, window scaling and SACK-permitted options; out-of-order queueing with SACK blocks; NewReno congestion control (slow start, congestion avoidance, fast retransmit and recovery driven by duplicate ACKs or the SACK scoreboard); RFC 6298 retransmission timer with backoff; delayed ACKs; zero-window probes; keepalives (`SO_KEEPALIVE`, `TCP_KEEPIDLE`/`KEEPINTVL`/`KEEPCNT`); `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_INFO`; both close directions, TIME_WAIT, RST for closed ports and for `close` with unread data or `SO_LINGER` 0; `listen` backlog (up to 4096) ✅
+- `shutdown(SHUT_RD / SHUT_WR / SHUT_RDWR)`: half-close sends the FIN while reading carries on; UDP and raw sockets too ✅
+- Socket API (`AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_NETLINK`): `socket`/`bind`/`connect`/`listen`/`accept4`, `send*`/`recv*` including `sendmmsg`/`recvmmsg`, `read`/`write`, `getsockname`/`getpeername`, `poll`/`select`, non-blocking connect (`EINPROGRESS`), `MSG_PEEK`/`MSG_TRUNC`/`MSG_WAITALL`/`MSG_DONTWAIT`/`MSG_NOSIGNAL`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, control messages (`IP_PKTINFO`, `IP_TTL`, `IPV6_PKTINFO`, `IPV6_HOPLIMIT`, `SO_TIMESTAMP`, `PACKET_AUXDATA`), `FIONREAD`/`SIOCOUTQ` ✅
+- Raw sockets: `SOCK_RAW` for any IP protocol (`IP_HDRINCL`, `ICMP_FILTER`, `ICMP6_FILTER`, `IPV6_CHECKSUM`), and packet sockets (`AF_PACKET` `SOCK_RAW`/`SOCK_DGRAM`, `ETH_P_ALL` sees outgoing frames too, promiscuous mode); BusyBox `traceroute`, `traceroute6` and `arping` work ✅
+- Configuration tools: the interface ioctls (`SIOCGIFCONF`, `SIOCGIF*`/`SIOCSIF*` for flags, addresses, netmask, broadcast, MTU, name; MAC address and index read-only), `SIOCADDRT`/`SIOCDELRT`, `SIOC[SGD]ARP`, and rtnetlink (links, addresses, routes, neighbours: dump, add, delete, `ip route get`), so BusyBox `ifconfig`, `route`, `arp`, `ip` (`addr`, `link`, `route`, `neigh`) and `udhcpc` work. Static addresses and routes set this way stop the kernel's DHCP client on that interface. (No change notifications to netlink groups, so `ip monitor` stays quiet.) ✅
+- Linux-format `/proc/net`: `dev`, `route`, `ipv6_route`, `if_inet6`, `arp`, `tcp`, `tcp6`, `udp`, `udp6`, `raw`, `raw6`, `packet`, `unix`, `snmp`, `sockstat`, so `netstat` works (with `-p`: sockets show as `socket:[inode]` in `/proc/<pid>/fd`); `/proc/net/stack` has an overview (interfaces, leases, routes, neighbours, sockets) ✅
+- Loopback: `127.0.0.0/8` and `::1` on `lo`, works before DHCP has an address ✅
+- DHCP client in the kernel on every Ethernet interface (lease renewal/rebinding, up to three DNS servers from option 6); IPv4 and IPv6 DNS servers go into `/etc/resolv.conf` ✅
 - DNS (resolver in user space) ✅
-- DHCP client (lease renewal/rebinding, DNS from option 6 into `/etc/resolv.conf`) ✅
+- TLS / HTTPS in user space: BusyBox `wget https://...` with its built-in TLS client (BusyBox does not check certificates) ✅
 - Netconsole (kernel log as UDP: `RUSTOS_NETCONSOLE=ip:port` at build time, or `/disk/etc/netconsole.conf`) ✅
-- IPv6 ❌
-- TLS / HTTPS ❌
 - Unix domain sockets (stream, seqpacket, datagram; paths + abstract names; SCM_RIGHTS, SCM_CREDENTIALS, SO_PEERCRED) ✅
 
 ## Userland

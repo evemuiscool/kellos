@@ -36,7 +36,14 @@ const RING: usize = 32;
 const BUF: usize = 2048;
 const MMIO_SIZE: u64 = 128 * 1024;
 
-static MMIO: AtomicU64 = AtomicU64::new(0);
+/// INTx lines with our handler installed.
+static LINES: crate::sync::SpinLockNoIrq<Vec<u8>> = crate::sync::SpinLockNoIrq::new(Vec::new());
+
+/// Register windows of every card we drive (the interrupt handler acks them all: they
+/// may share a line).
+static MMIO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const RCTL_UPE: u32 = 1 << 3;
+const RCTL_MPE: u32 = 1 << 4;
 
 pub struct E1000 {
     mmio: u64,
@@ -54,8 +61,12 @@ fn reg(mmio: u64, r: u64) -> *mut u32 { (mmio + r) as *mut u32 }
 
 /// Called from the IRQ handler: reading ICR acknowledges the interrupt.
 pub fn ack_irq() -> u32 {
-    let m = MMIO.load(Ordering::Relaxed);
-    if m == 0 { 0 } else { unsafe { read_volatile(reg(m, ICR)) } }
+    let mut any = 0;
+    for slot in MMIO.iter() {
+        let m = slot.load(Ordering::Relaxed);
+        if m != 0 { any |= unsafe { read_volatile(reg(m, ICR)) }; }
+    }
+    any
 }
 
 impl E1000 {
@@ -129,7 +140,7 @@ impl E1000 {
         nic.w(RDLEN, (RING * 16) as u32);
         nic.w(RDH, 0);
         nic.w(RDT, (RING - 1) as u32);
-        nic.w(RCTL, 1 << 1 | 1 << 15 | 1 << 26); // EN | BAM (broadcast) | SECRC (strip CRC); 2 KiB buffers
+        nic.w(RCTL, 1 << 1 | RCTL_MPE | 1 << 15 | 1 << 26); // EN | MPE (all multicast: IPv6 ND) | BAM | SECRC; 2 KiB buffers
 
         // Transmit ring: descriptors start "done" so they're free to use.
         for (i, (p, _)) in tx_bufs.iter().enumerate() {
@@ -147,15 +158,18 @@ impl E1000 {
         nic.w(TCTL, 1 << 1 | 1 << 3 | 0x0F << 4 | 0x40 << 12); // EN | PSP | CT | COLD
         nic.w(TIPG, 0x0060_200A);
 
-        MMIO.store(nic.mmio, Ordering::Relaxed);
-        crate::net::RX_DD.store(nic.rx_ring + 12, Ordering::Relaxed);
+        let first = MMIO.iter().all(|m| m.load(Ordering::Relaxed) == 0);
+        let lines_before: Vec<u8> = LINES.lock().clone();
+        if let Some(slot) = MMIO.iter().find(|m| m.load(Ordering::Relaxed) == 0) { slot.store(nic.mmio, Ordering::Relaxed); }
+        let _ = first;
         nic.w(IMS, 1 << 7 | 1 << 4 | 1 << 6 | 1 << 2); // RXT0 | RXDMT0 | RXO | LSC
         let _ = nic.r(ICR);
         // Reading ICR acknowledges the card (deasserting its level-triggered line).
         // Packets are processed by the stack's `poll`; the interrupt's job is to wake
         // the CPU from `hlt` so a process blocked on a socket gets scheduled promptly.
         fn nic_irq() -> u8 { ack_irq(); crate::net::irq_wake(); crate::interrupts::IRQ_NONE }
-        if nic.irq != 0 && nic.irq != 0xFF {
+        if nic.irq != 0 && nic.irq != 0xFF && !lines_before.contains(&nic.irq) {
+            LINES.lock().push(nic.irq);
             use crate::interrupts::{request_irq, IrqSource};
             if let Err(e) = request_irq(IrqSource::PciIntx(nic.irq), nic_irq) { crate::serial_println!("[e1000] irq {}: {}", nic.irq, e); }
         }
@@ -168,6 +182,10 @@ impl crate::net::NetDevice for E1000 {
     fn mac(&self) -> [u8; 6] { self.mac }
     fn irq_desc(&self) -> alloc::string::String { alloc::format!("INTx line {}", self.irq) }
     fn link_up(&self) -> bool { self.r(STATUS) & 2 != 0 }
+    fn set_promisc(&mut self, on: bool) {
+        let r = self.r(RCTL);
+        self.w(RCTL, if on { r | RCTL_UPE } else { r & !RCTL_UPE });
+    }
 
     /// Next received frame, if any.
     fn recv(&mut self) -> Option<Vec<u8>> {
@@ -188,7 +206,6 @@ impl crate::net::NetDevice for E1000 {
             unsafe { write_volatile((d + 12) as *mut u8, 0) };
             let done = self.rx_next;
             self.rx_next = (self.rx_next + 1) % RING;
-            crate::net::RX_DD.store(self.rx_ring + 16 * self.rx_next as u64 + 12, Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::SeqCst);
             self.w(RDT, done as u32); // hand the descriptor back to the card
             if frame.is_some() { return frame; }

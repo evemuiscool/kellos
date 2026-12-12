@@ -108,8 +108,9 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
 }
 
 fn resolv_conf() -> Vec<u8> {
-    match crate::net::dns_server() {
-        Some(ip) => alloc::format!("nameserver {}\n", crate::net::fmt_ip(ip)).into_bytes(),
-        None => b"# no DNS server yet (waiting for DHCP)\n".to_vec(),
-    }
+    let servers = crate::net::dns_servers();
+    if servers.is_empty() { return b"# no DNS server yet (waiting for DHCP / router advertisements)\n".to_vec(); }
+    let mut s = alloc::string::String::new();
+    for a in servers.iter().take(3) { s.push_str(&alloc::format!("nameserver {}\n", crate::net::fmt_addr(a))); }
+    s.into_bytes()
 }

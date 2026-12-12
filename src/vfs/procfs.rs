@@ -30,7 +30,7 @@ type Gen = fn() -> Vec<u8>;
 const STATIC: &[(&str, Gen)] = &[
     ("cpuinfo", cpuinfo), ("devices", super::chrdev::proc_devices), ("filesystems", filesystems),
     ("hardware", hardware), ("input", input), ("kmsg", crate::klog::snapshot), ("loadavg", loadavg), ("meminfo", meminfo),
-    ("mounts", mounts), ("net", net), ("partitions", partitions), ("ps", ps), ("stat", stat), ("swaps", crate::mm::swap::proc_swaps),
+    ("mounts", mounts), ("partitions", partitions), ("ps", ps), ("stat", stat), ("swaps", crate::mm::swap::proc_swaps),
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
 
@@ -51,6 +51,9 @@ enum Node {
     /// /proc/<pid>/ns and its links (index into `NAMESPACES`).
     NsDir(Pid),
     Ns(Pid, usize),
+    /// /proc/net and its files (index into `net::procnet::FILES`).
+    NetDir,
+    NetFile(usize),
 }
 
 /// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). There is one
@@ -115,19 +118,21 @@ fn ino_of(n: Node) -> u64 {
         Node::TidDir(p) => p << 16 | 0x102,
         Node::NsDir(p) => p << 16 | 0x103,
         Node::Ns(p, i) => p << 16 | (0x8000 + i as u64),
+        Node::NetDir => 8,
+        Node::NetFile(i) => 0x800 + i as u64,
     }
 }
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
-        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) => S_IFDIR | 0o555,
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir => S_IFDIR | 0o555,
         Node::NsDir(_) => S_IFDIR | 0o511,
         Node::SelfLink | Node::Fd(..) | Node::Ns(..) => S_IFLNK | 0o777,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
         Node::PidFile(_, i) if PID_FILES[i] == "comm" => S_IFREG | 0o644,
-        Node::Static(_) | Node::PidFile(..) => S_IFREG | 0o444,
+        Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) => S_IFREG | 0o444,
     };
     let t = match n {
         Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p)
@@ -182,6 +187,7 @@ impl InodeOps for ProcOps {
         let n = match self.0 {
             Node::Root => {
                 if name == "self" { Some(Node::SelfLink) }
+                else if name == "net" { Some(Node::NetDir) }
                 else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
                 else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
             }
@@ -202,6 +208,7 @@ impl InodeOps for ProcOps {
                 if !alive(p) { return Err(ENOENT); }
                 NAMESPACES.iter().position(|n| n.0 == name).map(|i| Node::Ns(p, i))
             }
+            Node::NetDir => crate::net::procnet::FILES.iter().position(|f| *f == name).map(Node::NetFile),
             Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
             _ => return Err(ENOTDIR),
         };
@@ -216,6 +223,7 @@ impl InodeOps for ProcOps {
         match self.0 {
             Node::Root => {
                 entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
+                entries.push((900, String::from("net"), ino_of(Node::NetDir), 4));
                 for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
                 for p in process::procs_info() {
                     if p.pid != 0 && p.pid == p.tgid && (p.state != 'Z' || p.threads > 0) {
@@ -230,6 +238,9 @@ impl InodeOps for ProcOps {
                     let node = match *n { "fd" => Node::FdDir(p), "task" => Node::TaskDir(p), "ns" => Node::NsDir(p), _ => Node::PidFile(p, i) };
                     entries.push((2 + i as u64, String::from(*n), ino_of(node), t));
                 }
+            }
+            Node::NetDir => {
+                for (i, n) in crate::net::procnet::FILES.iter().enumerate() { entries.push((2 + i as u64, String::from(*n), ino_of(Node::NetFile(i)), 8)); }
             }
             Node::NsDir(p) => {
                 for (i, n) in NAMESPACES.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::Ns(p, i)), 10)); }
@@ -277,6 +288,7 @@ impl InodeOps for ProcOps {
     fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> {
         match self.0 {
             Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
+            Node::NetFile(i) => Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(crate::net::procnet::FILES[i]))))),
             Node::PidFile(p, i) if PID_FILES[i] == "comm" => Arc::new(CommFile(p)),
             Node::PidFile(p, i) => {
                 let name = PID_FILES[i];
@@ -440,7 +452,6 @@ fn partitions() -> Vec<u8> {
     s.into_bytes()
 }
 
-fn net() -> Vec<u8> { crate::net::describe().into_bytes() }
 
 fn ps() -> Vec<u8> {
     let mut s = String::from("  PID  PPID  PGID S NAME\n");

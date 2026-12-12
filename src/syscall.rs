@@ -7,9 +7,8 @@
 //! Results go back in rax; errors are -errno, exactly like Linux.
 //!
 //! See SYSCALLS.md for the list. Unknown calls return -ENOSYS and are logged to serial.
-use crate::vfs::syscalls::{install_fd, socket_of};
-use crate::vfs::sockfs::socket_file;
 use crate::net::unix;
+use crate::net::syscalls as net;
 use crate::process::{self, USER_END, USER_START};
 use crate::task::timer;
 use crate::{gdt, memory, serial_println, signal};
@@ -26,6 +25,8 @@ use x86_64::VirtAddr;
 pub mod nr {
     pub const SENDFILE: u64 = 40;
     pub const SENDMSG: u64 = 46;
+    pub const RECVMMSG: u64 = 299;
+    pub const SENDMMSG: u64 = 307;
     pub const RECVMSG: u64 = 47;
     pub const READV: u64 = 19;
     pub const PREAD64: u64 = 17;
@@ -275,6 +276,11 @@ pub mod errno {
     pub const ENXIO: i64 = 6;
     pub const ENOTBLK: i64 = 15;
     pub const ENODEV: i64 = 19;
+    pub const EPROTO: i64 = 71;
+    pub const EADDRNOTAVAIL: i64 = 99;
+    pub const ENETDOWN: i64 = 100;
+    pub const ECONNABORTED: i64 = 103;
+    pub const EINPROGRESS: i64 = 115;
     pub const ETXTBSY: i64 = 26;
     pub const EFBIG: i64 = 27;
     pub const EMLINK: i64 = 31;
@@ -532,13 +538,13 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
             Ok(0)
         }
         nr::SOCKET if a0 == unix::AF_UNIX => unix::sys_socket(a1, a2),
-        nr::SOCKET => sys_socket(a0, a1, a2),
+        nr::SOCKET => net::sys_socket(a0, a1, a2),
         nr::SOCKETPAIR if a0 == unix::AF_UNIX => unix::sys_socketpair(a1, a2, a3),
         nr::SOCKETPAIR => Err(EOPNOTSUPP),
         // Calls on a socket: AF_UNIX ones go to net/unix.rs, the rest to the IP stack.
         nr::SENDMSG | nr::RECVMSG | nr::CONNECT | nr::SENDTO | nr::RECVFROM | nr::BIND | nr::LISTEN
         | nr::ACCEPT | nr::ACCEPT4 | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME | nr::GETPEERNAME
-        | nr::SHUTDOWN => match unix::of(a0)? {
+        | nr::SHUTDOWN | nr::SENDMMSG | nr::RECVMMSG => match unix::of(a0)? {
             Some((file, s)) => match f.rax {
                 nr::SENDMSG => unix::sys_sendmsg(&file, &s, a1, a2),
                 nr::RECVMSG => unix::sys_recvmsg(&file, &s, a1, a2),
@@ -553,23 +559,26 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
                 nr::GETSOCKOPT => unix::sys_getsockopt(&s, a1, a2, a3, a4),
                 nr::GETSOCKNAME => unix::sys_getname(&s, a1, a2, false),
                 nr::GETPEERNAME => unix::sys_getname(&s, a1, a2, true),
+                nr::SENDMMSG | nr::RECVMMSG => Err(EOPNOTSUPP),
                 _ => unix::sys_shutdown(&s, a1),
             },
             None => match f.rax {
-                nr::SENDMSG => sys_sendmsg(a0, a1),
-                nr::RECVMSG => sys_recvmsg(a0, a1, a2),
-                nr::CONNECT => sys_connect(a0, a1, a2),
-                nr::SENDTO => sys_sendto(a0, a1, a2, a4, a5),
-                nr::RECVFROM => sys_recvfrom(a0, a1, a2, a3, a4, a5),
-                nr::BIND => sys_bind(a0, a1, a2),
-                nr::LISTEN => socket_of(a0).and_then(|id| crate::net::listen(id, a1 as usize)).map(|_| 0),
-                nr::ACCEPT => sys_accept4(a0, a1, a2, 0),
-                nr::ACCEPT4 => sys_accept4(a0, a1, a2, a3),
-                nr::SETSOCKOPT => sys_setsockopt(a0, a1, a2, a3, a4),
-                nr::GETSOCKOPT => sys_getsockopt(a0, a1, a2, a3, a4),
-                nr::GETSOCKNAME => sys_getsockname(a0, a1, a2, false),
-                nr::GETPEERNAME => sys_getsockname(a0, a1, a2, true),
-                _ => socket_of(a0).map(|_| 0),
+                nr::SENDMSG => net::sys_sendmsg(a0, a1, a2),
+                nr::RECVMSG => net::sys_recvmsg(a0, a1, a2),
+                nr::SENDMMSG => net::sys_sendmmsg(a0, a1, a2, a3),
+                nr::RECVMMSG => net::sys_recvmmsg(a0, a1, a2, a3, a4),
+                nr::CONNECT => net::sys_connect(a0, a1, a2),
+                nr::SENDTO => net::sys_sendto(a0, a1, a2, a3, a4, a5),
+                nr::RECVFROM => net::sys_recvfrom(a0, a1, a2, a3, a4, a5),
+                nr::BIND => net::sys_bind(a0, a1, a2),
+                nr::LISTEN => net::sys_listen(a0, a1),
+                nr::ACCEPT => net::sys_accept4(a0, a1, a2, 0),
+                nr::ACCEPT4 => net::sys_accept4(a0, a1, a2, a3),
+                nr::SETSOCKOPT => net::sys_setsockopt(a0, a1, a2, a3, a4),
+                nr::GETSOCKOPT => net::sys_getsockopt(a0, a1, a2, a3, a4),
+                nr::GETSOCKNAME => net::sys_getname(a0, a1, a2, false),
+                nr::GETPEERNAME => net::sys_getname(a0, a1, a2, true),
+                _ => net::sys_shutdown(a0, a1),
             },
         },
         nr::MMAP => crate::mm::syscalls::sys_mmap(a0, a1, a2, a3, a4 as i64, a5),
@@ -598,7 +607,14 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::GETPGID => sys_getpgid(a0),
         nr::SETPGID => sys_setpgid(a0, a1),
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0), // everyone is root
-        nr::FORK | nr::VFORK => process::fork(f),
+        nr::FORK => process::fork(f),
+        // A real vfork: the child borrows the parent's memory (and stack) until it execs
+        // or exits, and the parent waits. Programs count on writes the child makes
+        // (BusyBox wget's "exec failed" flag).
+        nr::VFORK => {
+            use process::clone_flags::{CLONE_VFORK, CLONE_VM};
+            process::clone(f, &process::CloneArgs { flags: CLONE_VM | CLONE_VFORK, exit_signal: crate::signal::SIGCHLD, ..Default::default() })
+        }
         // clone(flags, stack, parent_tid, child_tid, tls) (x86_64 argument order)
         nr::CLONE => {
             if a0 & 0xff > 64 { return_err(EINVAL) } else {
@@ -972,175 +988,6 @@ fn sys_getrandom(buf: u64, len: u64) -> SysResult {
     Ok(out.len() as u64)
 }
 
-// ---------------- sockets ----------------
-
-const AF_INET: u64 = 2;
-
-
-/// Block until `f` produces a value, the socket's receive timeout passes (EAGAIN), or a
-/// signal with a handler arrives (restarted under SA_RESTART unless there is a timeout,
-/// like Linux). Sleeps on the network wait queue, running the stack before each check.
-fn net_wait<T>(id: u32, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
-    let ms = crate::net::rcvtimeo(id);
-    let deadline = (ms != 0).then(|| crate::time::monotonic_ns() + ms * 1_000_000);
-    let intr = if ms == 0 { ERESTARTSYS } else { EINTR };
-    let mut out = None;
-    let done = process::wait_interruptible(&[&crate::net::NET_WQ], deadline, intr, || {
-        crate::net::poll();
-        match f() {
-            Ok(None) => false,
-            r => { out = Some(r); true }
-        }
-    })?;
-    match out {
-        Some(r) if done => r.map(|v| v.unwrap()),
-        _ => Err(EAGAIN),
-    }
-}
-
-fn read_sockaddr(addr: u64, len: u64) -> Result<(crate::net::Ip, u16), i64> {
-    if len < 16 { return Err(EINVAL); }
-    let b: [u8; 16] = read_user(addr)?;
-    if u16::from_le_bytes([b[0], b[1]]) as u64 != AF_INET { return Err(EAFNOSUPPORT); }
-    Ok(([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[2], b[3]])))
-}
-
-fn write_sockaddr(addr: u64, lenp: u64, ip: crate::net::Ip, port: u16) -> Result<(), i64> {
-    if addr == 0 { return Ok(()); }
-    let mut b = [0u8; 16];
-    b[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    b[2..4].copy_from_slice(&port.to_be_bytes());
-    b[4..8].copy_from_slice(&ip);
-    let avail: u32 = if lenp != 0 { read_user(lenp)? } else { 16 };
-    let n = (avail as usize).min(16);
-    copy_to_user(addr, &b[..n])?;
-    if lenp != 0 { write_user(lenp, 16u32)?; }
-    Ok(())
-}
-
-fn sys_socket(domain: u64, ty: u64, proto: u64) -> SysResult {
-    const SOCK_CLOEXEC: u64 = 0o2000000;
-    const SOCK_NONBLOCK: u64 = 0o4000;
-    if domain != AF_INET { return Err(EAFNOSUPPORT); }
-    let id = crate::net::socket((ty & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32, proto as u32)?;
-    install_fd(socket_file(id, (ty & SOCK_NONBLOCK) as u32), ty & SOCK_CLOEXEC != 0, 0)
-}
-
-fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
-    let id = socket_of(fd)?;
-    let (ip, port) = read_sockaddr(addr, len)?;
-    crate::net::connect(id, ip, port)?;
-    // TCP: wait for the handshake (timeouts come from the retransmission limit).
-    let mut f = || crate::net::connect_result(id);
-    let ms = crate::net::rcvtimeo(id);
-    crate::net::set_rcvtimeo(id, 0)?;
-    let r = net_wait(id, &mut f);
-    crate::net::set_rcvtimeo(id, ms)?;
-    r.map(|_| 0).map_err(|e| if e == ERESTARTSYS { EINTR } else { e })
-}
-
-pub(crate) fn sock_send(id: u32, data: &[u8], to: Option<(crate::net::Ip, u16)>) -> SysResult {
-    let mut sent = 0;
-    while sent < data.len() || data.is_empty() {
-        let n = match net_wait(id, || crate::net::send(id, &data[sent..], to)) {
-            Ok(n) => n,
-            Err(_) if sent > 0 => break, // interrupted after a partial send: report it
-            Err(e) => return Err(e),
-        };
-        sent += n;
-        if data.is_empty() { break; }
-    }
-    Ok(sent as u64)
-}
-
-pub(crate) fn sock_recv(id: u32, out: &mut [u8]) -> Result<(usize, crate::net::Ip, u16), i64> {
-    net_wait(id, || crate::net::recv(id, out))
-}
-
-fn sys_sendto(fd: u64, buf: u64, len: u64, addr: u64, alen: u64) -> SysResult {
-    let id = socket_of(fd)?;
-    let to = if addr != 0 { Some(read_sockaddr(addr, alen)?) } else { None };
-    crate::vfs::syscalls::write_from_user(buf, len, |k, _| sock_send(id, k, to).map(|n| n as usize))
-}
-
-fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, alen: u64) -> SysResult {
-    const MSG_DONTWAIT: u64 = 0x40;
-    let id = socket_of(fd)?;
-    check_user(buf, len, true)?;
-    let mut out = alloc::vec![0u8; len.min(1 << 20) as usize];
-    let (n, ip, port) = if flags & MSG_DONTWAIT != 0 {
-        crate::net::poll();
-        crate::net::recv(id, &mut out)?.ok_or(EAGAIN)?
-    } else {
-        sock_recv(id, &mut out)?
-    };
-    copy_to_user(buf, &out[..n])?;
-    write_sockaddr(addr, alen, ip, port)?;
-    Ok(n as u64)
-}
-
-fn sys_accept4(fd: u64, addr: u64, lenp: u64, flags: u64) -> SysResult {
-    const SOCK_CLOEXEC: u64 = 0o2000000;
-    const SOCK_NONBLOCK: u64 = 0o4000;
-    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 { return Err(EINVAL); }
-    let id = socket_of(fd)?;
-    let (cid, ip, port) = net_wait(id, || crate::net::accept(id))?;
-    let file = socket_file(cid, (flags & SOCK_NONBLOCK) as u32); // dropping it on error closes the connection
-    write_sockaddr(addr, lenp, ip, port)?;
-    install_fd(file, flags & SOCK_CLOEXEC != 0, 0)
-}
-
-fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
-    let id = socket_of(fd)?;
-    let (_, port) = read_sockaddr(addr, len)?;
-    crate::net::bind(id, port).map(|_| 0)
-}
-
-fn sys_setsockopt(fd: u64, level: u64, opt: u64, val: u64, len: u64) -> SysResult {
-    const SOL_SOCKET: u64 = 1;
-    const SO_RCVTIMEO: u64 = 20;
-    let id = socket_of(fd)?;
-    if level == SOL_SOCKET && opt == SO_RCVTIMEO {
-        if len < 16 { return Err(EINVAL); }
-        let [sec, usec]: [u64; 2] = read_user(val)?;
-        crate::net::set_rcvtimeo(id, sec.saturating_mul(1000) + usec / 1000)?;
-    }
-    Ok(0) // other options are accepted and ignored
-}
-
-/// getsockopt on an IP socket: the few options programs check.
-fn sys_getsockopt(fd: u64, level: u64, opt: u64, val: u64, lenp: u64) -> SysResult {
-    const SOL_SOCKET: u64 = 1;
-    socket_of(fd)?;
-    let avail: i32 = read_user(lenp)?;
-    if avail < 0 { return Err(EINVAL); }
-    if level != SOL_SOCKET { return Err(ENOPROTOOPT); }
-    let v: i32 = match opt {
-        4 => 0,                  // SO_ERROR
-        7 | 8 => 212_992,        // SO_SNDBUF, SO_RCVBUF
-        39 => AF_INET as i32,    // SO_DOMAIN
-        2 | 9 | 30 => 0,         // SO_REUSEADDR, SO_KEEPALIVE, SO_ACCEPTCONN
-        _ => return Err(ENOPROTOOPT),
-    };
-    let b = v.to_le_bytes();
-    let n = (avail as usize).min(4);
-    copy_to_user(val, &b[..n])?;
-    write_user(lenp, n as u32)?;
-    Ok(0)
-}
-
-fn sys_getsockname(fd: u64, addr: u64, lenp: u64, peer: bool) -> SysResult {
-    let id = socket_of(fd)?;
-    let (ip, port) = if peer {
-        crate::net::peer(id).ok_or(ENOTCONN)?
-    } else {
-        (crate::net::local_ip(), crate::net::local_port(id))
-    };
-    write_sockaddr(addr, lenp, ip, port).map(|_| 0)
-}
-
-
-
 // ---------------- timers ----------------
 
 fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
@@ -1250,51 +1097,4 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: u64) -> SysResult {
 
 // ---------------- sendmsg / recvmsg / sendfile ----------------
 
-/// (name ptr, name len, iovecs) from a user `struct msghdr`.
-fn read_msghdr(msg: u64) -> Result<(u64, u64, Vec<(u64, u64)>), i64> {
-    let h: [u64; 7] = read_user(msg)?;
-    let (name, namelen, iov, iovlen) = (h[0], h[1] & 0xffff_ffff, h[2], h[3]);
-    if iovlen > 1024 { return Err(EMSGSIZE); }
-    let mut v = Vec::new();
-    for i in 0..iovlen {
-        let [base, len]: [u64; 2] = read_user(iov + i * 16)?;
-        v.push((base, len));
-    }
-    Ok((name, namelen, v))
-}
-
-fn sys_sendmsg(fd: u64, msg: u64) -> SysResult {
-    let id = socket_of(fd)?;
-    let (name, namelen, iov) = read_msghdr(msg)?;
-    let to = if name != 0 && namelen > 0 { Some(read_sockaddr(name, namelen)?) } else { None };
-    let mut data = Vec::new();
-    if iov.iter().map(|v| v.1).sum::<u64>() > 1 << 24 { return Err(EMSGSIZE); }
-    for (base, len) in iov { data.extend_from_slice(&user_bytes(base, len)?); }
-    sock_send(id, &data, to)
-}
-
-fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
-    const MSG_DONTWAIT: u64 = 0x40;
-    let id = socket_of(fd)?;
-    let (name, _, iov) = read_msghdr(msg)?;
-    let total: u64 = iov.iter().map(|v| v.1).sum();
-    let mut buf = alloc::vec![0u8; total.min(1 << 20) as usize];
-    let (n, ip, port) = if flags & MSG_DONTWAIT != 0 {
-        crate::net::poll();
-        crate::net::recv(id, &mut buf)?.ok_or(EAGAIN)?
-    } else {
-        sock_recv(id, &mut buf)?
-    };
-    let mut off = 0;
-    for (base, len) in iov {
-        if off >= n { break; }
-        let k = (len as usize).min(n - off);
-        copy_to_user(base, &buf[off..off + k])?;
-        off += k;
-    }
-    if name != 0 { write_sockaddr(name, msg + 8, ip, port)?; }
-    write_user(msg + 40, 0u64)?; // msg_controllen
-    write_user(msg + 48, 0u32)?; // msg_flags
-    Ok(n as u64)
-}
 

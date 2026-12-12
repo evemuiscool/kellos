@@ -32,7 +32,9 @@
 # it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
 # (two USB mice, one behind a hub, besides the PS/2 mouse; the test moves them through
 # tools/qmp-mouse.py, writing its commands to the debugcon port 0xE9), swap* (256 MiB
-# of RAM and a blank 512 MiB scratch disk, target/test-swap.img, as a third AHCI disk).
+# of RAM and a blank 512 MiB scratch disk, target/test-swap.img, as a third AHCI disk),
+# nettools* (a second e1000 on its own user-mode network, and an HTTPS server on the host
+# at 10.0.2.100:443).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -117,7 +119,7 @@ if $test_mode; then
       # the MSI-X test device. See tests/msi.rs.
       -device edu -device nvme,serial=rustos-msix)
   case "$name" in
-    igb*|nohw*) ;;
+    igb*|nohw*|nettools*) ;;
     *) q+=(-netdev user,id=net0 -device e1000,netdev=net0) ;;
   esac
   case "$name" in
@@ -145,6 +147,18 @@ if $test_mode; then
           -device usb-kbd,id=kbd1,bus=xhci.0,port=2.1,display=vga1
           -qmp "unix:$qmp,server=on,wait=off") ;;
     igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
+    nettools*)
+      # eth0 as usual, with 10.0.2.100:443 leading to a TLS server on the host (openssl
+      # s_server -www, self-signed; each guest connection runs a socat bridge to it), and
+      # eth1 on a second user-mode network, 10.0.3.0/24 and fec1::/64 (gateway 10.0.3.2).
+      tls_key="$ROOT/target/tls-test.key"; tls_crt="$ROOT/target/tls-test.crt"
+      [ -f "$tls_crt" ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tls_key" -out "$tls_crt" \
+          -days 3650 -subj /CN=rustos-test >/dev/null 2>&1
+      tls_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+      openssl s_server -quiet -accept "127.0.0.1:$tls_port" -www -cert "$tls_crt" -key "$tls_key" >/dev/null 2>&1 &
+      tls_pid=$!
+      q+=(-netdev "user,id=net0,guestfwd=tcp:10.0.2.100:443-cmd:socat - TCP:127.0.0.1:$tls_port" -device e1000,netdev=net0
+          -netdev user,id=net1,net=10.0.3.0/24,ipv6-net=fec1::/64 -device e1000,netdev=net1) ;;
     ext4*) q+=(-drive "file=$ROOT/target/test-ext.img,format=raw,if=ide,index=2,snapshot=on") ;;
     swap*) q+=(-drive "file=$ROOT/target/test-swap.img,format=raw,if=ide,index=2") ;;
     usbstick*)
@@ -211,6 +225,7 @@ fi
 timeout --foreground "${RUSTOS_TEST_TIMEOUT:-300}" "${q[@]}"
 rc=$?
 [ -n "$keys_pid" ] && { kill "$keys_pid" 2>/dev/null; wait "$keys_pid" 2>/dev/null; }
+[ -n "${tls_pid:-}" ] && { kill "$tls_pid" 2>/dev/null; wait "$tls_pid" 2>/dev/null; }
 set -e
 if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
   log="$ROOT/target/${name%%-*}.log"

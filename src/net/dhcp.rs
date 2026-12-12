@@ -1,9 +1,13 @@
-//! DHCP client (RFC 2131): DISCOVER -> OFFER -> REQUEST -> ACK, then renewal at T1
-//! (unicast to the server), rebinding at T2 (broadcast), and starting over when the lease
-//! expires or the server NAKs. The interface address, netmask, gateway and DNS server
-//! (option 6) come from the ACK; until then the stack has no address (0.0.0.0).
+//! DHCP client (RFC 2131), one per Ethernet interface: DISCOVER -> OFFER -> REQUEST ->
+//! ACK, then renewal at T1 (unicast to the server), rebinding at T2 (broadcast), and
+//! starting over when the lease expires or the server NAKs. The ACK gives the interface
+//! its address, netmask, default route (metric 100 + n for ethN) and DNS servers
+//! (option 6); until then the interface has no IPv4 address.
 //!
-//! Driven by `Net::poll` (timers) and by UDP datagrams to port 68.
+//! Driven by `Net::poll` (timers) and by UDP datagrams to port 68. The client stops for
+//! good on an interface someone configures by hand (`ifconfig`, `ip addr`, udhcpc...).
+use super::addr::{mapped, v4_plen, Addr};
+use super::route::{Route, RTPROT_DHCP, RT_SCOPE_UNIVERSE};
 use super::{Ip, Net};
 use crate::task::timer;
 use alloc::vec::Vec;
@@ -36,6 +40,8 @@ pub struct Lease {
     pub mask: Ip,
     pub router: Ip,
     pub dns: Ip,
+    /// Further DNS servers from option 6.
+    pub dns_more: [Ip; 2],
     pub server: Ip,
     /// Lease length and renewal/rebinding times, seconds.
     pub secs: u32,
@@ -68,13 +74,22 @@ impl Dhcp {
 
     fn ms(&self, now: u64, since: u64) -> u64 { (now - since.min(now)) * 1000 / timer::ms_to_ticks(1000).max(1) }
 
+    /// Start over (link went down and up, interface brought up again).
+    pub fn restart(&mut self) {
+        self.state = State::Init;
+        self.lease = Lease::default();
+    }
+
     /// Timers: (re)transmit and move between states. Called from `Net::poll`.
-    pub fn tick(net: &mut Net) {
+    pub fn tick(net: &mut Net, index: u32) {
         let now = timer::ticks();
-        let d = &mut net.dhcp;
+        let Some(ifc) = net.iface_mut(index) else { return };
+        let running = ifc.running();
+        let mac = ifc.mac;
+        let Some(d) = ifc.dhcp.as_mut() else { return };
         match d.state {
             State::Init => {
-                if !net.nic.link_up() { return; }
+                if !running { return; }
                 d.xid = d.xid.wrapping_mul(1_103_515_245).wrapping_add(12345);
                 d.state = State::Selecting;
                 d.started = now;
@@ -93,14 +108,14 @@ impl Dhcp {
             }
             _ => {}
         }
-        let d = &mut net.dhcp;
         // Lease timeline while renewing/rebinding.
         if matches!(d.state, State::Renewing | State::Rebinding) {
             let held = d.ms(now, d.bound_at);
             if held >= d.lease.secs as u64 * 1000 {
                 crate::serial_println!("[dhcp] lease on {} expired", super::fmt_ip(d.lease.ip));
+                let old = d.lease;
                 d.state = State::Init;
-                super::set_config(None);
+                net.dhcp_unbound(index, &old);
                 return;
             }
             if d.state == State::Renewing && held >= d.lease.t2 as u64 * 1000 {
@@ -118,33 +133,34 @@ impl Dhcp {
         d.next_tx = now + timer::ms_to_ticks(d.backoff_ms);
         d.backoff_ms = (d.backoff_ms * 2).min(16_000);
         let (state, lease, xid) = (d.state, d.lease, d.xid);
-        let mac = net.mac;
         match state {
             State::Selecting => {
                 let m = build(DISCOVER, xid, mac, [0; 4], None, None);
-                net.send_udp_from(CLIENT_PORT, [255; 4], SERVER_PORT, &m);
+                net.dhcp_send(index, [0; 4], [255; 4], &m);
             }
             State::Requesting => {
                 let m = build(REQUEST, xid, mac, [0; 4], Some(lease.ip), Some(lease.server));
-                net.send_udp_from(CLIENT_PORT, [255; 4], SERVER_PORT, &m);
+                net.dhcp_send(index, [0; 4], [255; 4], &m);
             }
             State::Renewing => {
                 let m = build(REQUEST, xid, mac, lease.ip, None, None);
-                net.send_udp_from(CLIENT_PORT, lease.server, SERVER_PORT, &m);
+                net.dhcp_send(index, lease.ip, lease.server, &m);
             }
             State::Rebinding => {
                 let m = build(REQUEST, xid, mac, lease.ip, None, None);
-                net.send_udp_from(CLIENT_PORT, [255; 4], SERVER_PORT, &m);
+                net.dhcp_send(index, lease.ip, [255; 4], &m);
             }
             State::Init | State::Bound => {}
         }
     }
 
-    /// A datagram to port 68.
-    pub fn input(net: &mut Net, payload: &[u8]) {
+    /// A datagram to port 68 on interface `index`.
+    pub fn input(net: &mut Net, index: u32, payload: &[u8]) {
         let Some(r) = parse(payload) else { return };
-        let d = &mut net.dhcp;
-        if r.xid != d.xid || r.chaddr != net.mac { return; }
+        let Some(ifc) = net.iface_mut(index) else { return };
+        let mac = ifc.mac;
+        let Some(d) = ifc.dhcp.as_mut() else { return };
+        if r.xid != d.xid || r.chaddr != mac { return; }
         let now = timer::ticks();
         match (d.state, r.kind) {
             (State::Selecting, OFFER) => {
@@ -155,7 +171,7 @@ impl Dhcp {
                 d.started = now;
                 d.backoff_ms = 1000;
                 d.next_tx = now; // send the REQUEST right away
-                Dhcp::tick(net);
+                Dhcp::tick(net, index);
             }
             (State::Requesting | State::Renewing | State::Rebinding, ACK) => {
                 let mut l = r.opts;
@@ -167,6 +183,7 @@ impl Dhcp {
                 if l.t2 == 0 || l.t2 >= l.secs || l.t2 < l.t1 { l.t2 = (l.secs as u64 * 7 / 8) as u32; }
                 if l.mask == [0; 4] { l.mask = [255, 255, 255, 0]; }
                 let renewed = d.state != State::Requesting && d.lease.ip == l.ip;
+                let old = d.lease;
                 d.lease = l;
                 d.state = State::Bound;
                 d.bound_at = now;
@@ -174,12 +191,14 @@ impl Dhcp {
                 crate::serial_println!("[dhcp] {} {}/{} gateway {} dns {} lease {} s (server {})",
                     if renewed { "renewed" } else { "bound" }, super::fmt_ip(l.ip), prefix_len(l.mask),
                     super::fmt_ip(l.router), super::fmt_ip(l.dns), l.secs, super::fmt_ip(l.server));
-                super::set_config(Some(l));
+                if !renewed && old.ip != [0; 4] { net.dhcp_unbound(index, &old); }
+                net.dhcp_bound(index, &l);
             }
             (State::Requesting | State::Renewing | State::Rebinding, NAK) => {
                 crate::serial_println!("[dhcp] NAK from {}: starting over", super::fmt_ip(r.opts.server));
+                let old = d.lease;
                 d.state = State::Init;
-                super::set_config(None);
+                net.dhcp_unbound(index, &old);
             }
             _ => {}
         }
@@ -248,7 +267,12 @@ pub fn parse(p: &[u8]) -> Option<Reply> {
             53 if len >= 1 => r.kind = v[0],
             1 => r.opts.mask = ip(),
             3 => r.opts.router = ip(),
-            6 => r.opts.dns = ip(),
+            6 => {
+                r.opts.dns = ip();
+                for (k, more) in r.opts.dns_more.iter_mut().enumerate() {
+                    if v.len() >= 8 + 4 * k { *more = v[4 + 4 * k..8 + 4 * k].try_into().unwrap(); }
+                }
+            }
             51 => r.opts.secs = u32v(),
             54 => r.opts.server = ip(),
             58 => r.opts.t1 = u32v(),
@@ -275,6 +299,55 @@ fn dhcp_messages_round_trip() {
     let r = parse(&a).unwrap();
     assert_eq!((r.kind, r.xid, r.yiaddr, r.chaddr), (ACK, 0xDEADBEEF, [10, 0, 2, 15], mac));
     assert_eq!(r.opts, Lease { ip: [0; 4], mask: [255, 255, 255, 0], router: [10, 0, 2, 2], dns: [10, 0, 2, 3],
-        server: [10, 0, 2, 2], secs: 86400, t1: 0, t2: 0 });
+        dns_more: [[8, 8, 8, 8], [0; 4]], server: [10, 0, 2, 2], secs: 86400, t1: 0, t2: 0 });
     assert_eq!(prefix_len([255, 255, 255, 0]), 24);
+}
+
+impl Net {
+    /// Send a DHCP message out of `index` (from 0.0.0.0 before we have a lease).
+    fn dhcp_send(&mut self, index: u32, src: Ip, dst: Ip, m: &[u8]) {
+        let (s, t) = (mapped(src), mapped(dst));
+        let mut u = alloc::vec::Vec::with_capacity(8 + m.len());
+        u.extend_from_slice(&CLIENT_PORT.to_be_bytes());
+        u.extend_from_slice(&SERVER_PORT.to_be_bytes());
+        u.extend_from_slice(&((8 + m.len()) as u16).to_be_bytes());
+        u.extend_from_slice(&[0, 0]);
+        u.extend_from_slice(m);
+        let c = super::addr::l4_checksum(&s, &t, super::addr::PROTO_UDP, &u);
+        u[6..8].copy_from_slice(&(if c == 0 { 0xFFFF } else { c }).to_be_bytes());
+        let d = if dst == [255; 4] {
+            let mtu = self.iface(index).map(|i| i.mtu).unwrap_or(1500);
+            super::route::Dest { ifindex: index, next_hop: t, src: s, mtu, multi: true }
+        } else {
+            match self.route(&t, Some(index)) { Ok(d) => d, Err(_) => return }
+        };
+        let _ = self.ip4_send(&d, src, dst, super::addr::PROTO_UDP, &u, 64, 0x10, false);
+    }
+
+    fn dhcp_bound(&mut self, index: u32, l: &Lease) {
+        let _ = self.add_addr4(index, l.ip, v4_plen(l.mask), None, true);
+        self.routes.retain(|r| !(r.ifindex == index && r.proto == RTPROT_DHCP));
+        if l.router != [0; 4] {
+            let metric = 100 + index.saturating_sub(2);
+            let r = Route::new(mapped([0; 4]), 96, Some(mapped(l.router)), index, metric, RTPROT_DHCP, RT_SCOPE_UNIVERSE).with_src(mapped(l.ip));
+            self.routes.push(r);
+        }
+        if let Some(ifc) = self.iface_mut(index) {
+            ifc.dns.retain(|d| super::addr::v4(d).is_none());
+            let servers: alloc::vec::Vec<Addr> = core::iter::once(l.dns).chain(l.dns_more).filter(|d| *d != [0; 4]).map(mapped).collect();
+            for (k, d) in servers.into_iter().enumerate() { ifc.dns.insert(k, d); }
+        }
+        self.changed();
+        // Learn the gateway's MAC now, so the first packet doesn't wait for it.
+        if l.router != [0; 4] { self.neigh_probe(index, mapped(l.router)); }
+    }
+
+    fn dhcp_unbound(&mut self, index: u32, l: &Lease) {
+        if l.ip != [0; 4] && self.iface(index).is_some_and(|i| i.v4.iter().any(|a| a.ip == l.ip && a.dynamic)) {
+            let _ = self.del_addr4(index, l.ip);
+        }
+        self.routes.retain(|r| !(r.ifindex == index && r.proto == RTPROT_DHCP));
+        if let Some(ifc) = self.iface_mut(index) { ifc.dns.retain(|d| super::addr::v4(d).is_none()); }
+        self.changed();
+    }
 }

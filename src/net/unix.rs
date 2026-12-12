@@ -597,6 +597,11 @@ impl FileOps for UnixFile {
         send(&self.sock, data, None, Vec::new(), current_cred(), 0, f.nonblock())
     }
     fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> crate::vfs::Result<u64> {
+        // Interface and routing requests work on any socket (musl's if_nametoindex
+        // asks an AF_UNIX one).
+        if (0x8900..=0x89ff).contains(&cmd) && cmd != 0x8905 && cmd != 0x8906 {
+            return crate::net::ioctl::ioctl(u32::MAX, cmd, arg);
+        }
         const SIOCOUTQ: u64 = 0x5411;
         const SIOCINQ: u64 = 0x541B;
         let v = match cmd {
@@ -940,4 +945,24 @@ pub fn sys_getsockopt(s: &Arc<UnixSock>, level: u64, opt: u64, val: u64, lenp: u
     copy_to_user(val, &b[..n])?;
     write_user(lenp, n as u32)?;
     Ok(0)
+}
+
+/// /proc/net/unix: the bound sockets (unnamed ones are not tracked).
+pub fn proc_net_unix() -> Vec<u8> {
+    use core::fmt::Write;
+    let mut s = alloc::string::String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    let socks: Vec<Arc<UnixSock>> = NAMES.lock().values().filter_map(|w| w.upgrade()).collect();
+    for u in socks {
+        let st = u.st.lock();
+        let (flags, state) = match st.conn { Conn::Listening => (0x10000, 1), Conn::Connected => (0, 3), Conn::Unconnected => (0, 1) };
+        let name = if st.name.first() == Some(&0) {
+            let mut n = alloc::string::String::from("@");
+            n.push_str(&alloc::string::String::from_utf8_lossy(&st.name[1..]));
+            n
+        } else {
+            alloc::string::String::from_utf8_lossy(&st.name).into_owned()
+        };
+        let _ = writeln!(s, "0000000000000000: 00000002 00000000 {:08X} {:04X} {:02X} {:>5} {}", flags, u.kind, state, 0, name);
+    }
+    s.into_bytes()
 }

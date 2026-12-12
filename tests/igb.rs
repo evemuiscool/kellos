@@ -72,14 +72,18 @@ fn ping_dns_config_and_interrupts() {
 
 #[test_case]
 fn dhcp_lease_renews() {
-    let acks = net::with(|n| Ok(n.dhcp.acks)).unwrap();
-    net::with(|n| { n.dhcp.force_renew(); Ok(()) }).unwrap();
+    // eth0 is interface 2 (after lo).
+    fn dhcp<R>(f: impl FnOnce(&mut net::dhcp::Dhcp) -> R) -> R {
+        net::with(|n| Ok(f(n.iface_mut(2).unwrap().dhcp.as_mut().expect("kernel DHCP client running")))).unwrap()
+    }
+    let acks = dhcp(|d| d.acks);
+    dhcp(|d| d.force_renew());
     let end = rust_os::time::tsc_deadline_ms(10_000);
-    while net::with(|n| Ok(n.dhcp.acks)).unwrap() == acks && !rust_os::time::tsc_passed(end) {
+    while dhcp(|d| d.acks) == acks && !rust_os::time::tsc_passed(end) {
         net::poll();
         x86_64::instructions::hlt();
     }
-    let st = net::with(|n| Ok((n.dhcp.acks, n.dhcp.state))).unwrap();
+    let st = dhcp(|d| (d.acks, d.state));
     assert_eq!(st, (acks + 1, net::dhcp::State::Bound), "renewal (unicast REQUEST to the server) got no ACK");
     assert_eq!(net::our_ip(), [10, 0, 2, 15]);
 }
@@ -87,8 +91,9 @@ fn dhcp_lease_renews() {
 #[test_case]
 fn netconsole_sends_log_lines_as_udp() {
     // Collector: a UDP socket on our own address (loopback), port 6666.
-    let id = net::socket(net::SOCK_DGRAM, 0).unwrap();
-    net::bind(id, 6666).unwrap();
+    use net::socket::{self as so, SockAddr};
+    let id = so::socket(net::addr::AF_INET, net::SOCK_DGRAM, 0).unwrap();
+    so::bind(id, SockAddr::Inet { addr: net::addr::ANY4, port: 6666, scope: 0, v6: false }).unwrap();
     net::set_netconsole(Some((net::our_ip(), 6666)));
     serial_println!("netconsole marker 4711");
     let end = rust_os::time::tsc_deadline_ms(5000);
@@ -98,10 +103,11 @@ fn netconsole_sends_log_lines_as_udp() {
         net::poll();
         loop {
             let mut buf = [0u8; 1500];
-            match net::recv(id, &mut buf) {
-                Ok(Some((n, ip, port))) => {
-                    assert_eq!((ip, port), (net::our_ip(), net::NETCONSOLE_SRC_PORT));
-                    let line = String::from_utf8_lossy(&buf[..n]).into_owned();
+            match so::recv(id, &mut buf, 0) {
+                Ok(Some(r)) => {
+                    let want = SockAddr::Inet { addr: net::addr::mapped(net::our_ip()), port: net::NETCONSOLE_SRC_PORT, scope: 0, v6: false };
+                    assert!(r.from == want, "datagram from the wrong address");
+                    let line = String::from_utf8_lossy(&buf[..r.n]).into_owned();
                     if line.contains("[dhcp] bound") { boot_lines += 1; }
                     if line.contains("netconsole marker 4711") { seen.push(line); break 'outer; }
                 }
@@ -111,7 +117,7 @@ fn netconsole_sends_log_lines_as_udp() {
         x86_64::instructions::hlt();
     }
     net::set_netconsole(None);
-    net::close(id);
+    so::close(id);
     assert_eq!(seen.len(), 1, "marker line never arrived");
     assert!(seen[0].starts_with('[') && seen[0].ends_with("netconsole marker 4711\n"), "{:?}", seen[0]);
     assert!(boot_lines >= 1, "the boot log (DHCP line) is sent too");

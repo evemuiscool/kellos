@@ -326,6 +326,13 @@ pub fn d_path(p: &Path, root: &Path) -> String {
     let mut mnt = p.mnt.clone();
     let mut d = p.dentry.clone();
     let deleted = !d.is_hashed() && !d.is_root();
+    // A file on an internal mount (a pipe, a socket): "pipe:[123]", "socket:[456]".
+    if p.mnt.parent.is_none() && !Arc::ptr_eq(&p.mnt, &root.mnt) && !Arc::ptr_eq(&p.dentry, &p.mnt.root) {
+        let kind = match p.mnt.sb.fs_type { "pipefs" => Some("pipe"), "sockfs" => Some("socket"), _ => None };
+        if let (Some(kind), Some(i)) = (kind, p.dentry.inode()) {
+            return alloc::format!("{}:[{}]", kind, i.ino);
+        }
+    }
     let mut guard = 0;
     loop {
         guard += 1;
