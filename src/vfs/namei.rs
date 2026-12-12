@@ -455,7 +455,15 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     }
     if let Some(dst) = &dst {
         if flags & RENAME_NOREPLACE != 0 { return Err(EEXIST); }
-        if Arc::ptr_eq(&src, dst) { return Ok(()); } // two names of one file: nothing to do
+        if Arc::ptr_eq(&src, dst) {
+            // One name, spelt in another case (FAT): the case changes. Otherwise two
+            // names of one file: nothing to do.
+            if Arc::ptr_eq(&od, &nd) && oname != nname && oi.sb.casefold.load(core::sync::atomic::Ordering::Relaxed) {
+                oi.ops.rename(&oi, &oname, &ni, &nname, flags)?;
+                dentry::d_move(&od, &ndir.dentry, &nname);
+            }
+            return Ok(());
+        }
         match (src.is_dir(), dst.is_dir()) {
             (true, false) => return Err(ENOTDIR),
             (false, true) => return Err(EISDIR),

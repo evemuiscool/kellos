@@ -70,6 +70,8 @@ pub struct SuperBlock {
     pub rename_lock: Mutex<()>,
     /// Mounts of this superblock.
     pub mounts: AtomicU32,
+    /// Names are case-insensitive (FAT): the dentry cache folds case (`dentry::key`).
+    pub casefold: core::sync::atomic::AtomicBool,
 }
 
 impl SuperBlock {
@@ -77,6 +79,7 @@ impl SuperBlock {
         Arc::new(SuperBlock {
             dev, fs_type, magic, block_size, flags: AtomicU64::new(flags), source: String::from(source), fs,
             icache: SpinLockNoIrq::new(BTreeMap::new()), rename_lock: Mutex::new(()), mounts: AtomicU32::new(0),
+            casefold: core::sync::atomic::AtomicBool::new(false),
         })
     }
 

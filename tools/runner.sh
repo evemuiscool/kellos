@@ -34,7 +34,9 @@
 # tools/qmp-mouse.py, writing its commands to the debugcon port 0xE9), swap* (256 MiB
 # of RAM and a blank 512 MiB scratch disk, target/test-swap.img, as a third AHCI disk),
 # nettools* (a second e1000 on its own user-mode network, and an HTTPS server on the host
-# at 10.0.2.100:443).
+# at 10.0.2.100:443), fat* (a fresh writable copy of the FAT12/16/32 disk,
+# target/test-fat.img, as a third AHCI disk; afterwards tools/fatcheck.sh runs
+# fsck.fat -n on each partition and reads back what the test wrote).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -82,6 +84,9 @@ if $test_mode; then
       rm -f "$fsck_img"
       truncate -s 512M "$fsck_img"
       PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
+    fat*)
+      # A fresh copy of the FAT test disk: the test writes to it (tests/fat.rs).
+      cp "$ROOT/target/test-fat-pristine.img" "$ROOT/target/test-fat.img" ;;
     swap*)
       # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
       mem=256M
@@ -160,6 +165,7 @@ if $test_mode; then
       q+=(-netdev "user,id=net0,guestfwd=tcp:10.0.2.100:443-cmd:socat - TCP:127.0.0.1:$tls_port" -device e1000,netdev=net0
           -netdev user,id=net1,net=10.0.3.0/24,ipv6-net=fec1::/64 -device e1000,netdev=net1) ;;
     ext4*) q+=(-drive "file=$ROOT/target/test-ext.img,format=raw,if=ide,index=2,snapshot=on") ;;
+    fat*) q+=(-drive "file=$ROOT/target/test-fat.img,format=raw,if=ide,index=2") ;;
     swap*) q+=(-drive "file=$ROOT/target/test-swap.img,format=raw,if=ide,index=2") ;;
     usbstick*)
       q+=(-device qemu-xhci,id=xhci
@@ -241,6 +247,7 @@ if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
 fi
 if [ "$rc" = 33 ]; then
   case "$name" in
+    fat*) "$ROOT/tools/fatcheck.sh" "$ROOT/target/test-fat.img" || { echo "runner: $name: the FAT partitions are not as the test left them" >&2; exit 1; } ;;
     usbstick*)
       log="$ROOT/target/${name%%-*}.usblog"
       python3 "$ROOT/tools/usblog.py" --all "$ROOT/target/test-usbstick.img" > "$log" 2>&1 || true

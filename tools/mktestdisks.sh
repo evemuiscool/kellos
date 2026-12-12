@@ -7,6 +7,8 @@
 #   target/test-nvme.img     32 MiB of zeros, NVMe scratch disk (512-byte sectors)
 #   target/test-nvme4k.img   16 MiB of zeros, NVMe scratch namespace (4 KiB sectors)
 #   target/test-ext.img      130 MiB GPT disk of ext3/ext4 filesystems (tools/mkexttest.sh)
+#   target/test-fat-pristine.img  104 MiB GPT disk of FAT12/16/32 filesystems
+#                            (tools/mkfattest.sh; runner.sh copies it to test-fat.img)
 #   target/test-usbstick.img 48 MiB GPT disk for the USB stick tests (tests/usbstick*.rs):
 #                            1 "OTHER" (Linux data, filled with 0xA5), 2 "RUSTOS-LOG"
 #                            (the log type: writable), 3 "RUSTOS-LOG" with the Linux type
@@ -55,6 +57,11 @@ fi
 if [ ! -s "$T/test-ext.img" ] || [ "$(dirname "$0")/mkexttest.sh" -nt "$T/test-ext.img" ]; then
   "$(dirname "$0")/mkexttest.sh" "$tmp/ext.img"
   mv "$tmp/ext.img" "$T/test-ext.img"
+fi
+
+if [ ! -s "$T/test-fat-pristine.img" ] || [ "$(dirname "$0")/mkfattest.sh" -nt "$T/test-fat-pristine.img" ]; then
+  "$(dirname "$0")/mkfattest.sh" "$tmp/fat.img"
+  mv "$tmp/fat.img" "$T/test-fat-pristine.img"
 fi
 
 rm -f "$T/test-nvme.img" "$T/test-nvme4k.img"

@@ -22,6 +22,7 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     mount::register_fs(&TMPFS);
     mount::register_fs(&RAMFS);
     mount::register_fs(&procfs::PROC_TYPE);
+    crate::fat::register();
     super::chrdev::init();
     super::pagecache::register_shrinker(super::dentry::shrink);
 

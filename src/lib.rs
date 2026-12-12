@@ -18,6 +18,7 @@ pub mod dma;
 pub mod drivers;
 pub mod elf;
 pub mod ext2;
+pub mod fat;
 pub mod fbcon;
 pub mod frame;
 pub mod gdt;

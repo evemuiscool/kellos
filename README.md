@@ -56,6 +56,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Hard links on ext2 ✅
 - ext3 and ext4, read-only (`mount -t ext4`): extent trees, 64-bit block numbers, `flex_bg`, `meta_bg`, inline data, htree directories (read linearly), huge files, nanosecond timestamps, superblock checksum; a journal needing recovery is replayed into memory, never onto the disk ✅
 - ext3/ext4 writing, encrypted files, external journals ❌
+- FAT12/16/32 read/write (`mount -t vfat`, or `msdos` for 8.3 names only): long file names and their `NAME~1.EXT` aliases, case-insensitive lookup, `uid=`/`gid=`/`umask=`/`fmask=`/`dmask=`, the read-only attribute, FSInfo and the dirty bit; no hard links, symlinks or holes, as on Linux ✅
 - FAT ❌
 
 ## Devices
@@ -169,7 +170,7 @@ disks are refused in the block layer unless the kernel is built with
 `cargo build --features real-disk-writes`, and `/disk` is only mounted from the ramdisk or
 a GPT partition named exactly `RUSTOS` (read-only, like its disk). The machine's other
 Linux partitions can be looked at by hand, read-only: `mount -t ext4 /dev/nvme0n1-part2 /mnt`
-(an unclean journal is replayed in memory only). Test-boot the image in
+(an unclean journal is replayed in memory only), and FAT ones too: `mount -t vfat -o ro /dev/sdb1 /mnt`. Test-boot the image in
 QEMU as a USB stick: `RUSTOS_DISK=none RUSTOS_USB=1 RUSTOS_QEMU_EXTRA="-drive if=none,id=stick,format=raw,snapshot=on,file=target/usb/rust-os-usb.img -device usb-storage,bus=xhci.0,drive=stick" cargo run`.
 
 Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `tools/runner.sh`):
@@ -185,7 +186,9 @@ scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk)
 `ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`; also read through evdev),
 `mouse` (the PS/2 mouse and two USB mice, one behind a hub, moved by `tools/qmp-mouse.py`; `mousetest` reads them),
 `igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
-filesystems from `tools/mkexttest.sh`, one with a journal to replay), `usbstick*` (a USB
+filesystems from `tools/mkexttest.sh`, one with a journal to replay), `fat` (FAT12/16/32 partitions from
+`tools/mkfattest.sh`, written to, then checked with `fsck.fat -n` and mtools by `tools/fatcheck.sh`;
+mtools comes from `tools/get-mtools.sh` if it is not installed), `usbstick*` (a USB
 stick with a log partition; the runner reads it back with `tools/usblog.py`).
 
 `cargo run` forwards host `localhost:8080` to guest port 80 and `localhost:2323` to guest port 23.

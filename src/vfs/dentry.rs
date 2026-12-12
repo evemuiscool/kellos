@@ -20,6 +20,7 @@
 //! drops, which can mean disk I/O, so nothing drops one while holding either lock.
 use super::{InodeRef, SuperBlock};
 use crate::sync::SpinLockNoIrq;
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -85,9 +86,21 @@ impl Dentry {
     pub fn cached_children(&self) -> usize { self.inner.lock().children.values().filter(|w| w.strong_count() > 0).count() }
 }
 
+/// The key `name` is cached under in a directory of `sb`: the name itself, or on a
+/// case-insensitive filesystem (FAT: `SuperBlock::casefold`) its lowercase form, so
+/// "README" and "readme" are one entry (positive or negative).
+pub fn key<'a>(sb: &SuperBlock, name: &'a str) -> Cow<'a, str> {
+    if !sb.casefold.load(Ordering::Relaxed) { return Cow::Borrowed(name); }
+    Cow::Owned(fold(name))
+}
+
+/// Unicode simple lowercase (case-insensitive name comparison).
+pub fn fold(name: &str) -> String { name.chars().flat_map(char::to_lowercase).collect() }
+
 /// The cached child `name` of `parent`, if any (positive or negative).
 pub fn d_lookup(parent: &DentryRef, name: &str) -> Option<DentryRef> {
-    let d = parent.inner.lock().children.get(name).and_then(|w| w.upgrade())?;
+    let k = key(&parent.sb, name);
+    let d = parent.inner.lock().children.get(k.as_ref()).and_then(|w| w.upgrade())?;
     if !d.is_hashed() { return None; }
     touch(&d);
     Some(d)
@@ -103,7 +116,8 @@ pub fn d_alloc(parent: &DentryRef, name: &str, inode: Option<InodeRef>, cache: b
         lru_key: AtomicU64::new(0),
     });
     if cache {
-        let old = parent.inner.lock().children.insert(String::from(name), Arc::downgrade(&d));
+        let k = key(&parent.sb, name).into_owned();
+        let old = parent.inner.lock().children.insert(k, Arc::downgrade(&d));
         drop(old); // a Weak: dropping it frees nothing
         touch(&d);
     }
@@ -124,9 +138,10 @@ pub fn unhash(d: &DentryRef) {
         (i.parent.clone(), i.name.clone())
     };
     if let Some(p) = parent {
+        let k = key(&p.sb, &name);
         let mut pi = p.inner.lock();
-        if pi.children.get(&name).is_some_and(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(d))) {
-            pi.children.remove(&name);
+        if pi.children.get(k.as_ref()).is_some_and(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(d))) {
+            pi.children.remove(k.as_ref());
         }
     }
     let victim = unlru(d);
@@ -141,9 +156,10 @@ pub fn d_move(d: &DentryRef, new_parent: &DentryRef, new_name: &str) {
         (i.parent.clone(), i.name.clone())
     };
     if let Some(op) = &old_parent {
+        let k = key(&op.sb, &old_name);
         let mut pi = op.inner.lock();
-        if pi.children.get(&old_name).is_some_and(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(d))) {
-            pi.children.remove(&old_name);
+        if pi.children.get(k.as_ref()).is_some_and(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(d))) {
+            pi.children.remove(k.as_ref());
         }
     }
     let replaced_parent = {
@@ -152,7 +168,8 @@ pub fn d_move(d: &DentryRef, new_parent: &DentryRef, new_name: &str) {
         i.hashed = true;
         core::mem::replace(&mut i.parent, Some(new_parent.clone()))
     };
-    let old = new_parent.inner.lock().children.insert(String::from(new_name), Arc::downgrade(d));
+    let k = key(&new_parent.sb, new_name).into_owned();
+    let old = new_parent.inner.lock().children.insert(k, Arc::downgrade(d));
     drop(old);
     touch(d);
     drop(replaced_parent); // the old parent stays alive through our caller's path
@@ -172,8 +189,9 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
         i.name = an.clone();
         i.parent = Some(ap.clone());
     }
-    let o1 = bp.inner.lock().children.insert(bn, Arc::downgrade(a));
-    let o2 = ap.inner.lock().children.insert(an, Arc::downgrade(b));
+    let (bk, ak) = (key(&bp.sb, &bn).into_owned(), key(&ap.sb, &an).into_owned());
+    let o1 = bp.inner.lock().children.insert(bk, Arc::downgrade(a));
+    let o2 = ap.inner.lock().children.insert(ak, Arc::downgrade(b));
     drop((o1, o2));
 }
 
@@ -181,9 +199,10 @@ impl Drop for Dentry {
     fn drop(&mut self) {
         let i = self.inner.get_mut();
         if let Some(p) = &i.parent {
+            let k = key(&p.sb, &i.name);
             let mut pi = p.inner.lock();
-            if pi.children.get(&i.name).is_some_and(|w| w.strong_count() == 0) {
-                pi.children.remove(&i.name);
+            if pi.children.get(k.as_ref()).is_some_and(|w| w.strong_count() == 0) {
+                pi.children.remove(k.as_ref());
             }
         }
     }
