@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -14,24 +14,24 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::drivers::sound;
-use rust_os::process;
-use rust_os::{entry_point, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
+use kellos::drivers::sound;
+use kellos::process;
+use kellos::{entry_point, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     serial_println!("[test] sound: {}", sound::init());
     process::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn read(path: &str) -> String {
     let root = vfs::mount::root_path();
@@ -69,7 +69,7 @@ fn card_found() {
     serial_println!("card: {} / {} / {}", c.longname, c.mixername, c.hda.describe_paths());
     assert!(c.mixername.contains("QEMU"), "{}", c.mixername);
     let proc_cards = read("/proc/asound/cards");
-    assert!(proc_cards.contains("RustOS-HDA"), "{}", proc_cards);
+    assert!(proc_cards.contains("Kellos-HDA"), "{}", proc_cards);
     assert!(read("/proc/asound/pcm").contains("00-00:"));
 }
 

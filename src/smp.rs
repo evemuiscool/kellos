@@ -220,9 +220,9 @@ static BSP_APIC: AtomicU64 = AtomicU64::new(0);
 /// The AP being started has reached `ap_entry` (1) / is online (2).
 static AP_STATE: AtomicU64 = AtomicU64::new(0);
 
-/// Upper bound on CPUs used (build-time `RUSTOS_MAX_CPUS`, default all).
+/// Upper bound on CPUs used (build-time `KELLOS_MAX_CPUS`, default all).
 fn max_cpus() -> usize {
-    option_env!("RUSTOS_MAX_CPUS").and_then(|s| s.parse().ok()).unwrap_or(MAX_CPUS).clamp(1, MAX_CPUS)
+    option_env!("KELLOS_MAX_CPUS").and_then(|s| s.parse().ok()).unwrap_or(MAX_CPUS).clamp(1, MAX_CPUS)
 }
 
 /// Bring up every other CPU the MADT lists. Needs the APIC, the scheduler and the

@@ -4,33 +4,33 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{vfs, programs, tty};
+use kellos::process::{self, exited};
+use kellos::{vfs, programs, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
-    rust_os::net::init().expect("no network"); // loopback for repro_timeouts
+    kellos::net::init().expect("no network"); // loopback for repro_timeouts
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Run /usr/bin/<argv[0]> in the foreground; returns (wait status, output).
 fn run(argv: &[&str]) -> (i32, String) {

@@ -1,5 +1,5 @@
 /* String functions (memcpy/memmove/memset/memcmp are Rust's compiler_builtins). */
-#include <rustos/kernel.h>
+#include <kellos/kernel.h>
 
 void *memchr(const void *s, int c, size_t n) {
     const unsigned char *p = s;

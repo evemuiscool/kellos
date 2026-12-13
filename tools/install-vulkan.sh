@@ -15,7 +15,7 @@
 # EGL vendor library, which loads eglcore. The Vulkan loader (libvulkan.so.1), glvnd's
 # libEGL + libGLdispatch, vulkaninfo and vkcube are the host's, with every library they
 # and the driver need (libGLX_nvidia links libX11/libXext even when no X server is used). glibc must already be on the image (tools/install-glibc.sh,
-# tools/install-nvidia-smi.sh). In rust-os:
+# tools/install-nvidia-smi.sh). In kellos:
 #   /disk/bin/vulkaninfo, /disk/bin/vkcube
 #   /disk/bin/vkdisplay   user/vulkan/vkdisplay.c, built here against the Vulkan-Headers
 #                         matching the host loader (cloned into third_party/vulkan-headers):

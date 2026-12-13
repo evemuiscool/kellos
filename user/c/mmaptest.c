@@ -554,14 +554,14 @@ static void t_highva(void) {
 static void t_memfd(void) {
     check("bad flags -> EINVAL", syscall3(SYS_memfd_create, "x", 0x100, 0) == -22);
     check("MFD_HUGETLB -> EINVAL", syscall3(SYS_memfd_create, "x", 4, 0) == -22);
-    int fd = syscall3(SYS_memfd_create, "rust-os-test", 1 /* MFD_CLOEXEC */ | 2 /* MFD_ALLOW_SEALING */, 0);
+    int fd = syscall3(SYS_memfd_create, "kellos-test", 1 /* MFD_CLOEXEC */ | 2 /* MFD_ALLOW_SEALING */, 0);
     check("memfd_create", fd >= 0);
     check("close-on-exec set", syscall3(SYS_fcntl, fd, 1 /* F_GETFD */, 0) == 1);
     char link[128] = {0}, fdpath[32] = "/proc/self/fd/";
     fdpath[14] = '0' + fd / 10 % 10; fdpath[15] = '0' + fd % 10; fdpath[16] = 0;
     if (fd < 10) { fdpath[14] = '0' + fd; fdpath[15] = 0; }
     check("readlink /proc/self/fd/N", syscall6(SYS_readlinkat, -100, (long)fdpath, (long)link, sizeof link - 1, 0, 0) > 0);
-    check("named memfd:rust-os-test", contains(link, "memfd:rust-os-test"));
+    check("named memfd:kellos-test", contains(link, "memfd:kellos-test"));
     check("write", write(fd, "hello", 5) == 5);
     check("ftruncate to 2 pages", ftruncate(fd, 2 * PG) == 0);
     char *p = xmmap(0, 2 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

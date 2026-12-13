@@ -15,8 +15,8 @@ pub fn init(programs: &[(&str, &'static [u8])]) {
 
 /// Like `init`, plus BusyBox: its applets fill /bin (each is the busybox binary
 /// itself; BusyBox picks the applet from argv[0]), and /bin/sh is BusyBox ash.
-/// rust-os's own programs are always in /usr/bin, and in /bin where BusyBox has no
-/// equivalent (or ours suits rust-os better, like `ping` with ping sockets).
+/// kellos's own programs are always in /usr/bin, and in /bin where BusyBox has no
+/// equivalent (or ours suits kellos better, like `ping` with ping sockets).
 pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     const OURS_WIN: &[&str] = &["ping"];
     mount::register_fs(&TMPFS);
@@ -53,13 +53,13 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     }
     let has_bash = programs.iter().any(|(n, _)| *n == "bash");
     let motd: &'static [u8] = if has_bash {
-        b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
+        b"Welcome to Kellos! Programs live in /bin (try: ls /bin).\n\
           The shell is GNU bash (BusyBox ash is /bin/sh). Python: python3. /disk: ext2 (see /proc/mounts).\n"
     } else if busybox.is_some() {
-        b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
-          The shell is BusyBox ash. rust-os's own tools are in /usr/bin; /disk: ext2 (see /proc/mounts).\n"
+        b"Welcome to Kellos! Programs live in /bin (try: ls /bin).\n\
+          The shell is BusyBox ash. kellos's own tools are in /usr/bin; /disk: ext2 (see /proc/mounts).\n"
     } else {
-        b"Welcome to rust-os! Programs live in /bin (try: ls /bin).\n\
+        b"Welcome to Kellos! Programs live in /bin (try: ls /bin).\n\
           Builtins: cd, pwd, exit, help.  Supports  cmd &,  cmd > file,  cmd >> file,  cmd < file,  a | b\n"
     };
     let etc = tmpfs::add_dir(&r, "etc", 0o755);
@@ -69,7 +69,7 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     f("passwd", if has_bash { b"root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n" }
                 else { b"root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n" });
     f("group", b"root:x:0:\nnogroup:x:65534:\n");
-    f("hostname", b"rust-os\n");
+    f("hostname", b"kellos\n");
     f("shells", b"/bin/sh\n/bin/ash\n/bin/bash\n");
     f("profile", b"export PS1='\\w \\$ '\n\
 [ -n \"$BASH_VERSION\" ] && [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n\

@@ -16,7 +16,7 @@ for p in "FAT12 2048 8192" "FAT16 10240 65536" "FAT32 75776 131072"; do
   echo "fatcheck: $kind: fsck.fat -n"
   fsck.fat -n "$tmp/p.img" || fail "fsck.fat found problems"
   m=(-i "$tmp/p.img")
-  [ "$(mtype "${m[@]}" "::/Written by rust-os.txt")" = "written on rust-os $kind" ] || fail "Written by rust-os.txt"
+  [ "$(mtype "${m[@]}" "::/Written by kellos.txt")" = "written on kellos $kind" ] || fail "Written by kellos.txt"
   mdir -b "${m[@]}" ::/ | grep -qx '::/HeLLo.TXT' || fail "no HeLLo.TXT: $(mdir -b "${m[@]}" ::/)"
   [ "$(mdir -b "${m[@]}" "::/new dir" | wc -l)" = 60 ] || fail "new dir does not hold 60 files"
   [ "$(mdir -b "${m[@]}" ::/many | wc -l)" = 100 ] || fail "many/ does not hold 100 files"

@@ -6,36 +6,36 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
-use rust_os::interrupts::{self, IRQ_NONE};
-use rust_os::pci::{self, Bar};
-use rust_os::msi;
+use kellos::interrupts::{self, IRQ_NONE};
+use kellos::pci::{self, Bar};
+use kellos::msi;
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Wait (up to ~1 s) for `f`.
 fn wait_for(f: impl Fn() -> bool) -> bool {
-    let end = rust_os::task::timer::ticks() + 100;
+    let end = kellos::task::timer::ticks() + 100;
     while !f() {
-        if rust_os::task::timer::ticks() > end { return false; }
+        if kellos::task::timer::ticks() > end { return false; }
         x86_64::instructions::hlt();
     }
     true
@@ -72,7 +72,7 @@ fn edu_interrupt_arrives_over_msi() {
     assert!(caps.iter().any(|&(id, _)| id == pci::CAP_MSI), "caps {:?}", caps);
     let Some(Bar::Memory { addr, size, .. }) = dev.bar_info(0) else { panic!("edu BAR0 not memory") };
     assert_eq!(size, 1 << 20, "edu BAR0 is 1 MiB");
-    EDU_MMIO.store(rust_os::vmm::ioremap(addr, 4096, rust_os::pat::CacheType::Uncached).unwrap(), Ordering::Relaxed);
+    EDU_MMIO.store(kellos::vmm::ioremap(addr, 4096, kellos::pat::CacheType::Uncached).unwrap(), Ordering::Relaxed);
     assert_eq!(edu_r(EDU_ID) & 0xFF, 0xED, "edu id {:#x}", edu_r(EDU_ID));
     edu_w(EDU_LIVENESS, 0x1234_5678);
     assert_eq!(edu_r(EDU_LIVENESS), !0x1234_5678);
@@ -143,10 +143,10 @@ fn nvme_completion_arrives_over_msix() {
     assert_eq!(dev.bar_info(0), Some(bar), "sizing must restore the BAR");
     assert!(dev.find_capability(pci::CAP_MSIX).is_some());
 
-    let regs = rust_os::vmm::ioremap(addr, 0x2000, rust_os::pat::CacheType::Uncached).unwrap();
+    let regs = kellos::vmm::ioremap(addr, 0x2000, kellos::pat::CacheType::Uncached).unwrap();
     // Bus addresses from the DMA API (I/O addresses when an IOMMU is on), not raw frames.
-    let dma_dev = rust_os::dma::DmaDevice::new("nvme-msix", Some(dev));
-    let alloc = || { let (v, b) = rust_os::dma::dma_alloc_coherent(&dma_dev, 4096, false).unwrap(); (b, v) };
+    let dma_dev = kellos::dma::DmaDevice::new("nvme-msix", Some(dev));
+    let alloc = || { let (v, b) = kellos::dma::dma_alloc_coherent(&dma_dev, 4096, false).unwrap(); (b, v) };
     let (asq_p, asq) = alloc();
     let (acq_p, acq) = alloc();
     let (data_phys, data) = alloc();

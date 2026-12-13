@@ -1,11 +1,11 @@
 //! SMP: the other CPUs start, run kernel threads and user processes in parallel, share
 //! locks correctly, answer TLB shootdowns, wake each other with IPIs, and see each
-//! other's kills. The runner boots this with 4 CPUs (RUSTOS_SMP); on one CPU the tests
+//! other's kills. The runner boots this with 4 CPUs (KELLOS_SMP); on one CPU the tests
 //! that need several skip.
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -14,27 +14,27 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use rust_os::kthread;
-use rust_os::process;
-use rust_os::sync::percpu::{self, cpu_id, online_count};
-use rust_os::sync::{Mutex, SpinLock, SpinLockNoIrq};
-use rust_os::time::monotonic_ns;
-use rust_os::timer::msleep;
-use rust_os::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
+use kellos::kthread;
+use kellos::process;
+use kellos::sync::percpu::{self, cpu_id, online_count};
+use kellos::sync::{Mutex, SpinLock, SpinLockNoIrq};
+use kellos::time::monotonic_ns;
+use kellos::timer::msleep;
+use kellos::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
-    rust_os::vfs::rootfs::init_with_applets(rust_os::programs::PROGRAMS, rust_os::programs::BUSYBOX_APPLETS);
+    kellos::init();
+    kellos::init_memory(boot_info);
+    kellos::vfs::rootfs::init_with_applets(kellos::programs::PROGRAMS, kellos::programs::BUSYBOX_APPLETS);
     process::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn multi() -> bool {
     let ok = online_count() > 1;
@@ -56,7 +56,7 @@ fn on_each_cpu(name: &str, f: impl Fn(usize) + Send + Sync + 'static) {
 fn a_all_cpus_came_up() {
     let n = online_count();
     serial_println!("{} CPUs online", n);
-    let madt = rust_os::acpi::get().and_then(|a| a.madt.as_ref()).map(|m| m.lapics.iter().filter(|l| l.enabled).count()).unwrap_or(1);
+    let madt = kellos::acpi::get().and_then(|a| a.madt.as_ref()).map(|m| m.lapics.iter().filter(|l| l.enabled).count()).unwrap_or(1);
     assert_eq!(n, madt, "MADT lists {} CPUs, {} came up", madt, n);
     // Distinct APIC IDs, each CPU knows its own.
     let ids: Vec<u32> = percpu::online_cpus().map(|c| percpu::cpu(c).apic_id.load(Relaxed)).collect();
@@ -65,9 +65,9 @@ fn a_all_cpus_came_up() {
     let s2 = seen.clone();
     on_each_cpu("smp-whoami", move |c| {
         assert_eq!(cpu_id(), c, "pinned to {} but running on {}", c, cpu_id());
-        assert_eq!(rust_os::lapic::id(), percpu::cpu(c).apic_id.load(Relaxed));
-        assert!(rust_os::smp::same_control_registers(), "cpu {} control registers", c);
-        assert_eq!(rust_os::pat::read_pat(), rust_os::pat::PAT_VALUE, "cpu {} PAT", c);
+        assert_eq!(kellos::lapic::id(), percpu::cpu(c).apic_id.load(Relaxed));
+        assert!(kellos::smp::same_control_registers(), "cpu {} control registers", c);
+        assert_eq!(kellos::pat::read_pat(), kellos::pat::PAT_VALUE, "cpu {} PAT", c);
         s2.lock().push(c);
     });
     let mut v = seen.lock().clone();
@@ -86,7 +86,7 @@ fn b_kernel_threads_run_in_parallel() {
     on_each_cpu("smp-barrier", move |_| {
         ARRIVED.fetch_add(1, SeqCst);
         let end = monotonic_ns() + 5_000_000_000;
-        while ARRIVED.load(SeqCst) < n && monotonic_ns() < end { rust_os::sync::cpu_relax(); }
+        while ARRIVED.load(SeqCst) < n && monotonic_ns() < end { kellos::sync::cpu_relax(); }
         if ARRIVED.load(SeqCst) >= n { OK.fetch_add(1, SeqCst); }
     });
     assert_eq!(OK.load(SeqCst), n, "not every CPU was running at once");
@@ -121,19 +121,19 @@ fn c_locks_under_contention() {
 #[test_case]
 fn d_heap_and_frames_from_every_cpu() {
     // The allocators under concurrent use: allocate, fill, check, free, from all CPUs.
-    let free0 = rust_os::frame::stats().free_frames;
+    let free0 = kellos::frame::stats().free_frames;
     on_each_cpu("smp-alloc", |c| {
         for round in 0..200u64 {
             let mut v: Vec<Vec<u64>> = Vec::new();
             for k in 0..16u64 { v.push(alloc::vec![c as u64 ^ round ^ k; 1 + (k as usize * 37) % 700]); }
             for (k, x) in v.iter().enumerate() { assert!(x.iter().all(|&y| y == c as u64 ^ round ^ k as u64)); }
-            let f: Vec<_> = (0..8).filter_map(|_| rust_os::frame::alloc_frame()).collect();
-            for p in &f { unsafe { *((rust_os::memory::phys_offset() + p.as_u64()) as *mut u64) = c as u64; } }
-            for p in &f { assert_eq!(unsafe { *((rust_os::memory::phys_offset() + p.as_u64()) as *const u64) }, c as u64); }
-            for p in f { rust_os::frame::free_frame(p); }
+            let f: Vec<_> = (0..8).filter_map(|_| kellos::frame::alloc_frame()).collect();
+            for p in &f { unsafe { *((kellos::memory::phys_offset() + p.as_u64()) as *mut u64) = c as u64; } }
+            for p in &f { assert_eq!(unsafe { *((kellos::memory::phys_offset() + p.as_u64()) as *const u64) }, c as u64); }
+            for p in f { kellos::frame::free_frame(p); }
         }
     });
-    assert_eq!(rust_os::frame::stats().free_frames, free0, "frames leaked");
+    assert_eq!(kellos::frame::stats().free_frames, free0, "frames leaked");
 }
 
 #[test_case]
@@ -144,13 +144,13 @@ fn e_tlb_shootdowns_reach_every_cpu() {
     static STOP: AtomicBool = AtomicBool::new(false);
     static ADDR: AtomicU64 = AtomicU64::new(0);
     static READS: AtomicU64 = AtomicU64::new(0);
-    let (sent0, handled0) = (rust_os::tlb::SENT.load(SeqCst), rust_os::tlb::HANDLED.load(SeqCst));
+    let (sent0, handled0) = (kellos::tlb::SENT.load(SeqCst), kellos::tlb::HANDLED.load(SeqCst));
     let n = online_count();
     for _ in 0..20 {
         // Where we are now (we may have moved while sleeping in `stop`): a reader pinned
         // to our own CPU could never run while we spin.
         let me = cpu_id();
-        let p = rust_os::vmm::vmalloc(4 * 4096).expect("vmalloc");
+        let p = kellos::vmm::vmalloc(4 * 4096).expect("vmalloc");
         unsafe { core::ptr::write_bytes(p, 0x5A, 4 * 4096) };
         ADDR.store(p as u64, SeqCst);
         READS.store(0, SeqCst);
@@ -161,15 +161,15 @@ fn e_tlb_shootdowns_reach_every_cpu() {
             let mut x = 0u64;
             unsafe { x += *(a as *const u8) as u64; }
             READS.fetch_add(1, SeqCst);
-            while !STOP.load(SeqCst) { rust_os::sync::cpu_relax(); }
+            while !STOP.load(SeqCst) { kellos::sync::cpu_relax(); }
             x as i32
         })).collect();
-        while READS.load(SeqCst) < (n - 1) as u64 { rust_os::sync::cpu_relax(); }
-        rust_os::vmm::vfree(p);
+        while READS.load(SeqCst) < (n - 1) as u64 { kellos::sync::cpu_relax(); }
+        kellos::vmm::vfree(p);
         STOP.store(true, SeqCst);
         for r in readers { assert_eq!(r.stop(), 0x5A); }
     }
-    let (sent, handled) = (rust_os::tlb::SENT.load(SeqCst) - sent0, rust_os::tlb::HANDLED.load(SeqCst) - handled0);
+    let (sent, handled) = (kellos::tlb::SENT.load(SeqCst) - sent0, kellos::tlb::HANDLED.load(SeqCst) - handled0);
     serial_println!("shootdowns sent {}, handled {}", sent, handled);
     assert!(sent >= 20, "vfree sent only {} shootdowns", sent);
     assert!(handled >= 20 * (n as u64 - 1), "only {} remote flushes for {} shootdowns", handled, sent);
@@ -186,7 +186,7 @@ fn f_idle_cpu_wakes_for_new_work() {
         let t0 = monotonic_ns();
         STARTED.store(0, SeqCst);
         let t = kthread::spawn_on(c, "smp-wake", || { STARTED.store(monotonic_ns(), SeqCst); 0 });
-        while STARTED.load(SeqCst) == 0 && monotonic_ns() - t0 < 2_000_000_000 { rust_os::sync::cpu_relax(); }
+        while STARTED.load(SeqCst) == 0 && monotonic_ns() - t0 < 2_000_000_000 { kellos::sync::cpu_relax(); }
         let lat = STARTED.load(SeqCst).saturating_sub(t0);
         t.stop();
         assert!(lat > 0 && lat < 100_000_000, "cpu {} took {} us to start a task", c, lat / 1000);
@@ -237,8 +237,8 @@ fn h_user_processes_spread_and_die_on_kill() {
 fn i_proc_shows_every_cpu() {
     let n = online_count();
     let read = |p: &str| {
-        let root = rust_os::vfs::current_root();
-        let f = rust_os::vfs::namei::open(&root, &root, p, 0, 0).expect(p);
+        let root = kellos::vfs::current_root();
+        let f = kellos::vfs::namei::open(&root, &root, p, 0, 0).expect(p);
         let mut v = alloc::vec![0u8; 16384];
         let k = f.pread(&mut v, 0).unwrap();
         v.truncate(k);

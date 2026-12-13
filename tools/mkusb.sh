@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Build a bootable USB image for real hardware:
 #
-#   target/usb/rust-os-usb.img   GPT disk: a FAT EFI system partition holding
+#   target/usb/kellos-usb.img   GPT disk: a FAT EFI system partition holding
 #                                \EFI\BOOT\BOOTX64.EFI (bootloader 0.11), the kernel and
 #                                the ramdisk (a copy of disk.img: /disk on the machine),
-#                                and a 16 MiB RUSTOS-LOG partition the kernel writes its
+#                                and a 16 MiB KELLOS-LOG partition the kernel writes its
 #                                log to (the last 8 boots; src/logdisk.rs). Read it back
 #                                on Linux with: sudo tools/usblog.py
 #
 #   tools/mkusb.sh [--netconsole IP:PORT] [--release]
 #
-# With RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o in the environment the kernel has
+# With KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o in the environment the kernel has
 # the NVIDIA driver, and the ramdisk gets its GSP firmware under /lib/firmware.
 #
 # --netconsole writes /etc/netconsole.conf into the ramdisk copy (disk.img itself is
@@ -19,7 +19,7 @@
 #
 # This script only writes image files. To put the image on a stick, find the stick's
 # device with `lsblk` and run tools/flashusb.sh, which keeps (or makes) the stick's
-# RUSTOS-DATA partition, the persistent /root:
+# KELLOS-DATA partition, the persistent /root:
 #   sudo tools/flashusb.sh /dev/sdX
 # (A plain dd of the image works too, but drops the data partition from the table.)
 set -euo pipefail
@@ -40,7 +40,7 @@ if [ -n "$netconsole" ] && ! [[ "$netconsole" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+
 fi
 
 cargo build "${cargo_flags[@]}"   # also (re)creates disk.img if it's missing (build.rs)
-kernel="$ROOT/target/x86_64-rust_os/$profile/rust-os"
+kernel="$ROOT/target/x86_64-kellos/$profile/kellos"
 out="$ROOT/target/usb"
 mkdir -p "$out"
 
@@ -59,10 +59,10 @@ if [ -n "$netconsole" ]; then
   echo "netconsole: $netconsole (in /etc/netconsole.conf on the ramdisk)"
 fi
 
-# NVIDIA's GSP firmware, for a kernel built with RUSTOS_NVIDIA: rm_init_adapter asks for
+# NVIDIA's GSP firmware, for a kernel built with KELLOS_NVIDIA: rm_init_adapter asks for
 # nvidia/<version>/gsp_*.bin, looked up in /lib/firmware then /disk/lib/firmware (this
 # ramdisk). Copied from target/nvidia (tools/build-nvidia.sh).
-if [ -n "${RUSTOS_NVIDIA:-}" ]; then
+if [ -n "${KELLOS_NVIDIA:-}" ]; then
   ver="$(cat "$ROOT/target/nvidia/VERSION")"
   fwdir="/lib/firmware/nvidia/$ver"
   # One level at a time, each only if missing: debugfs mkdir needs the parent, and
@@ -92,12 +92,12 @@ if [ -n "${RUSTOS_NVIDIA:-}" ]; then
   echo "firmware: ${fws[*]##*/} in /disk$fwdir on the ramdisk"
 
   # NVIDIA's own nvidia-smi + NVML (glibc programs), when the matching .debs are found
-  # (tools/install-nvidia-smi.sh). Run it with RUSTOS_STRACE=1 to log its syscalls.
+  # (tools/install-nvidia-smi.sh). Run it with KELLOS_STRACE=1 to log its syscalls.
   if NVIDIA_DEB_DIR="${NVIDIA_DEB_DIR:-}" bash -c 'd=${NVIDIA_DEB_DIR:-$(ls -d /var/cuda-repo-*-local 2>/dev/null | head -1)}; [ -f "$d/libnvidia-ml1_'"$ver"'-1_amd64.deb" ]'; then
     bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img"
     bash "$ROOT/tools/install-nvidia-smi.sh" "$out/ramdisk.img"
     # libcuda + user/cuda/cudatest (needs nvcc), for a kernel with nvidia-uvm.
-    if [ -n "${RUSTOS_NVIDIA_UVM:-}" ]; then
+    if [ -n "${KELLOS_NVIDIA_UVM:-}" ]; then
       bash "$ROOT/tools/install-cuda.sh" "$out/ramdisk.img" || echo "mkusb: no CUDA on the ramdisk (see above)"
     fi
     # NVIDIA's Vulkan driver + loader, vulkaninfo, vkcube, vkdisplay (tools/install-vulkan.sh).
@@ -111,20 +111,20 @@ fi
 ib="$ROOT/target/image-builder/release/image-builder"
 ( cd / && cargo +nightly build -q --release --manifest-path "$ROOT/tools/image-builder/Cargo.toml" \
     --target-dir "$ROOT/target/image-builder" )
-"$ib" "$kernel" --uefi "$out/rust-os-usb.img" --ramdisk "$out/ramdisk.img"
+"$ib" "$kernel" --uefi "$out/kellos-usb.img" --ramdisk "$out/ramdisk.img"
 rm -f "$out/netconsole.conf"
 
 # The log partition: grow the image, move the backup GPT to the new end, append it.
-# Type 20F8B975-... is ours (block::GUID_RUSTOS_LOG); the kernel writes nothing else.
-img="$out/rust-os-usb.img"
+# Type 20F8B975-... is ours (block::GUID_KELLOS_LOG); the kernel writes nothing else.
+img="$out/kellos-usb.img"
 truncate -s +17M "$img"
 sfdisk -q --relocate gpt-bak-std "$img"
-echo 'size=16MiB, type=20F8B975-F1C5-438A-8C6F-F1ED4FC691A0, name="RUSTOS-LOG"' | sfdisk -q --append "$img"
+echo 'size=16MiB, type=20F8B975-F1C5-438A-8C6F-F1ED4FC691A0, name="KELLOS-LOG"' | sfdisk -q --append "$img"
 echo
-echo "USB image: $out/rust-os-usb.img ($(du -h --apparent-size "$out/rust-os-usb.img" | cut -f1))"
-sfdisk -l "$out/rust-os-usb.img" 2>/dev/null | sed -n '/^Device/,$p'
+echo "USB image: $out/kellos-usb.img ($(du -h --apparent-size "$out/kellos-usb.img" | cut -f1))"
+sfdisk -l "$out/kellos-usb.img" 2>/dev/null | sed -n '/^Device/,$p'
 echo
 echo "Write it to a stick (check the device with lsblk first), keeping its /root data partition:"
 echo "  sudo tools/flashusb.sh /dev/sdX"
-echo "After booting rust-os from it, plug it back in here and read the log with:"
+echo "After booting kellos from it, plug it back in here and read the log with:"
 echo "  sudo tools/usblog.py            (newest boot; --list, --all, --boot N)"

@@ -1,4 +1,4 @@
-/* Tiny freestanding "libc" for rust-os user programs.
+/* Tiny freestanding "libc" for kellos user programs.
  * Uses raw Linux x86_64 system calls, so binaries built with it also run on Linux. */
 #pragma once
 typedef unsigned long size_t;

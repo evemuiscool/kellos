@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: system memory, DMA mapping, firmware.
+/* kellos glue for NVIDIA's resource manager: system memory, DMA mapping, firmware.
  *
  * System memory (Linux's nv_alloc_pages, nv-vm.c): RM asks for `page_count` 4 KiB
  * pages, either physically contiguous or in chunks of `page_size`, with a cache type,

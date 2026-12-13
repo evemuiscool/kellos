@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -13,22 +13,22 @@ use alloc::sync::Arc;
 use alloc::vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rust_os::block::{self, BlockDevice, BlockDriver, DiskKind};
-use rust_os::drivers::block::ahci;
-use rust_os::{entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
+use kellos::block::{self, BlockDevice, BlockDriver, DiskKind};
+use kellos::drivers::block::ahci;
+use kellos::{entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     block::probe();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn disk(name: &str) -> Arc<BlockDevice> {
     block::devices().into_iter().find(|d| d.name() == name).unwrap_or_else(|| panic!("no {}", name))
@@ -52,7 +52,7 @@ fn finds_both_disks_with_identify() {
 
 #[test_case]
 fn ext2_mounts_from_ahci() {
-    let desc = rust_os::ext2::init().expect("test disk did not mount");
+    let desc = kellos::ext2::init().expect("test disk did not mount");
     assert!(desc.contains("on ahci0p1 (EmulatedDisk)"), "{}", desc);
 }
 
@@ -124,7 +124,7 @@ impl BlockDriver for Probe {
 
 #[test_case]
 fn read_only_devices_refuse_writes_in_the_block_layer() {
-    use rust_os::block::SIMULATE_BARE_METAL;
+    use kellos::block::SIMULATE_BARE_METAL;
     // Under QEMU (a hypervisor) real-disk drivers may write; on bare metal only with
     // the `real-disk-writes` feature.
     assert!(block::under_hypervisor());
@@ -148,8 +148,8 @@ fn read_only_devices_refuse_writes_in_the_block_layer() {
     assert_eq!(ram.writes.load(Ordering::Relaxed), 1);
     let part = Arc::new(Probe { kind: DiskKind::Partition, writes: AtomicU64::new(0) });
     assert!(BlockDevice::new(part.clone(), true).write(0, &[0u8; 512]).is_err());
-    // The test disk would not be mounted on bare metal (not a RAM disk or RUSTOS partition).
-    assert_eq!(rust_os::ext2::mount_source(&disk("ahci0p1")), None);
+    // The test disk would not be mounted on bare metal (not a RAM disk or KELLOS partition).
+    assert_eq!(kellos::ext2::mount_source(&disk("ahci0p1")), None);
     SIMULATE_BARE_METAL.store(false, Ordering::Relaxed);
-    assert_eq!(rust_os::ext2::mount_source(&disk("ahci0p1")), Some(rust_os::ext2::MountSource::EmulatedDisk));
+    assert_eq!(kellos::ext2::mount_source(&disk("ahci0p1")), Some(kellos::ext2::MountSource::EmulatedDisk));
 }

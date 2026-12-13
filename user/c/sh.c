@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
                 long r;
                 if (has_char(a[0], '/')) r = execve(a[0], a, environ);
                 else {
-                    /* rust-os's own programs first, then BusyBox's */
+                    /* kellos's own programs first, then BusyBox's */
                     strcpy(path, "/usr/bin/"); strcat(path, a[0]);
                     r = execve(path, a, environ);
                     if (r == -ENOENT) { strcpy(path, "/bin/"); strcat(path, a[0]); r = execve(path, a, environ); }

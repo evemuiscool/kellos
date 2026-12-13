@@ -1,6 +1,6 @@
 /* Integer limits for x86_64 (GCC's own limits.h wants a libc one behind it). */
-#ifndef RUSTOS_LIMITS_H
-#define RUSTOS_LIMITS_H
+#ifndef KELLOS_LIMITS_H
+#define KELLOS_LIMITS_H
 
 #define CHAR_BIT 8
 #define SCHAR_MIN (-128)

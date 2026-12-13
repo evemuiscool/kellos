@@ -7,28 +7,28 @@
 extern crate alloc;
 
 use core::panic::PanicInfo;
-use rust_os::{exit_qemu, serial_print, serial_println, QemuExitCode};
+use kellos::{exit_qemu, serial_print, serial_println, QemuExitCode};
 
 extern "C" {
     fn kc_test_smash(n: i32) -> i32;
 }
 
-rust_os::entry_point!(main, config = &rust_os::BOOTLOADER_CONFIG);
+kellos::entry_point!(main, config = &kellos::BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static mut rust_os::BootInfo) -> ! {
+fn main(boot_info: &'static mut kellos::BootInfo) -> ! {
     serial_print!("kernel_c_canary::overrun_is_caught...\t");
-    rust_os::init();
-    rust_os::init_memory(boot_info);
-    // Initcalls may start kernel threads (NVIDIA's queues, with RUSTOS_NVIDIA).
-    rust_os::process::init();
-    rust_os::kc::init(); // randomises the canary
+    kellos::init();
+    kellos::init_memory(boot_info);
+    // Initcalls may start kernel threads (NVIDIA's queues, with KELLOS_NVIDIA).
+    kellos::process::init();
+    kellos::kc::init(); // randomises the canary
     // In bounds: returns normally.
     assert_eq!(unsafe { kc_test_smash(16) }, b'A' as i32);
     // 64 bytes into a 16-byte array: over the canary (and the return address).
     unsafe { kc_test_smash(64) };
     serial_println!("[failed]: returned from a smashed frame");
     exit_qemu(QemuExitCode::Failed);
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
@@ -41,5 +41,5 @@ fn panic(info: &PanicInfo) -> ! {
         serial_println!("[failed]: unexpected panic: {}", info);
         exit_qemu(QemuExitCode::Failed);
     }
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }

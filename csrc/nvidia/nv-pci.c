@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: finding GPUs on PCI.
+/* kellos glue for NVIDIA's resource manager: finding GPUs on PCI.
  *
  * Linux's nv_pci_probe (kernel-open/nvidia/nv-pci.c), in the same order, minus what
  * this kernel has no use for: SR-IOV virtual functions, Tegra and self-hosted
@@ -16,7 +16,7 @@
  * lookup, the DMA address width, and the boot console's location.
  *
  * Everything this prints goes to the kernel log (on bare metal: the USB stick's
- * RUSTOS-LOG partition), since nothing else can be seen once RM owns the display. */
+ * KELLOS-LOG partition), since nothing else can be seen once RM owns the display. */
 #include "nv-glue.h"
 
 #define NV_PCIE_CFG_MAX_OFFSET 0x1000

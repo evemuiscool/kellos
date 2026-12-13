@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -13,24 +13,24 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{kc, programs, serial_println, tty, vfs};
+use kellos::process::{self, exited};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{kc, programs, serial_println, tty, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     process::init();
     kc::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 extern "C" {
     fn kc_test_printf() -> i32;
@@ -64,10 +64,10 @@ fn c_atomics() { ok("atomic", unsafe { kc_test_atomic() }); }
 
 #[test_case]
 fn c_memory_allocators() {
-    let frames = rust_os::frame::free_frames();
+    let frames = kellos::frame::free_frames();
     ok("alloc", unsafe { kc_test_alloc() });
     // Pages and vmalloc space were all given back (the heap may keep what it grew).
-    let after = rust_os::frame::free_frames();
+    let after = kellos::frame::free_frames();
     assert!(after + 64 >= frames, "C allocation test leaked {} frames", frames - after);
 }
 
@@ -112,11 +112,11 @@ fn edu_from_user_space() {
 
 #[test_case]
 fn edu_remove_and_probe_again() {
-    let frames = rust_os::frame::free_frames();
+    let frames = kellos::frame::free_frames();
     unsafe { edu_rebind() };
     assert!(edu_bound(), "edu did not bind again");
     // The vectors, DMA buffer and mapping were freed and taken again: no growth.
-    assert!(rust_os::frame::free_frames() + 16 >= frames);
+    assert!(kellos::frame::free_frames() + 16 >= frames);
     let (st, out) = run(&["/usr/bin/edutest"]);
     assert_eq!(st, exited(0), "edutest after rebind:\n{}", out);
 }

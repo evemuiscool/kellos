@@ -2,27 +2,27 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::{acpi, memory};
+use kellos::{acpi, memory};
 use x86_64::PhysAddr;
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn checksum_fix(b: &mut [u8], at: usize) {
     b[at] = 0;
@@ -70,7 +70,7 @@ fn acpi_v2_rsdp_and_xsdt() {
     {
         let r = &mut buf[0..36];
         r[0..8].copy_from_slice(b"RSD PTR ");
-        r[9..15].copy_from_slice(b"RUSTOS");
+        r[9..15].copy_from_slice(b"KELLOS");
         r[15] = 2;
         r[20..24].copy_from_slice(&36u32.to_le_bytes());
         r[24..32].copy_from_slice(&(base + 64).to_le_bytes());
@@ -93,12 +93,12 @@ fn acpi_v2_rsdp_and_xsdt() {
 // ---------- local APIC + I/O APIC ----------
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use rust_os::interrupts::{self, IrqSource};
-use rust_os::{ioapic, lapic};
+use kellos::interrupts::{self, IrqSource};
+use kellos::{ioapic, lapic};
 
 fn wait_ticks(n: u64) {
-    let t = rust_os::task::timer::ticks();
-    while rust_os::task::timer::ticks() < t + n { x86_64::instructions::hlt(); }
+    let t = kellos::task::timer::ticks();
+    while kellos::task::timer::ticks() < t + n { x86_64::instructions::hlt(); }
 }
 
 #[test_case]
@@ -108,7 +108,7 @@ fn apic_replaced_the_pic() {
     // The LAPIC timer drives the clock event: one-shot (or TSC-deadline) once the TSC
     // is calibrated, with the 100 Hz tick emulated on top.
     assert!(lapic::timer_enabled());
-    assert!(!lapic::timer_is_periodic(), "clock event should be one-shot, is {}", rust_os::timer::mode_name());
+    assert!(!lapic::timer_is_periodic(), "clock event should be one-shot, is {}", kellos::timer::mode_name());
     assert_eq!(interrupts::pic_masks(), [0xFF, 0xFF], "8259 must be fully masked");
     // Keyboard (ISA IRQ 1) is routed through the I/O APIC, edge/active-high.
     let (gsi, level, low) = ioapic::resolve(IrqSource::Isa(1));
@@ -128,7 +128,7 @@ fn lapic_timer_ticks_at_100hz() {
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     wait_ticks(20);
     let t1 = unsafe { core::arch::x86_64::_rdtsc() };
-    let ms = (t1 - t0) * 1000 / rust_os::time::tsc_hz();
+    let ms = (t1 - t0) * 1000 / kellos::time::tsc_hz();
     assert!((150..=260).contains(&ms), "20 ticks took {} ms", ms);
     assert!(timer_irqs() >= c0 + 21, "ticks not coming from the LAPIC timer");
     // QEMU's LAPIC timer runs at 1 GHz / 16.

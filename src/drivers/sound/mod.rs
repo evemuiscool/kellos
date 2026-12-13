@@ -6,7 +6,7 @@
 //! - /dev/dsp, /dev/mixer (oss.rs): OSS, for `cat file.raw > /dev/dsp` and old programs
 //! - /proc/asound/{cards,pcm,version}
 //!
-//! The card's driver name ("RustOS-HDA") has no alsa-lib card file, so alsa-lib's
+//! The card's driver name ("Kellos-HDA") has no alsa-lib card file, so alsa-lib's
 //! "default" device is plughw (format/rate conversion in alsa-lib, no dmix).
 //! One playback stream per card; ALSA and OSS take turns (EBUSY while it is open).
 pub mod ctl;
@@ -72,7 +72,7 @@ pub fn init() -> String {
             let card = Arc::new(Card {
                 index,
                 id,
-                driver: "RustOS-HDA",
+                driver: "Kellos-HDA",
                 longname: format!("{} at {:#x} {}", name, d.bar_address(0).unwrap_or(0), irq),
                 name,
                 mixername: h.codec_name.clone(),
@@ -123,4 +123,4 @@ pub fn proc_pcm() -> Vec<u8> {
 }
 
 /// /proc/asound/version
-pub fn proc_version() -> Vec<u8> { b"Advanced Linux Sound Architecture Driver Version k6.12.0 (rust-os).\n".to_vec() }
+pub fn proc_version() -> Vec<u8> { b"Advanced Linux Sound Architecture Driver Version k6.12.0 (kellos).\n".to_vec() }

@@ -1,7 +1,7 @@
 /* String and memory functions for kernel C code. mem* come from Rust's
  * compiler_builtins (the kernel's own), the rest from csrc/lib/string.c. */
-#ifndef RUSTOS_STRING_H
-#define RUSTOS_STRING_H
+#ifndef KELLOS_STRING_H
+#define KELLOS_STRING_H
 
 #include <stddef.h>
 

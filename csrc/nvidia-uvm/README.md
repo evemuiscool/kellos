@@ -1,9 +1,9 @@
 # nvidia-uvm
 
 NVIDIA's Unified Memory driver (`kernel-open/nvidia-uvm`, the module CUDA needs) built
-into the kernel with `RUSTOS_NVIDIA_UVM=1` (on top of `RUSTOS_NVIDIA=...`):
+into the kernel with `KELLOS_NVIDIA_UVM=1` (on top of `KELLOS_NVIDIA=...`):
 
-    RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o RUSTOS_NVIDIA_UVM=1 cargo build
+    KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o KELLOS_NVIDIA_UVM=1 cargo build
 
 Unlike RM (`nv-kernel.o`) there is no prebuilt core: all of UVM is Linux kernel code,
 about 110 files. `build.rs` compiles them unchanged, from the list in NVIDIA's
@@ -12,7 +12,7 @@ Linux API made for them:
 
 | file | provides |
 |---|---|
-| `include/uvm-os.h` | the Linux kernel API as UVM uses it, on top of our kernel C API (`csrc/include/rustos`). Every `<linux/*.h>`/`<asm/*.h>` UVM includes is a one-line header including it |
+| `include/uvm-os.h` | the Linux kernel API as UVM uses it, on top of our kernel C API (`csrc/include/kellos`). Every `<linux/*.h>`/`<asm/*.h>` UVM includes is a one-line header including it |
 | `include/conftest/*.h` | the conftest answers (what Linux 6.x has) |
 | `include/nv-linux.h` | the part of NVIDIA's `nv-linux.h` UVM uses |
 | `uvm-os.c` | the out-of-line rest: bitmaps, rbtree, radix tree (an rbtree), sort, the procfs tree (in memory only), `seq_file`, character-device regions (`alloc_chrdev_region`/`cdev_add` onto `register_chrdev`, with Linux's `file_operations` signatures), `kthread_create_on_node` |
@@ -45,7 +45,7 @@ With a GPU (bare metal), two programs go further:
   only checks it fails cleanly without a GPU.
 - `user/cuda/cudatest.cu` (NVIDIA's libcuda; `tools/install-cuda.sh` builds it with
   nvcc, SASS for sm_75, and installs both; `tools/mkusb.sh` does when
-  `RUSTOS_NVIDIA_UVM` is set): device query, `cudaMalloc` + a kernel, then managed
+  `KELLOS_NVIDIA_UVM` is set): device query, `cudaMalloc` + a kernel, then managed
   memory touched by a GPU kernel: the GPU faults it over (replayable faults, UVM's
   bottom half). In QEMU, libcuda loads and runs `cuInit` until RM's Confidential
   Computing capabilities query, which RM refuses while no GPU is lockable

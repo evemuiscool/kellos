@@ -1,4 +1,4 @@
-/* POSIX threads on rust-os: built with musl (tools/build-dynamic.sh -> /usr/bin/threadtest,
+/* POSIX threads on kellos: built with musl (tools/build-dynamic.sh -> /usr/bin/threadtest,
  * which creates threads with clone) and with glibc (tools/install-glibc.sh ->
  * /disk/bin/gthreads, which uses clone3). `threadtest NAME` runs one case and prints
  * "ok NAME" or "FAIL NAME: why"; `threadtest all` runs the ones that end normally. */

@@ -1,4 +1,4 @@
-# rust-os
+# Kellos
 
 OS coded in Rust with Linux-compatible syscalls and userland.
 
@@ -148,9 +148,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Python `ctypes`, `ssl` ❌
 - pip ❌
 - Persistent bash history ✅
-- GUI: own compositor and toolkit ([rust-os-gui](https://github.com/evemuiscool/rust-os-gui)) ✅
+- GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
-- Firefox (Debian's, via Wayland: rust-os-gui's wlbridge) in QEMU ✅, on bare metal ✅
+- Firefox (Debian's, via Wayland: kellos-gui's wlbridge) in QEMU ✅, on bare metal ✅
 - Firefox sound (cubeb → ALSA) in QEMU ✅, on bare metal ❌
 - Wayland / X11 ❌
 
@@ -173,19 +173,19 @@ tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into t
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
 ./run-headless.sh           # boot without a window, save screen.png + serial.log
-tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/rust-os-usb.img
+tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/kellos-usb.img
 ```
 
 `tools/mkusb.sh` builds a GPT disk image with an EFI system partition holding the
 bootloader, the kernel and a ramdisk (a copy of `disk.img`, 256 MiB) that becomes `/disk`
-on the machine, and a 16 MiB `RUSTOS-LOG` partition for the kernel log. It only writes image files; copying it to a stick is up to you (this
+on the machine, and a 16 MiB `KELLOS-LOG` partition for the kernel log. It only writes image files; copying it to a stick is up to you (this
 erases the stick, check the device name with `lsblk` first):
 
 ```sh
-sudo dd if=target/usb/rust-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
+sudo dd if=target/usb/kellos-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
-The kernel writes its log to the stick's `RUSTOS-LOG` partition as it boots (every second,
+The kernel writes its log to the stick's `KELLOS-LOG` partition as it boots (every second,
 and at a panic), one slot per boot, keeping the last 8. Plug the stick back into Linux and:
 
 ```sh
@@ -199,19 +199,19 @@ type GUID `20F8B975-F1C5-438A-8C6F-F1ED4FC691A0`.
 On real hardware the machine's own disks are only ever read: writes to AHCI/ATA/NVMe
 disks are refused in the block layer unless the kernel is built with
 `cargo build --features real-disk-writes`, and `/disk` is only mounted from the ramdisk or
-a GPT partition named exactly `RUSTOS` (read-only, like its disk). The machine's other
+a GPT partition named exactly `KELLOS` (read-only, like its disk). The machine's other
 Linux partitions can be looked at by hand, read-only: `mount -t ext4 /dev/nvme0n1-part2 /mnt`
 (an unclean journal is replayed in memory only), and FAT ones too: `mount -t vfat -o ro /dev/sdb1 /mnt`. Test-boot the image in
-QEMU as a USB stick: `RUSTOS_DISK=none RUSTOS_USB=1 RUSTOS_QEMU_EXTRA="-drive if=none,id=stick,format=raw,snapshot=on,file=target/usb/rust-os-usb.img -device usb-storage,bus=xhci.0,drive=stick" cargo run`.
+QEMU as a USB stick: `KELLOS_DISK=none KELLOS_USB=1 KELLOS_QEMU_EXTRA="-drive if=none,id=stick,format=raw,snapshot=on,file=target/usb/kellos-usb.img -device usb-storage,bus=xhci.0,drive=stick" cargo run`.
 
 Environment switches for `cargo run` / `cargo test` / `run-headless.sh` (see `tools/runner.sh`):
-`RUSTOS_BOOT=bios` (SeaBIOS instead of OVMF), `RUSTOS_MACHINE=pc` (i440fx with PIIX IDE
-instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RUSTOS_MEM` (RAM, default 1G), `RUSTOS_DISPLAY`, `RUSTOS_SERIAL`, `RUSTOS_QEMU_EXTRA`, `RUSTOS_TEST_TIMEOUT`,
-`RUSTOS_RAMDISK=file` (bootloader ramdisk), `RUSTOS_DISK=file|none`, `RUSTOS_SNAPSHOT=1`,
-`RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard and mouse).
-Build-time: `RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
+`KELLOS_BOOT=bios` (SeaBIOS instead of OVMF), `KELLOS_MACHINE=pc` (i440fx with PIIX IDE
+instead of q35), `KELLOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `KELLOS_MEM` (RAM, default 1G), `KELLOS_DISPLAY`, `KELLOS_SERIAL`, `KELLOS_QEMU_EXTRA`, `KELLOS_TEST_TIMEOUT`,
+`KELLOS_RAMDISK=file` (bootloader ramdisk), `KELLOS_DISK=file|none`, `KELLOS_SNAPSHOT=1`,
+`KELLOS_NIC=e1000|igb|none`, `KELLOS_USB=1` (xHCI + USB keyboard and mouse).
+Build-time: `KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
 and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts and answers `/dev/nvidiactl` ioctls).
-`RUSTOS_IOMMU=on|pt|off`: AMD IOMMU translating (default), passing every device through, or left off.
+`KELLOS_IOMMU=on|pt|off`: AMD IOMMU translating (default), passing every device through, or left off.
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),

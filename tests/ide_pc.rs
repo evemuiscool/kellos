@@ -3,26 +3,26 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use core::panic::PanicInfo;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{frame, serial_println, vmm};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{frame, serial_println, vmm};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// A vmalloc buffer whose pages are physically scattered.
 fn scattered_vmalloc(pages: usize) -> *mut u8 {
@@ -35,7 +35,7 @@ fn scattered_vmalloc(pages: usize) -> *mut u8 {
 
 #[test_case]
 fn ide_dma_matches_pio() {
-    use rust_os::drivers::block::ata::{self, Ata};
+    use kellos::drivers::block::ata::{self, Ata};
     let dma_disk = Ata::primary_slave().expect("no IDE disk");
     assert!(dma_disk.dma_enabled(), "PIIX bus-master DMA not found");
     let mut pio_disk = Ata::primary_slave().unwrap();
@@ -70,7 +70,7 @@ fn ide_dma_matches_pio() {
     let t = |d: &Ata, b: &mut [u8]| {
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         d.read(0, b).unwrap();
-        (unsafe { core::arch::x86_64::_rdtsc() } - t0) / rust_os::time::tsc_mhz().max(1)
+        (unsafe { core::arch::x86_64::_rdtsc() } - t0) / kellos::time::tsc_mhz().max(1)
     };
     let (td, tp) = (t(&dma_disk, &mut big), t(&pio_disk, &mut big));
     serial_println!("[dma] 4 MiB disk read: DMA {} us, PIO {} us", td, tp);
@@ -78,7 +78,7 @@ fn ide_dma_matches_pio() {
 
 #[test_case]
 fn ide_dma_into_odd_buffers_falls_back_to_pio() {
-    use rust_os::drivers::block::ata::Ata;
+    use kellos::drivers::block::ata::Ata;
     let d = Ata::primary_slave().unwrap();
     let mut pio = Ata::primary_slave().unwrap();
     pio.disable_dma();
@@ -91,6 +91,6 @@ fn ide_dma_into_odd_buffers_falls_back_to_pio() {
 
 #[test_case]
 fn ext2_mounts_from_ide_on_i440fx() {
-    let desc = rust_os::ext2::init().expect("test disk did not mount");
+    let desc = kellos::ext2::init().expect("test disk did not mount");
     assert!(desc.contains("on ata0s"), "{}", desc);
 }

@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -11,31 +11,31 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use rust_os::sync::Completion;
-use rust_os::tasklet::Tasklet;
-use rust_os::time::monotonic_ns;
-use rust_os::timer::msleep;
-use rust_os::workqueue::{self, DelayedWork, Work};
-use rust_os::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
+use kellos::sync::Completion;
+use kellos::tasklet::Tasklet;
+use kellos::time::monotonic_ns;
+use kellos::timer::msleep;
+use kellos::workqueue::{self, DelayedWork, Work};
+use kellos::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 static EARLY_RAN: AtomicBool = AtomicBool::new(false);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     // Queued before the scheduler and the workers exist: must run once they start.
     let early = Work::new("early", || EARLY_RAN.store(true, SeqCst));
     assert!(early.queue());
     core::mem::forget(early);
-    rust_os::process::init();
+    kellos::process::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 #[test_case]
 fn work_queued_before_workers_start_runs() {
@@ -77,7 +77,7 @@ fn never_runs_concurrently_with_itself() {
         i2.fetch_sub(1, SeqCst);
         r2.fetch_add(1, SeqCst);
     });
-    for _ in 0..60 { w.queue(); rust_os::time::udelay(700); if runs.load(SeqCst) % 3 == 0 { msleep(1); } }
+    for _ in 0..60 { w.queue(); kellos::time::udelay(700); if runs.load(SeqCst) % 3 == 0 { msleep(1); } }
     workqueue::flush_workqueue();
     assert_eq!(worst.load(SeqCst), 1, "work item ran concurrently with itself");
     assert!(runs.load(SeqCst) >= 2);
@@ -162,7 +162,7 @@ fn tasklets_coalesce_and_run_from_any_context() {
     msleep(5);
     assert_eq!(T_COUNT.load(SeqCst), before + 1);
     // From a timer callback (softirq context).
-    let t = rust_os::timer::Timer::new("tasklet-from-timer", || TASKLET.schedule());
+    let t = kellos::timer::Timer::new("tasklet-from-timer", || TASKLET.schedule());
     t.add_timer(monotonic_ns() + 1_000_000);
     msleep(10);
     assert_eq!(T_COUNT.load(SeqCst), before + 2);
@@ -176,7 +176,7 @@ static STORM: Tasklet = Tasklet::new("storm", || {
 
 #[test_case]
 fn softirq_flood_goes_to_ksoftirqd() {
-    let k0 = rust_os::tasklet::KSOFTIRQD_RUNS.load(SeqCst);
+    let k0 = kellos::tasklet::KSOFTIRQD_RUNS.load(SeqCst);
     STORM_LEFT.store(500, SeqCst);
     STORM.schedule();
     // While the flood is handed off, tasks still get to run: this sleep returns.
@@ -185,7 +185,7 @@ fn softirq_flood_goes_to_ksoftirqd() {
     let waited = monotonic_ns() - t0;
     msleep(50);
     assert_eq!(STORM_LEFT.load(SeqCst), 0, "storm did not finish");
-    let k = rust_os::tasklet::KSOFTIRQD_RUNS.load(SeqCst) - k0;
+    let k = kellos::tasklet::KSOFTIRQD_RUNS.load(SeqCst) - k0;
     serial_println!("[workqueue] 500 self-rescheduling tasklet runs: {} handed to ksoftirqd, msleep(5) took {} us", k, waited / 1000);
     assert!(k > 0, "ksoftirqd never ran");
 }

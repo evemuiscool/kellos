@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a static BusyBox against musl for rust-os.
+# Build a static BusyBox against musl for kellos.
 #   tools/build-busybox.sh      -> user/prebuilt/busybox
 # Downloads musl and BusyBox sources into third_party/ (gitignored) on first run.
 set -euo pipefail

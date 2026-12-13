@@ -3,33 +3,33 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, signaled, exited};
-use rust_os::task::timer::uptime_ms;
-use rust_os::{vfs, programs, tty};
+use kellos::process::{self, signaled, exited};
+use kellos::task::timer::uptime_ms;
+use kellos::{vfs, programs, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn start_capture(stdin: &str) {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -80,9 +80,9 @@ fn kernel_memory_access_is_sigsegv() {
 
 #[test_case]
 fn read_from_stdin() {
-    let (st, out) = run("/usr/bin/rev", &["rev"], "hello\nrust-os\nquit\n");
+    let (st, out) = run("/usr/bin/rev", &["rev"], "hello\nkellos\nquit\n");
     assert_eq!(st, exited(0));
-    assert!(out.contains("olleh") && out.contains("so-tsur"), "{}", out);
+    assert!(out.contains("olleh") && out.contains("sollek"), "{}", out);
 }
 
 #[test_case]
@@ -161,7 +161,7 @@ exit
     let nprogs = 2; // two files listed
     for want in [String::from("sepip olleh\n"), alloc::format!("{}\n", nprogs),
                  String::from("      1       3      14\n"), String::from("y\ny\n/ $"),
-                 String::from("!so-tsur ot emocleW")] {
+                 String::from("!solleK ot emocleW")] {
         assert!(out.contains(want.as_str()), "missing {:?} in:\n{}", want, out);
     }
     // `yes` was killed by SIGPIPE when `head` exited: nothing left running.
@@ -187,12 +187,12 @@ fn credentials_and_kill_permissions() {
 #[test_case]
 fn pipe_eof_and_epipe() {
     // Directly through the syscall layer's building blocks.
-    use rust_os::pipe;
+    use kellos::pipe;
     let p = pipe::new();
     assert_eq!(pipe::write(&p, b"abc", false), Ok(3));
     let mut b = [0u8; 8];
     assert_eq!(pipe::read(&p, &mut b, false), Ok(3));
-    assert_eq!(pipe::read(&p, &mut b, true), Err(rust_os::syscall::errno::EAGAIN));
+    assert_eq!(pipe::read(&p, &mut b, true), Err(kellos::syscall::errno::EAGAIN));
     pipe::close_end(&p, true);
     assert_eq!(pipe::read(&p, &mut b, false), Ok(0), "no writers: EOF");
 }
@@ -207,7 +207,7 @@ fn exec_rejects_non_elf() {
 fn no_memory_leaks() {
     run("/usr/bin/memtest", &["memtest"], "");
     let frames = process::frames_in_use();
-    let heap = rust_os::allocator::heap_free_bytes();
+    let heap = kellos::allocator::heap_free_bytes();
     for _ in 0..10 {
         assert_eq!(run("/usr/bin/memtest", &["memtest"], "").0, exited(0));
         assert_eq!(run("/usr/bin/segv", &["segv"], "").0, signaled(process::SIGSEGV));
@@ -215,23 +215,23 @@ fn no_memory_leaks() {
         assert_eq!(run("/usr/bin/cowtest", &["cowtest"], "").0, exited(0));
     }
     assert_eq!(process::frames_in_use(), frames, "physical frames leaked");
-    assert!(rust_os::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
+    assert!(kellos::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
 }
 
 #[test_case]
 fn signals_restart_blocking_calls() {
     // EINTR vs SA_RESTART on a pipe read and wait4, stop/continue, and 20000 pipe
     // ping-pong round trips plus a 700 KB producer/consumer stream (lost wakeups hang).
-    let t0 = rust_os::time::monotonic_ns();
-    let (i0, k0) = (timer_irqs(), rust_os::task::timer::ticks());
-    let (f0, r0) = (rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed), rust_os::softirq::RUNS.load(core::sync::atomic::Ordering::Relaxed));
-    let (n0, h0) = (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed), rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed));
+    let t0 = kellos::time::monotonic_ns();
+    let (i0, k0) = (timer_irqs(), kellos::task::timer::ticks());
+    let (f0, r0) = (kellos::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed), kellos::softirq::RUNS.load(core::sync::atomic::Ordering::Relaxed));
+    let (n0, h0) = (kellos::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed), kellos::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed));
     let (st, out) = run("/usr/bin/restarttest", &["restarttest", "20000"], "");
-    rust_os::serial_println!("[perf] restarttest (20000 round trips + 700 KB stream): {} ms, {} timer irqs, {} ticks, idle {} ms in {} halts, {} timers fired, {} softirqs",
-        (rust_os::time::monotonic_ns() - t0) / 1_000_000, timer_irqs() - i0, rust_os::task::timer::ticks() - k0,
-        (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed) - n0) / 1_000_000,
-        rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed) - h0,
-        rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed) - f0, rust_os::softirq::RUNS.load(core::sync::atomic::Ordering::Relaxed) - r0);
+    kellos::serial_println!("[perf] restarttest (20000 round trips + 700 KB stream): {} ms, {} timer irqs, {} ticks, idle {} ms in {} halts, {} timers fired, {} softirqs",
+        (kellos::time::monotonic_ns() - t0) / 1_000_000, timer_irqs() - i0, kellos::task::timer::ticks() - k0,
+        (kellos::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed) - n0) / 1_000_000,
+        kellos::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed) - h0,
+        kellos::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed) - f0, kellos::softirq::RUNS.load(core::sync::atomic::Ordering::Relaxed) - r0);
     assert!(out.contains("all restart tests passed"), "{}", out);
     assert_eq!(st, exited(0));
 }
@@ -241,7 +241,7 @@ fn futex_wait_wake_timeout() {
     let (st, out) = run("/usr/bin/futextest", &["futextest"], "");
     assert!(out.contains("all futex tests passed"), "{}", out);
     assert_eq!(st, exited(0));
-    assert_eq!(rust_os::futex::waiters(), 0, "futex waiters left behind");
+    assert_eq!(kellos::futex::waiters(), 0, "futex waiters left behind");
 }
 
 #[test_case]
@@ -276,7 +276,7 @@ fn pseudo_terminals() {
     let (st, out) = run("/usr/bin/ptytest", &["ptytest"], "");
     assert!(out.contains("all pty tests passed"), "{}", out);
     assert_eq!(st, exited(0));
-    assert_eq!(rust_os::pty::count(), 0, "ptys left behind");
+    assert_eq!(kellos::pty::count(), 0, "ptys left behind");
 }
 
 #[test_case]
@@ -291,5 +291,5 @@ fn unix_sockets() {
 
 fn timer_irqs() -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
-    rust_os::interrupts::COUNTS[rust_os::lapic::TIMER_VECTOR as usize].load(Relaxed) + rust_os::interrupts::COUNTS[0x20].load(Relaxed)
+    kellos::interrupts::COUNTS[kellos::lapic::TIMER_VECTOR as usize].load(Relaxed) + kellos::interrupts::COUNTS[0x20].load(Relaxed)
 }

@@ -1,8 +1,8 @@
 /* The C runtime's own pieces: printk, panic, string duplication, kthread_run, and the
  * layout table src/kc checks at boot (so C and Rust agree on every shared struct). */
-#include <rustos/kernel.h>
-#include <rustos/pci.h>
-#include <rustos/fs.h>
+#include <kellos/kernel.h>
+#include <kellos/pci.h>
+#include <kellos/fs.h>
 
 void rk_printk(int level, const char *msg, size_t len);
 void rk_panic(const char *msg, size_t len) __noreturn;

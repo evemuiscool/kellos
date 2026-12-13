@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -12,25 +12,25 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, vfs, programs, serial_println, tty};
+use kellos::process::{self, exited};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{ext2, vfs, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn sh(script: &str) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -45,9 +45,9 @@ fn sh(script: &str) -> (i32, String) {
 
 /// Run `script` in a shell, returning its wall-clock time in ms (asserting exit 0).
 fn timed(script: &str) -> u64 {
-    let t0 = rust_os::time::monotonic_ns();
+    let t0 = kellos::time::monotonic_ns();
     let (st, out) = sh(script);
-    let ms = (rust_os::time::monotonic_ns() - t0) / 1_000_000;
+    let ms = (kellos::time::monotonic_ns() - t0) / 1_000_000;
     assert_eq!(st, exited(0), "{}", out);
     ms
 }

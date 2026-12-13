@@ -1,4 +1,4 @@
-/* rust-os glue for nvidia-modeset (NVKMS, NVIDIA's display driver core): a port of
+/* kellos glue for nvidia-modeset (NVKMS, NVIDIA's display driver core): a port of
  * kernel-open/nvidia-modeset/nvidia-modeset-linux.c (MIT, Copyright NVIDIA). Core
  * NVKMS is target/nvidia/nv-modeset-kernel.o; this file is the OS interface it calls
  * (nvidia-modeset-os-interface.h) and /dev/nvidia-modeset.
@@ -13,7 +13,7 @@
  *   freezer handling is gone.
  * - Timer callbacks run in softirq context and hand the work to a kthread queue, as
  *   on Linux; the queues are our nvq (csrc/nvidia/nv-queue.c). */
-#include <rustos/fs.h>
+#include <kellos/fs.h>
 #include "nv-glue.h"
 #include "nv-modeset-interface.h"
 #include "nv-chardev-numbers.h"

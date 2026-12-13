@@ -1671,19 +1671,19 @@ impl Drop for Ext2 {
 /// machine's own disks hold another OS, so ext2 is only ever mounted from
 ///
 /// 1. the RAM disk the bootloader loaded (`ram0`), or
-/// 2. a GPT partition whose name is exactly `RUSTOS` (read-only if its disk is, which
+/// 2. a GPT partition whose name is exactly `KELLOS` (read-only if its disk is, which
 ///    on real hardware it is unless built with `real-disk-writes`), or
 /// 3. under a hypervisor only: a whole writable disk holding ext2 (QEMU's `disk.img`
 ///    and the test disk are image files). Never on bare metal.
 ///
 /// Nothing else is mounted, read-write or otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MountSource { RamDisk, RustosPartition, EmulatedDisk }
+pub enum MountSource { RamDisk, KellosPartition, EmulatedDisk }
 
 pub fn mount_source(d: &BlockDevice) -> Option<MountSource> {
     match d.kind() {
         DiskKind::Ram => Some(MountSource::RamDisk),
-        DiskKind::Partition if d.gpt_name().as_deref() == Some("RUSTOS") => Some(MountSource::RustosPartition),
+        DiskKind::Partition if d.gpt_name().as_deref() == Some("KELLOS") => Some(MountSource::KellosPartition),
         DiskKind::Physical if crate::block::under_hypervisor() && !d.read_only() => Some(MountSource::EmulatedDisk),
         _ => None,
     }
@@ -1695,7 +1695,7 @@ fn has_ext2(d: &BlockDevice) -> bool {
 }
 
 /// The device /disk should come from, by the rule above (first: RAM disk, then a
-/// RUSTOS partition, then an emulated whole disk).
+/// KELLOS partition, then an emulated whole disk).
 pub fn choose_device(devs: &[Arc<BlockDevice>]) -> Option<(Arc<BlockDevice>, MountSource)> {
     let mut c: Vec<(MountSource, Arc<BlockDevice>)> = devs.iter()
         .filter_map(|d| mount_source(d).map(|s| (s, d.clone())))
@@ -1719,10 +1719,10 @@ pub fn init() -> core::result::Result<String, &'static str> {
     let devs = crate::block::devices();
     for d in &devs {
         if mount_source(d).is_none() && has_ext2(d) {
-            crate::serial_println!("[ext2] not mounting {}: not the RAM disk or a RUSTOS partition", d.name());
+            crate::serial_println!("[ext2] not mounting {}: not the RAM disk or a KELLOS partition", d.name());
         }
     }
-    let (disk, src) = choose_device(&devs).ok_or("no RAM disk, RUSTOS partition or emulated disk holds ext2")?;
+    let (disk, src) = choose_device(&devs).ok_or("no RAM disk, KELLOS partition or emulated disk holds ext2")?;
     let source = alloc::format!("/dev/{}", disk.name());
     let flags = if disk.read_only() { MS_RDONLY } else { 0 };
     let (sb, root) = match mount_dev(&disk, flags, &source) {
@@ -1753,13 +1753,13 @@ static KEEP: SpinLockNoIrq<Option<(Arc<SuperBlock>, InodeRef)>> = SpinLockNoIrq:
 
 // ---------------- /root (the stick's data partition) ----------------
 
-/// The partition that may be mounted at /root: GPT name `RUSTOS-DATA` with our data
+/// The partition that may be mounted at /root: GPT name `KELLOS-DATA` with our data
 /// type GUID (`block::is_data_partition`), writable (on real hardware the block layer
 /// makes it writable only on a USB disk), holding ext2.
 pub fn is_data_device(d: &BlockDevice) -> bool {
     d.kind() == DiskKind::Partition
         && d.gpt_name().as_deref() == Some(crate::block::DATA_PARTITION_NAME)
-        && d.gpt_type() == Some(crate::block::GUID_RUSTOS_DATA)
+        && d.gpt_type() == Some(crate::block::GUID_KELLOS_DATA)
         && !d.read_only()
         && has_ext2(d)
 }

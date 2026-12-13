@@ -6,25 +6,25 @@
 extern crate alloc;
 
 use core::panic::PanicInfo;
-use rust_os::{exit_qemu, serial_print, serial_println, QemuExitCode};
+use kellos::{exit_qemu, serial_print, serial_println, QemuExitCode};
 
 extern "C" {
     fn kc_test_sleep_under_spinlock() -> i32;
 }
 
-rust_os::entry_point!(main, config = &rust_os::BOOTLOADER_CONFIG);
+kellos::entry_point!(main, config = &kellos::BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static mut rust_os::BootInfo) -> ! {
+fn main(boot_info: &'static mut kellos::BootInfo) -> ! {
     serial_print!("kernel_c_might_sleep::sleep_under_spinlock_is_caught...\t");
-    rust_os::init();
-    rust_os::init_memory(boot_info);
-    rust_os::vfs::rootfs::init(rust_os::programs::PROGRAMS);
-    rust_os::process::init();
-    rust_os::kc::init();
+    kellos::init();
+    kellos::init_memory(boot_info);
+    kellos::vfs::rootfs::init(kellos::programs::PROGRAMS);
+    kellos::process::init();
+    kellos::kc::init();
     unsafe { kc_test_sleep_under_spinlock() };
     serial_println!("[failed]: slept under a spinlock without a panic");
     exit_qemu(QemuExitCode::Failed);
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
@@ -37,5 +37,5 @@ fn panic(info: &PanicInfo) -> ! {
         serial_println!("[failed]: unexpected panic: {}", info);
         exit_qemu(QemuExitCode::Failed);
     }
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }

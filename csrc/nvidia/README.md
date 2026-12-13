@@ -3,14 +3,14 @@
 Our OS layer for the core of NVIDIA's open GPU kernel driver: `nv-kernel.o`, the
 resource manager (RM). This is the part NVIDIA builds the same way for every OS. On
 Linux, the Linux-specific half is `kernel-open/nvidia/*.c`; this directory is the
-rust-os version of that half. It is written against our C API (`csrc/include/rustos`)
+kellos version of that half. It is written against our C API (`csrc/include/kellos`)
 and NVIDIA's kernel-interface headers (`kernel-open/common/inc`).
 
 ## Building
 
 ```
 tools/build-nvidia.sh            # pinned 610.43.02: clone, build nv-kernel.o, copy GSP firmware
-RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o cargo run      # or cargo test --test nvidia
+KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o cargo run      # or cargo test --test nvidia
 ```
 
 The version is pinned: `nv-kernel.o`, `gsp_tu10x.bin` and NVIDIA's user-space GL/Vulkan
@@ -18,7 +18,7 @@ libraries must all be the same release. 610.43.02 is what the development host r
 its `/lib/firmware/nvidia/610.43.02` already has the firmware. The script falls back to
 extracting it from NVIDIA's `.run` package.
 
-Without `RUSTOS_NVIDIA` none of this is compiled, and the kernel is unchanged.
+Without `KELLOS_NVIDIA` none of this is compiled, and the kernel is unchanged.
 
 `build.rs` compiles `csrc/nvidia/*.c` with `-DNVRM -D__KERNEL__ -DNV_KERNEL_INTERFACE_LAYER`
 (as NVIDIA's Kbuild does). `include/` has the shims NVIDIA's headers want on Linux:
@@ -51,7 +51,7 @@ headers, so struct layouts are theirs.
 | `platform.c` | ACPI RSDP, SMBIOS entry point, chassis and power-management queries |
 | `acpi.c` | ACPI methods: all `NV_ERR_NOT_SUPPORTED` (no AML interpreter), as NVIDIA's own glue on a kernel without ACPI events |
 | `unsupported.c` | features this machine doesn't have, answering as Linux's glue does with the matching kernel config off: libspdm crypto (confidential computing), NVLink/NVSwitch, Tegra/SoC display, NUMA/EGM/CXL, cgroups, IMEX, vGPU, crash log, I2C, dma-buf, peer-to-peer, runtime power management |
-| `nv-uvm-interface.c` | with `RUSTOS_NVIDIA_UVM=1`: NVIDIA's own `nv_uvm_interface.c` (the `nvUvmInterface*` calls nvidia-uvm makes into RM, UVM's interrupt top half) plus finding and holding a GPU by UUID (Linux's `nvidia_dev_get_uuid` & co.); see `csrc/nvidia-uvm/README.md`. Otherwise RM's UVM hooks are no-ops |
+| `nv-uvm-interface.c` | with `KELLOS_NVIDIA_UVM=1`: NVIDIA's own `nv_uvm_interface.c` (the `nvUvmInterface*` calls nvidia-uvm makes into RM, UVM's interrupt top half) plus finding and holding a GPU by UUID (Linux's `nvidia_dev_get_uuid` & co.); see `csrc/nvidia-uvm/README.md`. Otherwise RM's UVM hooks are no-ops |
 
 **ioctls** (`nv-chrdev.c`, after Linux's `nvidia_ioctl`): the argument is copied in
 (through `NV_ESC_IOCTL_XFER_CMD` when it is larger than an ioctl number can describe),
@@ -79,7 +79,7 @@ is logged with its duration (on bare metal: to the USB stick). `nvctl` then allo
 | `nv-queue.c` | kernel-thread queues (Linux's `nv_kthread_q`), `os_queue_work_item`/flush, the 1 s RC timer, nano timers |
 | `nv-selftest.c` | `rk_nv_glue_selftest`, run by `tests/nvidia.rs`: allocations of every kind, mappings across pages, DMA limits, queues, firmware errors |
 
-The firmware must be on the machine: `tools/mkusb.sh` (with `RUSTOS_NVIDIA` set) writes
+The firmware must be on the machine: `tools/mkusb.sh` (with `KELLOS_NVIDIA` set) writes
 `target/nvidia/{gsp,ucodes}_*.bin` into the ramdisk under
 `/lib/firmware/nvidia/<version>/`.
 
@@ -98,10 +98,10 @@ revokes mappings in practice).
 
 `tools/build-nvidia.sh` also builds NVIDIA's display core (the binary part of
 `nvidia-modeset.ko`, with the DisplayPort library and NVKMS) into
-`target/nvidia/nv-modeset-kernel.o`. When that file is next to `RUSTOS_NVIDIA`'s,
+`target/nvidia/nv-modeset-kernel.o`. When that file is next to `KELLOS_NVIDIA`'s,
 `build.rs` links it too, with its glue `csrc/nvidia-modeset/*.c` (compiled with
 NVIDIA's `kernel-open/nvidia-modeset` headers as well), and sets cfg
-`rustos_nvidia_modeset`.
+`kellos_nvidia_modeset`.
 
 Like `nv-kernel.o`, it has only `.text/.data/.rodata/.bss`: no constructors, TLS or
 exception tables, even though the DisplayPort library is C++ (its `new`/`delete` go

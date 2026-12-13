@@ -1,6 +1,6 @@
 # System calls
 
-rust-os implements a subset of the **Linux x86_64 syscall ABI**: same numbers, same
+kellos implements a subset of the **Linux x86_64 syscall ABI**: same numbers, same
 registers, same struct layouts (`stat`, `linux_dirent64`, `utsname`, `timespec`,
 `winsize`), same `-errno` returns and wait-status encoding. The programs in `user/` are
 ordinary static Linux executables and also run on real Linux; dynamically linked
@@ -108,7 +108,7 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 |---|------|-------|
 | 35 | nanosleep | 10 ms resolution (100 Hz PIT) |
 | 228 | clock_gettime | every clock = time since boot (no RTC driver) |
-| 63 | uname | sysname `rust-os` |
+| 63 | uname | sysname `kellos` |
 | 158 | arch_prctl | `ARCH_SET_FS` / `ARCH_GET_FS` (TLS), `ARCH_SET_GS` / `ARCH_GET_GS` (per thread, kept across switches and fork; reset by execve) |
 | 318 | getrandom | xorshift seeded from TSC: *not* cryptographic |
 
@@ -156,7 +156,7 @@ Netlink (`NETLINK_ROUTE`): `RTM_GETLINK`/`NEWLINK`/`SETLINK` (up/down, MTU, name
 acknowledgement. No multicast change notifications.
 
 `cargo run` forwards host `127.0.0.1:8080` → guest port 80 and `127.0.0.1:2323` → guest port 23:
-run `httpd -f -p 80 -h /etc &` in rust-os, then `curl localhost:8080/motd` on the host.
+run `httpd -f -p 80 -h /etc &` in kellos, then `curl localhost:8080/motd` on the host.
 Every Ethernet interface starts with the kernel DHCP client (under QEMU slirp: 10.0.2.15/24, gateway
 10.0.2.2, DNS 10.0.2.3) and IPv6 autoconfiguration (slirp: fec0::/64, router fe80::2, DNS fec0::3); the DNS
 servers are written to `/etc/resolv.conf`. Setting an IPv4 address or route by hand (`ifconfig`, `ip`,
@@ -224,8 +224,8 @@ browse with `debugfs -R 'ls -l /' disk.img`.
 (gitignored), builds musl, then a static BusyBox linked at 0x40400000 (see
 `tools/busybox.config` for the overrides). The binary lands in `user/prebuilt/` and the
 kernel embeds it: `/bin/<applet>` for all ~400 applets, `/bin/sh` is ash (the init shell).
-rust-os's own C/Rust programs are in `/usr/bin` (and in `/bin` where BusyBox has no
-equivalent). Without a BusyBox build everything still works with rust-os's own shell.
+kellos's own C/Rust programs are in `/usr/bin` (and in `/bin` where BusyBox has no
+equivalent). Without a BusyBox build everything still works with kellos's own shell.
 
 Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console,kmsg}`
 and `/dev/sd*` (devfs, nodes open through a character-device registry by major/minor),

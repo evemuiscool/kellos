@@ -5,34 +5,34 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{ext2, vfs, net, programs, serial_println, tty};
+use kellos::process::{self, exited};
+use kellos::{ext2, vfs, net, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     net::init().expect("no network");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn have_busybox() -> bool {
     let ok = programs::find("busybox").is_some();
@@ -62,8 +62,8 @@ fn wait_ipv6() {
     for _ in 0..100 {
         let ok = net::with(|n| Ok(n.iface(2).is_some_and(|i| i.v6.iter().any(|a| a.ip[0] == 0xfe && a.ip[1] == 0xc0 && a.usable())))).unwrap_or(false);
         if ok { return; }
-        let end = rust_os::time::tsc_deadline_ms(100);
-        while !rust_os::time::tsc_passed(end) { net::poll(); x86_64::instructions::hlt(); }
+        let end = kellos::time::tsc_deadline_ms(100);
+        while !kellos::time::tsc_passed(end) { net::poll(); x86_64::instructions::hlt(); }
     }
     panic!("no IPv6 address from router advertisements");
 }
@@ -72,8 +72,8 @@ fn wait_ipv6() {
 fn wait_eth1() {
     for _ in 0..100 {
         if net::with(|n| Ok(n.iface(3).is_some_and(|i| !i.v4.is_empty()))).unwrap_or(false) { return; }
-        let end = rust_os::time::tsc_deadline_ms(100);
-        while !rust_os::time::tsc_passed(end) { net::poll(); x86_64::instructions::hlt(); }
+        let end = kellos::time::tsc_deadline_ms(100);
+        while !kellos::time::tsc_passed(end) { net::poll(); x86_64::instructions::hlt(); }
     }
     panic!("eth1 got no DHCP lease");
 }

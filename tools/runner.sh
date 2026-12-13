@@ -4,18 +4,18 @@
 #   tools/runner.sh <kernel-elf> [extra QEMU args...]
 #
 # Environment:
-#   RUSTOS_BOOT=uefi|bios     firmware (default uefi: OVMF; bios: SeaBIOS fallback)
-#   RUSTOS_MACHINE=q35|pc     QEMU machine (default q35; pc = i440fx with PIIX IDE)
-#   RUSTOS_SMP=4              CPUs (default 4; tests named *_up get 1)
-#   RUSTOS_DISPLAY=...        QEMU -display for `cargo run` (default: QEMU's own choice)
-#   RUSTOS_SERIAL=stdio       QEMU -serial target for `cargo run` (e.g. file:serial.log)
-#   RUSTOS_QEMU_EXTRA="..."   extra QEMU arguments
-#   RUSTOS_TEST_TIMEOUT=300   seconds before a test kernel is killed
-#   RUSTOS_RAMDISK=file       load `file` as the bootloader ramdisk (mounted at /disk)
-#   RUSTOS_DISK=file          data disk for `cargo run` (default disk.img; "none" = no disk)
-#   RUSTOS_SNAPSHOT=1         don't write the data disk (QEMU snapshot)
-#   RUSTOS_NIC=e1000|igb|none network card for `cargo run` (default e1000)
-#   RUSTOS_USB=1              `cargo run` with an xHCI controller, a USB keyboard and mouse
+#   KELLOS_BOOT=uefi|bios     firmware (default uefi: OVMF; bios: SeaBIOS fallback)
+#   KELLOS_MACHINE=q35|pc     QEMU machine (default q35; pc = i440fx with PIIX IDE)
+#   KELLOS_SMP=4              CPUs (default 4; tests named *_up get 1)
+#   KELLOS_DISPLAY=...        QEMU -display for `cargo run` (default: QEMU's own choice)
+#   KELLOS_SERIAL=stdio       QEMU -serial target for `cargo run` (e.g. file:serial.log)
+#   KELLOS_QEMU_EXTRA="..."   extra QEMU arguments
+#   KELLOS_TEST_TIMEOUT=300   seconds before a test kernel is killed
+#   KELLOS_RAMDISK=file       load `file` as the bootloader ramdisk (mounted at /disk)
+#   KELLOS_DISK=file          data disk for `cargo run` (default disk.img; "none" = no disk)
+#   KELLOS_SNAPSHOT=1         don't write the data disk (QEMU snapshot)
+#   KELLOS_NIC=e1000|igb|none network card for `cargo run` (default e1000)
+#   KELLOS_USB=1              `cargo run` with an xHCI controller, a USB keyboard and mouse
 #
 # Test kernels (anything under target/*/deps/) get isa-debug-exit, no display, the
 # test disk as a snapshot, and the per-test devices below; the runner turns QEMU's
@@ -44,8 +44,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
 name="$(basename "$exe")"
-BOOT="${RUSTOS_BOOT:-uefi}"
-MACHINE="${RUSTOS_MACHINE:-q35}"
+BOOT="${KELLOS_BOOT:-uefi}"
+MACHINE="${KELLOS_MACHINE:-q35}"
 # Tests that need the i440fx machine (PIIX IDE) are named *_pc.
 case "$name" in *_pc-*|*_pc) MACHINE=pc ;; esac
 OUT="$ROOT/target/boot"
@@ -60,13 +60,13 @@ IB="$ROOT/target/image-builder/release/image-builder"
 
 test_mode=false
 # Test binaries live in target/<triple>/<profile>/deps/ (or build/*/out/ on newer cargo);
-# the main kernel is target/<triple>/<profile>/rust-os.
+# the main kernel is target/<triple>/<profile>/kellos.
 [ "$(basename "$(dirname "$exe")")" != debug ] && [ "$(basename "$(dirname "$exe")")" != release ] && test_mode=true
 
 img="$OUT/$name-$BOOT.img"
 ib_args=("$exe" "--$BOOT" "$img")
 $test_mode && ib_args+=(--quiet)
-ramdisk="${RUSTOS_RAMDISK:-}"
+ramdisk="${KELLOS_RAMDISK:-}"
 if $test_mode; then
   "$ROOT/tools/mktestdisks.sh" "$ROOT/target" # scratch disks: fresh every run
   case "$name" in ramdisk*) ramdisk="$ROOT/target/test-ramdisk.img" ;; esac
@@ -76,9 +76,9 @@ fi
 
 # ---- QEMU command line ----
 serial=stdio
-$test_mode || serial="${RUSTOS_SERIAL:-stdio}"
-mem="${RUSTOS_MEM:-1G}"
-$test_mode || mem="${RUSTOS_MEM:-4G}"  # cargo run: room for Firefox
+$test_mode || serial="${KELLOS_SERIAL:-stdio}"
+mem="${KELLOS_MEM:-1G}"
+$test_mode || mem="${KELLOS_MEM:-4G}"  # cargo run: room for Firefox
 fsck_img=""
 if $test_mode; then
   case "$name" in
@@ -98,13 +98,13 @@ if $test_mode; then
       truncate -s 512M "$ROOT/target/test-swap.img" ;;
   esac
 fi
-smp="${RUSTOS_SMP:-4}"
+smp="${KELLOS_SMP:-4}"
 case "$name" in *_up-*|*_up) smp=1 ;; esac
 q=(qemu-system-x86_64 -m "$mem" -smp "$smp" -serial "$serial" -no-reboot)
 case "$MACHINE" in
   q35) q+=(-machine q35) ;;
   pc)  q+=(-machine pc) ;;
-  *) echo "runner: unknown RUSTOS_MACHINE=$MACHINE" >&2; exit 1 ;;
+  *) echo "runner: unknown KELLOS_MACHINE=$MACHINE" >&2; exit 1 ;;
 esac
 if [ "$BOOT" = uefi ]; then
   OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
@@ -126,7 +126,7 @@ if $test_mode; then
       -drive "$data"
       # edu (PCI 1234:11e8) raises MSIs on command; nvme (1b36:0010, no namespace) is
       # the MSI-X test device. See tests/msi.rs.
-      -device edu -device nvme,serial=rustos-msix)
+      -device edu -device nvme,serial=kellos-msix)
   case "$name" in
     igb*|nohw*|nettools*) ;;
     *) q+=(-netdev user,id=net0 -device e1000,netdev=net0) ;;
@@ -138,19 +138,19 @@ if $test_mode; then
       # an NVMe disk, an xHCI controller with a hub, and HD Audio (tests/iommu.rs).
       q+=(-device amd-iommu
           -drive "file=$ROOT/target/test-nvme.img,if=none,id=nvm0,format=raw"
-          -device nvme,serial=rustos-nvme0,drive=nvm0
+          -device nvme,serial=kellos-nvme0,drive=nvm0
           -device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1
           -audiodev none,id=snd0 -device ich9-intel-hda,id=hda -device hda-output,audiodev=snd0,bus=hda.0) ;;
     nvme*)
       # A 512-byte-sector scratch disk, a 4 KiB-sector scratch namespace, and a GPT disk
-      # (RUSTOS + OTHER partitions, read through a snapshot).
+      # (KELLOS + OTHER partitions, read through a snapshot).
       q+=(-drive "file=$ROOT/target/test-nvme.img,if=none,id=nvm0,format=raw"
-          -device nvme,serial=rustos-nvme0,drive=nvm0
-          -device nvme,serial=rustos-nvme4k,id=nvme4k
+          -device nvme,serial=kellos-nvme0,drive=nvm0
+          -device nvme,serial=kellos-nvme4k,id=nvme4k
           -drive "file=$ROOT/target/test-nvme4k.img,if=none,id=nvm1,format=raw"
           -device nvme-ns,drive=nvm1,bus=nvme4k,nsid=1,logical_block_size=4096,physical_block_size=4096
           -drive "file=$ROOT/target/test-gpt.img,if=none,id=nvm2,format=raw,snapshot=on"
-          -device nvme,serial=rustos-gpt,drive=nvm2) ;;
+          -device nvme,serial=kellos-gpt,drive=nvm2) ;;
     xhci*)
       # A keyboard on a root port and another behind a hub; tools/qmp-keys.py types on
       # them. QMP input-send-event can only address a keyboard through the display it is
@@ -170,7 +170,7 @@ if $test_mode; then
       # eth1 on a second user-mode network, 10.0.3.0/24 and fec1::/64 (gateway 10.0.3.2).
       tls_key="$ROOT/target/tls-test.key"; tls_crt="$ROOT/target/tls-test.crt"
       [ -f "$tls_crt" ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tls_key" -out "$tls_crt" \
-          -days 3650 -subj /CN=rustos-test >/dev/null 2>&1
+          -days 3650 -subj /CN=kellos-test >/dev/null 2>&1
       tls_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
       openssl s_server -quiet -accept "127.0.0.1:$tls_port" -www -cert "$tls_crt" -key "$tls_key" >/dev/null 2>&1 &
       tls_pid=$!
@@ -216,21 +216,21 @@ if $test_mode; then
 else
   # Host localhost:8080 -> guest :80 (try `httpd -f -p 80 -h /etc &`, then curl
   # localhost:8080/motd), localhost:2323 -> guest :23 (telnetd / nc -l -p 23).
-  disk="${RUSTOS_DISK:-$ROOT/disk.img}"
-  snap=""; [ "${RUSTOS_SNAPSHOT:-0}" = 1 ] && snap=",snapshot=on"
+  disk="${KELLOS_DISK:-$ROOT/disk.img}"
+  snap=""; [ "${KELLOS_SNAPSHOT:-0}" = 1 ] && snap=",snapshot=on"
   [ "$disk" != none ] && q+=(-drive "file=$disk,format=raw,if=ide,index=1$snap")
   fwd="hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23"
-  case "${RUSTOS_NIC:-e1000}" in
+  case "${KELLOS_NIC:-e1000}" in
     e1000) q+=(-netdev "user,id=net0,$fwd" -device e1000,netdev=net0) ;;
     igb)   q+=(-netdev "user,id=net0,$fwd" -device igb,netdev=net0) ;;
     none)  q+=(-nic none) ;;
-    *) echo "runner: unknown RUSTOS_NIC=${RUSTOS_NIC}" >&2; exit 1 ;;
+    *) echo "runner: unknown KELLOS_NIC=${KELLOS_NIC}" >&2; exit 1 ;;
   esac
-  [ "${RUSTOS_USB:-0}" = 1 ] && q+=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
-  [ -n "${RUSTOS_DISPLAY:-}" ] && q+=(-display "$RUSTOS_DISPLAY")
+  [ "${KELLOS_USB:-0}" = 1 ] && q+=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
+  [ -n "${KELLOS_DISPLAY:-}" ] && q+=(-display "$KELLOS_DISPLAY")
 fi
 # shellcheck disable=SC2206
-[ -n "${RUSTOS_QEMU_EXTRA:-}" ] && q+=($RUSTOS_QEMU_EXTRA)
+[ -n "${KELLOS_QEMU_EXTRA:-}" ] && q+=($KELLOS_QEMU_EXTRA)
 q+=("$@")
 
 if ! $test_mode; then
@@ -246,7 +246,7 @@ if [ -n "$qmp" ]; then
   "${qmp_tool[@]}" &
   keys_pid=$!
 fi
-timeout --foreground "${RUSTOS_TEST_TIMEOUT:-300}" "${q[@]}"
+timeout --foreground "${KELLOS_TEST_TIMEOUT:-300}" "${q[@]}"
 rc=$?
 [ -n "$keys_pid" ] && { kill "$keys_pid" 2>/dev/null; wait "$keys_pid" 2>/dev/null; }
 [ -n "${tls_pid:-}" ] && { kill "$tls_pid" 2>/dev/null; wait "$tls_pid" 2>/dev/null; }
@@ -279,7 +279,7 @@ if [ "$rc" = 33 ]; then
           # The data partition (4: sectors 69632..86015) must be clean and hold the file.
           dd if="$ROOT/target/test-usbstick.img" of="$ROOT/target/usbstick-data.img" bs=512 skip=69632 count=16384 status=none
           PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$ROOT/target/usbstick-data.img" || { echo "runner: $name: e2fsck found problems in the data partition" >&2; exit 1; }
-          PATH="$PATH:/sbin:/usr/sbin" debugfs -R "cat /notes/persist.txt" "$ROOT/target/usbstick-data.img" 2>/dev/null | grep -q 'written on rust-os' \
+          PATH="$PATH:/sbin:/usr/sbin" debugfs -R "cat /notes/persist.txt" "$ROOT/target/usbstick-data.img" 2>/dev/null | grep -q 'written on kellos' \
             || { echo "runner: $name: /notes/persist.txt is not on the data partition" >&2; exit 1; } ;;
         usbstick_panic*) python3 "$ROOT/tools/usblog.py" "$ROOT/target/test-usbstick.img" | head -1 | grep -q panicked \
                            && grep -q 'deliberate panic for the log test' "$log" \
@@ -289,6 +289,6 @@ if [ "$rc" = 33 ]; then
 fi
 case $rc in
   33) exit 0 ;;
-  124) echo "runner: $name timed out after ${RUSTOS_TEST_TIMEOUT:-300}s" >&2; exit 1 ;;
+  124) echo "runner: $name timed out after ${KELLOS_TEST_TIMEOUT:-300}s" >&2; exit 1 ;;
   *) echo "runner: $name failed (QEMU exit code $rc)" >&2; exit 1 ;;
 esac

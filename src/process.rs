@@ -98,7 +98,7 @@ pub fn exited(code: u64) -> i32 { ((code & 0xff) << 8) as i32 }
 /// Linux wait status for death by signal.
 pub fn signaled(sig: u8) -> i32 { (sig & 0x7f) as i32 }
 
-pub const DEFAULT_ENV: &[&str] = &["HOME=/root", "PATH=/bin:/usr/bin:/disk/bin", "TERM=linux", "OS=rust-os", "SHELL=/bin/sh", "USER=root"];
+pub const DEFAULT_ENV: &[&str] = &["HOME=/root", "PATH=/bin:/usr/bin:/disk/bin", "TERM=linux", "OS=kellos", "SHELL=/bin/sh", "USER=root"];
 
 pub type Pid = u64;
 
@@ -256,7 +256,7 @@ pub struct Process {
     /// Kernel threads: stop flag and exit notification.
     pub kthread: Option<Arc<crate::kthread::KthreadInfo>>,
     /// Log this process's syscalls (see `syscall::strace`): set by execve when the
-    /// environment has RUSTOS_STRACE=1 (2: every syscall), inherited by fork. 0: off.
+    /// environment has KELLOS_STRACE=1 (2: every syscall), inherited by fork. 0: off.
     pub strace: u8,
     /// set_tid_address / CLONE_CHILD_CLEARTID: at exit, write 0 there and futex-wake it
     /// (pthread_join waits on it).
@@ -1389,7 +1389,7 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     let (tid, clear_tid, robust) = with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list)));
     if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
     if clear_tid != 0 && syscall::write_user(clear_tid, 0u32).is_ok() { crate::futex::wake_any(clear_tid, 1); }
-    let strace = envp.iter().find_map(|e| match e.as_str() { "RUSTOS_STRACE=1" => Some(1u8), "RUSTOS_STRACE=2" => Some(2), _ => None }).unwrap_or(0);
+    let strace = envp.iter().find_map(|e| match e.as_str() { "KELLOS_STRACE=1" => Some(1u8), "KELLOS_STRACE=2" => Some(2), _ => None }).unwrap_or(0);
     if strace != 0 { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
     let new_l4 = loaded.mm.l4;
     let (old, fx_init, _closed, _old_exe, _old_fds, vfork) = with_sched(|s| {

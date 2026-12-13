@@ -1,5 +1,5 @@
 /*
- * The kernel API for C code linked into rust-os: logging, memory, locks, sleeping,
+ * The kernel API for C code linked into kellos: logging, memory, locks, sleeping,
  * time, timers, work, kernel threads, CPUs and init calls. Names and semantics follow
  * Linux where that is unambiguous; where Linux uses jiffies we take explicit units
  * (_ns/_ms in the name) instead.
@@ -10,10 +10,10 @@
  * msleep, kmalloc is fine anywhere) panics when called holding a spinlock or in an
  * interrupt or timer callback.
  */
-#ifndef RUSTOS_KERNEL_H
-#define RUSTOS_KERNEL_H
+#ifndef KELLOS_KERNEL_H
+#define KELLOS_KERNEL_H
 
-#include <rustos/types.h>
+#include <kellos/types.h>
 #include <string.h>
 
 /* ---------------- logging and assertions ---------------- */
@@ -111,7 +111,7 @@ u64 rk_alloc_contig(u64 pages, u64 limit);
 void rk_free_contig(u64 phys, u64 pages);
 
 /* Linux's vmap: `n` RAM pages (physical addresses, caller-owned) at consecutive kernel
- * addresses, cache type RK_CACHE_* (rustos/io.h). vunmap leaves the pages alone. */
+ * addresses, cache type RK_CACHE_* (kellos/io.h). vunmap leaves the pages alone. */
 void *rk_vmap(const u64 *phys, size_t n, unsigned int cache);
 void vunmap(const void *addr);
 

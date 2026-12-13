@@ -1,36 +1,36 @@
-//! BusyBox (static musl build) running on rust-os: the ash shell and a cross-section of
+//! BusyBox (static musl build) running on kellos: the ash shell and a cross-section of
 //! applets. Skipped when BusyBox hasn't been built (tools/build-busybox.sh).
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{ext2, vfs, net, programs, serial_println, tty};
+use kellos::process::{self, exited};
+use kellos::{ext2, vfs, net, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     net::init().expect("no network");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn have_busybox() -> bool {
     let ok = programs::find("busybox").is_some();
@@ -71,7 +71,7 @@ exit 7
 "#);
     assert_eq!(st, exited(7), "{}", out);
     expect(&out, &["42\n", "n1 n2 n3", "func got arg\nret 3", "hello-world 5", "matched", "isdir",
-                   "command substitution rust-os", "trapped USR1\nafter-trap", "bg exit 0"]);
+                   "command substitution kellos", "trapped USR1\nafter-trap", "bg exit 0"]);
 }
 
 #[test_case]
@@ -106,7 +106,7 @@ df /disk | tail -n 1 | awk '{print $1, $6}'
 exit
 "#);
     expect(&out, &["/disk/bb\n/disk/bb/g\n/disk/bb/moved\n/disk/bb/moved/f", "data\ndata",
-                   "bb/\nbb/g", "Welcome to rust-os!", "No such file or directory", "/dev/ahci0p1 /disk"]);
+                   "bb/\nbb/g", "Welcome to Kellos!", "No such file or directory", "/dev/ahci0p1 /disk"]);
 }
 
 #[test_case]
@@ -119,13 +119,13 @@ fn processes_via_proc() {
 #[test_case]
 fn kernel_threads_in_ps_and_immune_to_kill() {
     if !have_busybox() { return; }
-    let t = rust_os::kthread::spawn("kdemo", || {
-        while !rust_os::kthread::kthread_should_stop() { rust_os::timer::msleep(5); }
+    let t = kellos::kthread::spawn("kdemo", || {
+        while !kellos::kthread::kthread_should_stop() { kellos::timer::msleep(5); }
         0
     });
     let (_, out) = ash(&alloc::format!("ps | grep kdemo\nkill -9 {0}; echo kill=$?\nsleep 1\nps | grep -c '\\[kdemo\\]'\nexit\n", t.pid));
     expect(&out, &["[kdemo]", "kill=0"]);
-    assert!(rust_os::process::proc_info(t.pid).is_some(), "kill -9 from the shell killed a kernel thread:\n{}", out);
+    assert!(kellos::process::proc_info(t.pid).is_some(), "kill -9 from the shell killed a kernel thread:\n{}", out);
     assert_eq!(t.stop(), 0);
 }
 
@@ -150,7 +150,7 @@ fn httpd_wget_transfer_time() {
     expect(&out, &["4194304"]);
     // Time just the transfers (httpd already listening): best of 3.
     use core::sync::atomic::Ordering::Relaxed;
-    let (n0, h0, t0) = (rust_os::process::IDLE_NS.load(Relaxed), rust_os::process::IDLE_HLTS.load(Relaxed), rust_os::time::monotonic_ns());
+    let (n0, h0, t0) = (kellos::process::IDLE_NS.load(Relaxed), kellos::process::IDLE_HLTS.load(Relaxed), kellos::time::monotonic_ns());
     let (_, out2) = ash("httpd -f -p 8082 -h /tmp &\nH=$!\nsleep 1\n\
         for i in 1 2 3; do time wget -q -O /dev/null http://127.0.0.1:8082/big; done\necho rc=$?\nkill $H\nwait\nexit 0\n");
     expect(&out2, &["rc=0", "real"]);
@@ -162,7 +162,7 @@ fn httpd_wget_transfer_time() {
         Some(m.parse::<u64>().ok()? * 60_000 + si.parse::<u64>().ok()? * 1000 + sf.parse::<u64>().ok()? * 10)
     }).min().expect("no timing");
     serial_println!("[perf] httpd -> wget 4 MiB over loopback: best of 3 = {} ms (whole script {} ms, {} ms idle in {} halts)", best,
-        (rust_os::time::monotonic_ns() - t0) / 1_000_000, (rust_os::process::IDLE_NS.load(Relaxed) - n0) / 1_000_000, rust_os::process::IDLE_HLTS.load(Relaxed) - h0);
+        (kellos::time::monotonic_ns() - t0) / 1_000_000, (kellos::process::IDLE_NS.load(Relaxed) - n0) / 1_000_000, kellos::process::IDLE_HLTS.load(Relaxed) - h0);
 }
 
 #[test_case]
@@ -182,14 +182,14 @@ fn terminal_answers_cursor_position_report() {
 #[test_case]
 fn dmesg_reads_the_kernel_log() {
     if !have_busybox() { return; }
-    rust_os::serial_println!("kmsg-marker-8842");
+    kellos::serial_println!("kmsg-marker-8842");
     let (st, out) = ash("dmesg | grep -c kmsg-marker-8842\ndmesg | grep -m1 -o 'ACPI rev [0-9]'\ngrep -c kmsg-marker-8842 /proc/kmsg\ngrep -m1 -o '^6,[0-9]*,[0-9]*,-;.*kmsg-marker-8842' /dev/kmsg\nexit\n");
     assert_eq!(st, 0, "{}", out);
     expect(&out, &["ACPI rev ", ",-;"]); // rev 2 under OVMF, 0 under SeaBIOS
     let ones = out.lines().filter(|l| l.trim() == "1").count();
     assert!(ones >= 2, "marker once in dmesg and once in /proc/kmsg: {}", out);
     // Timestamps: "[    1.234567] " on every line.
-    let snap = rust_os::klog::snapshot();
+    let snap = kellos::klog::snapshot();
     let text = core::str::from_utf8(&snap).unwrap();
     let line = text.lines().find(|l| l.contains("kmsg-marker-8842")).unwrap();
     assert!(line.starts_with('[') && line.as_bytes()[13] == b']', "{}", line);
@@ -201,7 +201,7 @@ fn dev_kmsg_write_logs() {
     if !have_busybox() { return; }
     let (st, out) = ash("echo '<4>kmsg-write-5531' > /dev/kmsg\necho plain-kmsg-5531 > /dev/kmsg\ndmesg | grep -c -e -5531\nexit\n");
     assert_eq!(st, 0, "{}", out);
-    let snap = rust_os::klog::snapshot();
+    let snap = kellos::klog::snapshot();
     let text = core::str::from_utf8(&snap).unwrap();
     assert!(text.lines().any(|l| l.ends_with("] kmsg-write-5531")), "{}", text);
     assert!(text.lines().any(|l| l.ends_with("] plain-kmsg-5531")), "{}", text);

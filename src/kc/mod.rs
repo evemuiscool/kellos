@@ -1,9 +1,9 @@
 //! Freestanding C in the kernel: the Rust half of the C kernel API.
 //!
-//! C sources live in `csrc/` (headers in `csrc/include/rustos/`), are compiled by
+//! C sources live in `csrc/` (headers in `csrc/include/kellos/`), are compiled by
 //! `build.rs` with kernel flags (`-mcmodel=kernel -mno-red-zone -mgeneral-regs-only
 //! -fno-pic`, stack protector against a global canary) and linked in whole as
-//! `libkc.a`, together with any prebuilt objects named in `RUSTOS_KC_OBJECTS` (the way
+//! `libkc.a`, together with any prebuilt objects named in `KELLOS_KC_OBJECTS` (the way
 //! NVIDIA's `nv-kernel.o` will come in). Everything C calls that isn't in `csrc/lib`
 //! is an `extern "C"` function here, named `rk_*` (the headers wrap them in the Linux
 //! names) or with the Linux name where the C side needs no wrapper.

@@ -2,27 +2,27 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::allocator::{self, HEAP_INITIAL as HEAP_SIZE};
+use kellos::allocator::{self, HEAP_INITIAL as HEAP_SIZE};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::memory::init(boot_info);
+    kellos::init();
+    kellos::memory::init(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 #[test_case]
 fn simple_allocation() {
@@ -79,7 +79,7 @@ fn alignment_is_respected() {
 #[test_case]
 fn heap_grows_far_beyond_64_mib_and_memory_is_reused() {
     let size0 = allocator::heap_size();
-    let free0 = rust_os::frame::free_frames();
+    let free0 = kellos::frame::free_frames();
     // 160 x 1 MiB = 160 MiB live at once (the old fixed heap was 64 MiB).
     let mut v: Vec<Vec<u8>> = Vec::new();
     for i in 0..160 {
@@ -102,7 +102,7 @@ fn heap_grows_far_beyond_64_mib_and_memory_is_reused() {
     assert_eq!(big[big.len() - 1], 7);
     drop(big);
     // The heap's growth came out of the frame allocator.
-    let taken = (free0 - rust_os::frame::free_frames()) as usize * 4096;
+    let taken = (free0 - kellos::frame::free_frames()) as usize * 4096;
     assert!(taken >= allocator::heap_size() - size0, "{} bytes of frames for {} bytes of heap", taken, allocator::heap_size() - size0);
 }
 

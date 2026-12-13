@@ -498,14 +498,14 @@ fn filesystems() -> Vec<u8> {
     s.into_bytes()
 }
 
-fn version() -> Vec<u8> { b"rust-os version 0.2.0 (rustc nightly) #1\n".to_vec() }
+fn version() -> Vec<u8> { b"kellos version 0.2.0 (rustc nightly) #1\n".to_vec() }
 
 fn cpuinfo() -> Vec<u8> {
     use crate::sync::percpu;
     let n = percpu::online_count();
     let mut s = String::new();
     for c in percpu::online_cpus() {
-        s += &format!("processor\t: {}\nvendor_id\t: rust-os\nmodel name\t: x86_64\ncpu MHz\t\t: {}\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\napicid\t\t: {}\n\n",
+        s += &format!("processor\t: {}\nvendor_id\t: kellos\nmodel name\t: x86_64\ncpu MHz\t\t: {}\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\napicid\t\t: {}\n\n",
             c, crate::time::tsc_mhz(), n, c, n, percpu::cpu(c).apic_id.load(core::sync::atomic::Ordering::Relaxed));
     }
     s.into_bytes()

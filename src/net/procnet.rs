@@ -1,5 +1,5 @@
 //! /proc/net/*: the files `netstat`, `route`, `ifconfig`, `arp` and other tools read,
-//! in Linux's formats, plus `stack` (a rust-os overview: interfaces, DHCP leases,
+//! in Linux's formats, plus `stack` (a kellos overview: interfaces, DHCP leases,
 //! routes, neighbours, sockets).
 use super::addr::*;
 use super::iface::{Dad, LO};

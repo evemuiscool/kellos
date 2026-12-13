@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -13,32 +13,32 @@ use alloc::sync::Arc;
 use alloc::vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
-use rust_os::block::{self, BlockDevice, DiskKind, SIMULATE_BARE_METAL};
-use rust_os::ext2::{self, MountSource};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::block::{self, BlockDevice, DiskKind, SIMULATE_BARE_METAL};
+use kellos::ext2::{self, MountSource};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn ram0() -> Arc<BlockDevice> { block::find("ram0").expect("no ram0: the bootloader didn't load the ramdisk") }
 
 #[test_case]
 fn bootloader_loads_the_ramdisk() {
-    let (virt, len) = rust_os::boot::handover().unwrap().ramdisk.expect("BootInfo has no ramdisk");
+    let (virt, len) = kellos::boot::handover().unwrap().ramdisk.expect("BootInfo has no ramdisk");
     assert_eq!(len, 8 << 20);
-    assert_eq!(rust_os::memory::slot_base(rust_os::boot::RAMDISK_SLOT), virt, "mapped at PML4 slot 450");
+    assert_eq!(kellos::memory::slot_base(kellos::boot::RAMDISK_SLOT), virt, "mapped at PML4 slot 450");
     // Its frames are not free memory.
-    let phys = rust_os::memory::kernel_virt_to_phys(virt).unwrap();
-    assert!(!rust_os::frame::memory_map().iter().any(|r| r.kind == bootloader_api::info::MemoryRegionKind::Usable
+    let phys = kellos::memory::kernel_virt_to_phys(virt).unwrap();
+    assert!(!kellos::frame::memory_map().iter().any(|r| r.kind == bootloader_api::info::MemoryRegionKind::Usable
         && r.start <= phys && phys < r.end), "ramdisk frames are marked usable");
 }
 

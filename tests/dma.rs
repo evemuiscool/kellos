@@ -3,29 +3,29 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::dma::{self, Direction, DmaDevice, DmaError};
-use rust_os::{frame, memory, vmm};
+use kellos::dma::{self, Direction, DmaDevice, DmaError};
+use kellos::{frame, memory, vmm};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 const DEV: DmaDevice = DmaDevice::new("test", None);
 
@@ -117,10 +117,10 @@ fn scatter_gather_limits() {
 
 #[test_case]
 fn scatter_gather_of_user_buffer() {
-    use rust_os::mm::{self, fault, VM_READ, VM_WRITE};
-    use rust_os::process::USER_START;
-    use rust_os::vfs;
-    vfs::rootfs::init(rust_os::programs::PROGRAMS);
+    use kellos::mm::{self, fault, VM_READ, VM_WRITE};
+    use kellos::process::USER_START;
+    use kellos::vfs;
+    vfs::rootfs::init(kellos::programs::PROGRAMS);
     let root = vfs::mount::root_path();
     let f = vfs::namei::open(&root, &root, "/usr/bin/hello", vfs::O_RDONLY, 0).expect("open hello");
     let l = mm::exec::load(&f, "/bin/hello", &[String::from("hello")], &[]).unwrap();
@@ -143,7 +143,7 @@ fn scatter_gather_of_user_buffer() {
 
 #[test_case]
 fn coherent_buffer_mapped_into_user_space() {
-    use rust_os::mm::{self, pt, Vma, VM_READ, VM_WRITE, VM_SHARED, VM_MAYALL};
+    use kellos::mm::{self, pt, Vma, VM_READ, VM_WRITE, VM_SHARED, VM_MAYALL};
     let (v, b) = dma::dma_alloc_coherent(&DEV, 3 * 4096, false).unwrap();
     unsafe { core::ptr::write_volatile((v + 4096 + 8) as *mut u64, 0x5eed) };
     let mm = mm::Mm::new().unwrap();

@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
 
     req[0] = 0;
     strcat(req, "GET "); strcat(req, path); strcat(req, " HTTP/1.0\r\nHost: "); strcat(req, host);
-    strcat(req, "\r\nUser-Agent: rust-os-fetch/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+    strcat(req, "\r\nUser-Agent: kellos-fetch/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n");
     write(fd, req, strlen(req));
 
     int out = 1;

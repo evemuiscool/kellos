@@ -13,9 +13,9 @@
  *   The device's DMA buffer is at device address 0x40000, 4 KiB.
  */
 #define pr_fmt(fmt) "edu: " fmt
-#include <rustos/kernel.h>
-#include <rustos/pci.h>
-#include <rustos/fs.h>
+#include <kellos/kernel.h>
+#include <kellos/pci.h>
+#include <kellos/fs.h>
 #include <uapi/edu.h>
 
 #define EDU_ID 0x00

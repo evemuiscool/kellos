@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: capabilities, a minimal nv-caps.c.
+/* kellos glue for NVIDIA's resource manager: capabilities, a minimal nv-caps.c.
  *
  * RM guards some features (MIG management, profiling, the IMEX fabric) with
  * "capabilities": entries in a tree under /driver/nvidia/capabilities. On Linux each
@@ -8,7 +8,7 @@
  * Here the tree lives in memory only: entries get the same paths and minors as on
  * Linux, but there are no /proc files or nvidia-caps device nodes yet, so no fd can
  * prove a capability (os_nv_cap_validate_and_dup_fd fails). Everyone is root in
- * rust-os, and RM lets administrators through without one. */
+ * kellos, and RM lets administrators through without one. */
 #include "nv-glue.h"
 
 struct nv_cap {

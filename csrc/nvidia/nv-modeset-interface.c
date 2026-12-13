@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: the interface nvidia-modeset uses
+/* kellos glue for NVIDIA's resource manager: the interface nvidia-modeset uses
  * (Linux's kernel-open/nvidia/nv-modeset-interface.c plus nvidia_dev_get/put).
  *
  * nvidia-modeset (csrc/nvidia-modeset) gets this table with nvidia_get_rm_ops(): the
@@ -8,7 +8,7 @@
  * The suspend/resume/remove/probe callbacks it registers are kept but never called:
  * we have no power management or GPU hot-plug, and probe only matters to nvidia-drm. */
 #include "nv-glue.h"
-#include <rustos/fs.h>
+#include <kellos/fs.h>
 #include "nv-modeset-interface.h"
 #include "nv-chardev-numbers.h"
 

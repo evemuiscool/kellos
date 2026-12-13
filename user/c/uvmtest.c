@@ -1,4 +1,4 @@
-/* Drives /dev/nvidia-uvm (NVIDIA's nvidia-uvm, RUSTOS_NVIDIA_UVM=1) from user space the
+/* Drives /dev/nvidia-uvm (NVIDIA's nvidia-uvm, KELLOS_NVIDIA_UVM=1) from user space the
  * way CUDA starts with it: UVM_INITIALIZE, then managed memory: a mapping of the UVM
  * file at offset == its address, whose pages UVM's fault handler supplies (on the CPU:
  * no GPU is needed). Covers faults, a split by munmap, the checks UVM's mmap makes, and

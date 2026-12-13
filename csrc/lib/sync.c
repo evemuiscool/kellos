@@ -1,6 +1,6 @@
 /* Mutexes, semaphores and completions, built on the kernel's spinlocks and wait
  * queues (so every sleep goes through might_sleep and the scheduler's wait protocol). */
-#include <rustos/kernel.h>
+#include <kellos/kernel.h>
 
 /* ---------------- mutex ---------------- */
 

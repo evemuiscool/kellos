@@ -1,8 +1,8 @@
 /* Character devices, user memory and mmap for kernel C code. */
-#ifndef RUSTOS_FS_H
-#define RUSTOS_FS_H
+#ifndef KELLOS_FS_H
+#define KELLOS_FS_H
 
-#include <rustos/kernel.h>
+#include <kellos/kernel.h>
 
 /* ---------------- user memory ---------------- */
 
@@ -98,8 +98,8 @@ void fput(struct file *f);
 #define VM_DONTEXPAND 0x40000UL
 #define VM_DONTDUMP 0x4000000UL
 
-/* Page protections carry just a cache type here (RK_CACHE_* in rustos/io.h). */
-/* Page protections: a cache type (RK_CACHE_* in rustos/io.h) in the low bits, and
+/* Page protections carry just a cache type here (RK_CACHE_* in kellos/io.h). */
+/* Page protections: a cache type (RK_CACHE_* in kellos/io.h) in the low bits, and
  * RK_PGPROT_WRITE if pages are mapped writable. Only vm_insert_page looks at the write
  * bit (Linux's vm_get_page_prot); the other mapping calls take writability from the
  * VMA's flags. */
@@ -144,7 +144,7 @@ struct vm_fault {
     unsigned long pgoff;        /* vm_pgoff + page index of the address in the VMA */
     unsigned long address;      /* page-aligned faulting address */
     struct page *page;          /* unused here: return a pfn, or map pages yourself */
-    unsigned long pfn;          /* rust-os: the frame to map when returning RK_FAULT_PFN */
+    unsigned long pfn;          /* kellos: the frame to map when returning RK_FAULT_PFN */
 };
 /* What fault returns: */
 #define RK_FAULT_PFN 0           /* map vmf->pfn (no page reference: the driver keeps it alive until close) */

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared libraries for rust-os: musl's libc.so (which is also its dynamic linker) and
+# Shared libraries for kellos: musl's libc.so (which is also its dynamic linker) and
 # dynamically linked test programs from user/dyn/.
 #   tools/build-dynamic.sh   -> user/prebuilt/dynroot/  (a tree the kernel embeds in /)
 #     lib/ld-musl-x86_64.so.1   musl 1.2.5 libc.so: dynamic linker + C library

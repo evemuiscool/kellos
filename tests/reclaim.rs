@@ -3,32 +3,32 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{allocator, frame, vfs, programs, serial_println, tty};
+use kellos::process::{self, exited};
+use kellos::{allocator, frame, vfs, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn run(argv: &[&str]) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
@@ -45,7 +45,7 @@ fn reclaims(argv: &[&str], slack: u64) {
     assert_eq!(st, exited(0), "{}", out);
     let before = frame::free_frames();
     let heap_before = allocator::heap_free_bytes();
-    let t0 = rust_os::task::timer::uptime_ms();
+    let t0 = kellos::task::timer::uptime_ms();
     let (st, out) = run(argv);
     assert_eq!(st, exited(0), "{}", out);
     let after = frame::free_frames();
@@ -53,7 +53,7 @@ fn reclaims(argv: &[&str], slack: u64) {
     serial_println!(
         "[reclaim] {:?}: free before {} KiB, lowest during {} KiB, after {} KiB (diff {} frames), heap free {} -> {} KiB, {} ms",
         argv, before * 4, min_kb, after * 4, before as i64 - after as i64,
-        heap_before / 1024, allocator::heap_free_bytes() / 1024, rust_os::task::timer::uptime_ms() - t0);
+        heap_before / 1024, allocator::heap_free_bytes() / 1024, kellos::task::timer::uptime_ms() - t0);
     assert!(after + slack >= before, "{:?} leaked {} frames", argv, before - after);
     assert!(allocator::heap_free_bytes() + 256 * 1024 >= heap_before, "{:?} leaked kernel heap", argv);
 }

@@ -1,5 +1,5 @@
 /*
- * rust-os: the part of NVIDIA's nv-linux.h (and nv-mm.h) that nvidia-uvm uses. The
+ * kellos: the part of NVIDIA's nv-linux.h (and nv-mm.h) that nvidia-uvm uses. The
  * real header pulls in the whole Linux kernel; UVM needs only these few helpers.
  */
 #ifndef _NV_LINUX_H_

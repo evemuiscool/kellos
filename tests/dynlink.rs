@@ -5,33 +5,33 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{ext2, vfs, programs, serial_println, tty};
+use kellos::process::{self, exited};
+use kellos::{ext2, vfs, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn have_musl() -> bool {
     let ok = programs::ROOT_FILES.iter().any(|(p, _, _)| *p == "/lib/ld-musl-x86_64.so.1");
@@ -64,7 +64,7 @@ fn expect(out: &str, wants: &[&str]) {
 fn musl_dynamic_program() {
     if !have_musl() { return; }
     let (st, out) = sh("dynhello one; echo \"exit=$?\"\nexit 0\n");
-    expect(&out, &["hello, rust-os, from libdemo.so", "ctor=1 counter=41", "tls=101,102", "apply=43",
+    expect(&out, &["hello, kellos, from libdemo.so", "ctor=1 counter=41", "tls=101,102", "apply=43",
                    "alloc=zzzzz", "phdr_libdemo=1", "pie=1 at_base=1 execfn=/usr/bin/dynhello",
                    "argc=2 argv0=dynhello", "libdemo: destructor ran", "exit=0"]);
     assert_eq!(st, exited(0), "{}", out);
@@ -86,7 +86,7 @@ fn musl_ldso_run_directly() {
     if !have_musl() { return; }
     let (st, out) = sh("/lib/ld-musl-x86_64.so.1 /usr/bin/dynhello two three; echo \"exit=$?\"\n\
                         ln -s /lib/ld-musl-x86_64.so.1 /tmp/ldd; /tmp/ldd /usr/bin/dynhello\nexit 0\n");
-    expect(&out, &["hello, rust-os, from libdemo.so", "argc=3", "exit=0", "libdemo.so => /usr/lib/libdemo.so"]);
+    expect(&out, &["hello, kellos, from libdemo.so", "argc=3", "exit=0", "libdemo.so => /usr/lib/libdemo.so"]);
     assert_eq!(st, exited(0), "{}", out);
 }
 

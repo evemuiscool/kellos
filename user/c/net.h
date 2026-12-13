@@ -1,4 +1,4 @@
-/* Sockets + a tiny DNS resolver for rust-os user programs (works on Linux too). */
+/* Sockets + a tiny DNS resolver for kellos user programs (works on Linux too). */
 #pragma once
 #include "sys.h"
 
@@ -66,7 +66,7 @@ static inline long monotonic_us(void) {
     return ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
-/* First "nameserver" in /etc/resolv.conf (rust-os: 10.0.2.3, QEMU's DNS forwarder). */
+/* First "nameserver" in /etc/resolv.conf (kellos: 10.0.2.3, QEMU's DNS forwarder). */
 static inline void nameserver(unsigned char ip[4]) {
     static char buf[1024];
     unsigned char def[4] = {10, 0, 2, 3};

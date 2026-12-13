@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Write target/usb/rust-os-usb.img (tools/mkusb.sh) to a USB stick, keeping the
-# stick's RUSTOS-DATA partition: the ext2 filesystem rust-os mounts at /root, so the
+# Write target/usb/kellos-usb.img (tools/mkusb.sh) to a USB stick, keeping the
+# stick's KELLOS-DATA partition: the ext2 filesystem kellos mounts at /root, so the
 # home directory survives reboots and reflashing.
 #
 #   sudo tools/flashusb.sh /dev/sdX [--data-size SIZE] [--wipe-data] [--yes]
@@ -8,14 +8,14 @@
 #
 # Layout after flashing:
 #   1 EFI system partition (bootloader, kernel, ramdisk)    \  from the image,
-#   2 RUSTOS-LOG (16 MiB kernel log, tools/usblog.py)         /  rewritten every flash
-#   3 RUSTOS-DATA (ext2, /root on rust-os), starting at 4 GiB: kept as it is when the
+#   2 KELLOS-LOG (16 MiB kernel log, tools/usblog.py)         /  rewritten every flash
+#   3 KELLOS-DATA (ext2, /root on kellos), starting at 4 GiB: kept as it is when the
 #     stick already has one there; otherwise made (--data-size, default 8 GiB, or
 #     "rest" for the rest of the stick) and formatted.
 #
 # The kernel writes only partitions 2 and 3 of the stick (block.rs): name and type GUID
 # must both match. A kept data partition is checked (and repaired) with e2fsck -p,
-# since rust-os on bare metal is usually switched off without unmounting. On rust-os,
+# since kellos on bare metal is usually switched off without unmounting. On kellos,
 # `sync` or `reboot` first is kinder to it (writeback also runs every 5 s).
 #
 #   --wipe-data  make the data partition afresh even if one exists (erases /root)
@@ -23,9 +23,10 @@
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMG="$ROOT/target/usb/rust-os-usb.img"
-DATA_TYPE=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC   # block::GUID_RUSTOS_DATA
-DATA_NAME=RUSTOS-DATA
+IMG="$ROOT/target/usb/kellos-usb.img"
+DATA_TYPE=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC   # block::GUID_KELLOS_DATA
+DATA_NAME=KELLOS-DATA
+OLD_DATA_NAME=RUSTOS-DATA                          # sticks flashed before the rename: kept, relabelled
 DATA_START=$((4 << 21))                           # 4 GiB, in 512-byte sectors
 
 dev="" data_size=8G wipe=false yes=false
@@ -60,15 +61,15 @@ img_bytes=$(stat -c %s "$IMG")
 img_sectors=$(( (img_bytes + 511) / 512 ))
 [ "$img_sectors" -lt "$DATA_START" ] || die "the image ($((img_bytes >> 20)) MiB) reaches the data partition at 4 GiB"
 
-# An existing data partition (name and type both ours).
+# An existing data partition (name and type both ours; the old name counts too).
 old=$(sfdisk -J "$dev" 2>/dev/null | python3 -c '
 import json, sys
 try: t = json.load(sys.stdin)["partitiontable"]
 except Exception: sys.exit(0)
 for p in t.get("partitions", []):
-    if p.get("name") == sys.argv[1] and p.get("type", "").upper() == sys.argv[2]:
+    if p.get("name") in sys.argv[1].split(",") and p.get("type", "").upper() == sys.argv[2]:
         print(p["start"], p["size"]); break
-' "$DATA_NAME" "$DATA_TYPE" || true)
+' "$DATA_NAME,$OLD_DATA_NAME" "$DATA_TYPE" || true)
 
 keep=false
 if [ -n "$old" ] && ! $wipe; then
@@ -88,8 +89,8 @@ fi
 
 echo "Stick:  $dev  $(lsblk -dno SIZE,MODEL "$dev" | xargs)"
 echo "Image:  $IMG ($((img_bytes >> 20)) MiB) -> partitions 1-2"
-if $keep; then echo "Data:   keeping RUSTOS-DATA at sector $start, $((size >> 11)) MiB (your /root)"
-else echo "Data:   NEW RUSTOS-DATA at sector $start, $((size >> 11)) MiB, formatted ext2"; fi
+if $keep; then echo "Data:   keeping KELLOS-DATA at sector $start, $((size >> 11)) MiB (your /root)"
+else echo "Data:   NEW KELLOS-DATA at sector $start, $((size >> 11)) MiB, formatted ext2"; fi
 echo "Everything else on $dev is erased."
 if ! $yes; then
   read -r -p "Type yes to write $dev: " ans
@@ -117,7 +118,7 @@ if $keep; then
     *) die "e2fsck on $part exit code $rc: run e2fsck -f $part by hand, or --wipe-data" ;;
   esac
 else
-  mkfs.ext2 -q -F -b 4096 -O ^dir_index -L rustos-data "$part"
+  mkfs.ext2 -q -F -b 4096 -O ^dir_index -L kellos-data "$part"
   echo "data: $part formatted"
 fi
 sync

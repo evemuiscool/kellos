@@ -1,20 +1,20 @@
 # C in the kernel
 
-Freestanding C code linked into the rust-os kernel. It exists so that large portable C
+Freestanding C code linked into the kellos kernel. It exists so that large portable C
 code bases written for other kernels can be brought in with an OS layer of our own.
 The main target is the OS-independent core of NVIDIA's open-gpu-kernel-modules
 (`nv-kernel.o`), on the way to accelerated 3D graphics on the RTX 2080 Ti.
 
 ```
 csrc/
-  include/rustos/   the kernel C API: types.h kernel.h io.h pci.h fs.h
+  include/kellos/   the kernel C API: types.h kernel.h io.h pci.h fs.h
   include/uapi/     ioctl interfaces shared with user programs (no kernel types)
   include/*.h       string.h, limits.h (there is no libc)
   lib/              C runtime: vsprintf, string, mutex/semaphore/completion, printk,
                     libgcc helpers, the ABI layout table
   drivers/          C drivers (edu.c: QEMU's edu device, the reference driver)
   tests/            self-tests called from tests/kernel_c*.rs
-  nvidia/           glue for NVIDIA's nv-kernel.o, only with RUSTOS_NVIDIA (nvidia/README.md)
+  nvidia/           glue for NVIDIA's nv-kernel.o, only with KELLOS_NVIDIA (nvidia/README.md)
 ```
 
 The Rust half is `src/kc/` (`mod.rs` init/logging/time, `mem.rs`, `sync.rs`, `pci.rs`,
@@ -40,7 +40,7 @@ Flags (as Linux and NVIDIA build kernel objects):
 | `-ffunction-sections -fdata-sections` | so unused code is collected |
 | `-Wall -Wextra -Werror` | our own code only (prebuilt objects aren't recompiled) |
 
-`RUSTOS_KC_CFLAGS="..."` appends flags. **Prebuilt objects**: `RUSTOS_KC_OBJECTS="a.o
+`KELLOS_KC_CFLAGS="..."` appends flags. **Prebuilt objects**: `KELLOS_KC_OBJECTS="a.o
 b.o"` links relocatable objects built elsewhere (e.g. `ld -r` output such as
 `nv-kernel.o`), compiled with the same code model and ABI flags. Their `module_init`
 calls run like ours.

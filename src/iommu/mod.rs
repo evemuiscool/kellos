@@ -12,7 +12,7 @@
 //! (pass-through) entry: the NVIDIA driver, whose glue gives the GPU physical
 //! addresses.
 //!
-//! Build-time policy, `RUSTOS_IOMMU`: `on` (default: translate), `pt` (every device
+//! Build-time policy, `KELLOS_IOMMU`: `on` (default: translate), `pt` (every device
 //! passed through: the IOMMU is enabled but translates nothing), `off` (left disabled).
 pub mod amd;
 pub mod iova;
@@ -32,7 +32,7 @@ use spin::Once;
 pub enum Policy { Off, Passthrough, Translate }
 
 pub fn policy() -> Policy {
-    match option_env!("RUSTOS_IOMMU") {
+    match option_env!("KELLOS_IOMMU") {
         Some("off") | Some("0") => Policy::Off,
         Some("pt") | Some("passthrough") => Policy::Passthrough,
         _ => Policy::Translate,
@@ -135,7 +135,7 @@ pub fn init() -> String {
         Ok(i) => i,
         Err(e) => return alloc::format!("IVRS unusable: {}", e),
     };
-    if pol == Policy::Off { return alloc::format!("{} AMD IOMMU(s) left off (RUSTOS_IOMMU=off)", ivrs.iommus.len()); }
+    if pol == Policy::Off { return alloc::format!("{} AMD IOMMU(s) left off (KELLOS_IOMMU=off)", ivrs.iommus.len()); }
     let mut units = Vec::new();
     for h in ivrs.iommus.iter().filter(|h| h.segment == 0) {
         match amd::AmdIommu::new(h) {
@@ -191,7 +191,7 @@ pub fn init() -> String {
             if u.np_cache() { ", NpCache" } else { "" }, if u.msi.load(Ordering::Relaxed) { "" } else { " polled" }));
     }
     let _ = core::fmt::Write::write_fmt(&mut s, format_args!("{}, {}-bit I/O addresses, {} pass-through, {} unity-mapped",
-        if pol == Policy::Passthrough { "pass-through (RUSTOS_IOMMU=pt)" } else { "translating" },
+        if pol == Policy::Passthrough { "pass-through (KELLOS_IOMMU=pt)" } else { "translating" },
         amd::IOVA_BITS, identity, eager));
     s
 }

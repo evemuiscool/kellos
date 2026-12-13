@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build Trinity, the Linux syscall fuzzer (github.com/kernelslacker/trinity), as a static
-# glibc binary and install it onto an ext2 image (default disk.img). In rust-os it is
+# glibc binary and install it onto an ext2 image (default disk.img). In kellos it is
 #   /disk/bin/trinity          (on PATH)
 #   /disk/trinity/             a scratch directory to run it in (its victim files, logs)
 # The source is cloned into third_party/trinity-src (pinned below; TRINITY_REV=... to
-# change) and built there. ~/rust-os-fuzz/trinity.sh boots rust-os and runs it.
+# change) and built there. ~/rust-os-fuzz/trinity.sh boots kellos and runs it.
 #
 #   tools/install-trinity.sh [image]
 #
@@ -24,7 +24,7 @@ if [ "$(git -C "$src" rev-parse HEAD)" != "$(git -C "$src" rev-parse "$rev^{comm
     git -C "$src" fetch -q origin || true
     git -C "$src" checkout -q "$rev"
 fi
-# Static: rust-os runs it without any of the host's shared libraries. The Makefile appends
+# Static: kellos runs it without any of the host's shared libraries. The Makefile appends
 # its own flags to LDFLAGS from the environment (passing it on the make command line would
 # replace them).
 if [ ! -x "$src/trinity" ] || [ -n "$(find "$src" -name '*.[ch]' -newer "$src/trinity" -print -quit)" ]; then

@@ -12,7 +12,7 @@
 //! route, a user-space DHCP client), which stops the kernel client on that interface.
 //!
 //! Netconsole: kernel log lines (klog.rs) go out as UDP datagrams to a collector set at
-//! build time (`RUSTOS_NETCONSOLE=ip:port cargo build`) or in `/disk/etc/netconsole.conf`.
+//! build time (`KELLOS_NETCONSOLE=ip:port cargo build`) or in `/disk/etc/netconsole.conf`.
 //!
 //! Packets are processed by whoever calls `poll()`: the NIC interrupt's tasklet, a
 //! timer-driven work item, and any process inside a socket system call.
@@ -379,9 +379,9 @@ pub fn parse_target(s: &str) -> Option<(Ip, u16)> {
     Some((out, port))
 }
 
-/// Collector from the build: `RUSTOS_NETCONSOLE=10.0.2.2:6666 cargo build`.
+/// Collector from the build: `KELLOS_NETCONSOLE=10.0.2.2:6666 cargo build`.
 fn netconsole_build_config() -> Option<(Ip, u16)> {
-    let t = option_env!("RUSTOS_NETCONSOLE").and_then(parse_target);
+    let t = option_env!("KELLOS_NETCONSOLE").and_then(parse_target);
     if let Some((ip, port)) = t { crate::serial_println!("[netconsole] built in: {}:{}", fmt_ip(ip), port); }
     t
 }

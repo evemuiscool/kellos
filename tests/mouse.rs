@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -15,28 +15,28 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::drivers::input::{self, psmouse};
-use rust_os::drivers::usb;
-use rust_os::process::{self, exited};
-use rust_os::task::keyboard;
-use rust_os::{entry_point, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
+use kellos::drivers::input::{self, psmouse};
+use kellos::drivers::usb;
+use kellos::process::{self, exited};
+use kellos::task::keyboard;
+use kellos::{entry_point, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     keyboard::init();
     serial_println!("[test] usb: {}", usb::init());
     // The xHCI event ring and the device nodes are serviced by work items.
     process::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn exists(path: &str) -> bool {
     let root = vfs::mount::root_path();
@@ -50,15 +50,15 @@ fn ctl(cmd: &str) {
     }
     // QEMU's mouse queues are short (16 entries): let the guest take each event. "key"
     // is a press, 50 ms, a release: wait for the release too.
-    rust_os::timer::msleep(if cmd.starts_with("key") { 150 } else { 30 });
+    kellos::timer::msleep(if cmd.starts_with("key") { 150 } else { 30 });
 }
 
 /// Wait (up to `secs`) until `f` holds, sleeping between checks so the workers run.
 fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
-    let end = rust_os::time::tsc_deadline_ms(secs * 1000);
-    while !rust_os::time::tsc_passed(end) {
+    let end = kellos::time::tsc_deadline_ms(secs * 1000);
+    while !kellos::time::tsc_passed(end) {
         if f() { return true; }
-        rust_os::timer::msleep(5);
+        kellos::timer::msleep(5);
     }
     f()
 }
@@ -274,7 +274,7 @@ fn ps2_keyboard_grab_keeps_keys_from_the_console() {
     let (st, out) = mousetest(&["keys", &dev, "2", "grab"], || input::clients(m) >= 2, || ctl("key e"));
     assert_eq!(st, exited(0), "{}", out);
     assert!(out.contains("key=18:1 key=18:0"), "{}", out);
-    rust_os::timer::msleep(200);
+    kellos::timer::msleep(200);
     assert_eq!(console_chars(), "", "a grabbed keyboard types nothing on the console");
     // Ungrabbed again: the console types.
     ctl("key r");

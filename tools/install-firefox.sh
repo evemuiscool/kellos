@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Put the host's Firefox ESR on a rust-os disk image (default disk.img), with the GTK
-# files it needs at their Debian paths, and /disk/bin/firefox to start it. rust-os's
+# Put the host's Firefox ESR on a kellos disk image (default disk.img), with the GTK
+# files it needs at their Debian paths, and /disk/bin/firefox to start it. kellos's
 # /usr/share, /usr/lib/firefox-esr and /usr/lib/x86_64-linux-gnu are links into /disk.
 #
 #   /usr/lib/firefox-esr/                    Firefox itself
@@ -12,7 +12,7 @@
 #                                            dlopens libasound and plays to "default")
 #   /bin/firefox                             sets the environment and runs it
 #
-# Firefox shows through wlbridge (rust-os-gui), which sets WAYLAND_DISPLAY:
+# Firefox shows through wlbridge (kellos-gui), which sets WAYLAND_DISPLAY:
 #   /disk/gui/wlbridge --exec /disk/bin/firefox [URL]
 #
 # The image is rebuilt rather than patched (~400 MB, thousands of files): its files are
@@ -74,7 +74,7 @@ mkdir -p "$stage/usr/share/X11"
 rm -rf "$stage/usr/share/X11/xkb"
 cp -aL /usr/share/X11/xkb "$stage/usr/share/X11/"
 # alsa-lib's own config only: not alsa.conf.d, whose drop-ins point "default" at
-# PipeWire/PulseAudio plugins rust-os doesn't have (cubeb then fails to open).
+# PipeWire/PulseAudio plugins kellos doesn't have (cubeb then fails to open).
 rm -rf "$stage/usr/share/alsa"
 mkdir -p "$stage/usr/share/alsa"
 cp -aL /usr/share/alsa/alsa.conf /usr/share/alsa/cards /usr/share/alsa/pcm /usr/share/alsa/ctl "$stage/usr/share/alsa/"
@@ -82,11 +82,11 @@ rm -rf "$stage/usr/share/glib-2.0/schemas"
 cp -aL /usr/share/glib-2.0/schemas "$stage/usr/share/glib-2.0/"
 rm -rf "$stage/etc/fonts"
 cp -aL /etc/fonts "$stage/etc/fonts"
-# rust-os's /etc is built into the kernel: point fontconfig at this copy
+# kellos's /etc is built into the kernel: point fontconfig at this copy
 # (FONTCONFIG_FILE, and FONTCONFIG_PATH for its relative include of conf.d).
-mkdir -p "$stage/usr/share/firefox-rustos"
-cat > "$stage/usr/share/firefox-rustos/user.js" <<'JS'
-// rust-os: software rendering, no sandbox (no seccomp or namespaces), no telemetry
+mkdir -p "$stage/usr/share/firefox-kellos"
+cat > "$stage/usr/share/firefox-kellos/user.js" <<'JS'
+// kellos: software rendering, no sandbox (no seccomp or namespaces), no telemetry
 // or first-run pages, the system title bar (the compositor draws it).
 user_pref("gfx.webrender.software", true);
 user_pref("layers.acceleration.disabled", true);
@@ -107,20 +107,20 @@ user_pref("browser.dom.window.dump.enabled", false);
 user_pref("browser.urlbar.loglevel", "Warn");
 JS
 # Default prefs (apply to existing profiles too, unlike user.js): sound through ALSA.
-cat > "$stage/usr/lib/firefox-esr/defaults/pref/rustos.js" <<'JS'
-// rust-os (tools/install-firefox.sh): no PulseAudio or PipeWire, so cubeb plays to ALSA.
+cat > "$stage/usr/lib/firefox-esr/defaults/pref/kellos.js" <<'JS'
+// kellos (tools/install-firefox.sh): no PulseAudio or PipeWire, so cubeb plays to ALSA.
 pref("media.cubeb.backend", "alsa");
 JS
 cat > "$stage/bin/firefox" <<'SH'
 #!/bin/sh
-# Firefox on rust-os (tools/install-firefox.sh). Run it under wlbridge:
+# Firefox on kellos (tools/install-firefox.sh). Run it under wlbridge:
 #   /disk/gui/wlbridge --exec /disk/bin/firefox [URL]
 export HOME=${HOME:-/root}
 [ -d "$HOME" ] || HOME=/tmp
-prof=$HOME/.firefox-rustos
+prof=$HOME/.firefox-kellos
 mkdir -p "$prof"
 # Always the current user.js: its prefs are re-applied at every start.
-cp -f /usr/share/firefox-rustos/user.js "$prof/user.js"
+cp -f /usr/share/firefox-kellos/user.js "$prof/user.js"
 # Output to a log, not the terminal or console (console writes are slow: serial port).
 # Run with stdout redirected to keep it.
 if [ -t 1 ]; then echo "firefox: output in /tmp/firefox.log"; exec >>/tmp/firefox.log 2>&1; fi

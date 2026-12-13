@@ -1,4 +1,4 @@
-/* A first CUDA program for rust-os, built by tools/install-cuda.sh with NVIDIA's nvcc
+/* A first CUDA program for kellos, built by tools/install-cuda.sh with NVIDIA's nvcc
  * (SASS for sm_75, the RTX 2080 Ti, so libcuda needs no JIT; cudart linked statically)
  * and run against NVIDIA's libcuda on our nvidia + nvidia-uvm. Each stage prints a
  * line before it starts, so the last line shows how far it got:

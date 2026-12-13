@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: the character devices, major 195.
+/* kellos glue for NVIDIA's resource manager: the character devices, major 195.
  *
  * /dev/nvidiactl (minor 255) is the control device: user space opens it first,
  * checks the driver version, and allocates its RM client on it. It needs no GPU.
@@ -17,7 +17,7 @@
  * power-management lock around each ioctl; neither applies until GPUs are probed and
  * suspend exists. */
 #include "nv-glue.h"
-#include <rustos/fs.h>
+#include <kellos/fs.h>
 #include "nv-ioctl.h"
 #include "nv-chardev-numbers.h"
 

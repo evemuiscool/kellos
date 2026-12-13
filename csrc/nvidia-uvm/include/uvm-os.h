@@ -1,9 +1,9 @@
 /*
- * rust-os: the Linux kernel API as nvidia-uvm uses it. Every <linux/...h> and <asm/...h>
+ * kellos: the Linux kernel API as nvidia-uvm uses it. Every <linux/...h> and <asm/...h>
  * header that UVM includes is a one-line file including this one, so this is the whole of
  * "Linux" UVM sees. It is written for UVM only: what UVM does not use is left out.
  *
- * Built on the kernel C API (csrc/include/rustos); rk_* functions are Rust (src/kc/),
+ * Built on the kernel C API (csrc/include/kellos); rk_* functions are Rust (src/kc/),
  * the out-of-line rest is in csrc/nvidia-uvm/uvm-os.c.
  *
  * No Linux kernel config option is defined, so UVM's HMM, ATS/SVA, mmu-notifier,
@@ -11,13 +11,13 @@
  * (UVM_IS_CONFIG_HMM() and friends are 0). The conftest results UVM tests are in
  * the conftest directory next to this file.
  */
-#ifndef RUSTOS_UVM_OS_H
-#define RUSTOS_UVM_OS_H
+#ifndef KELLOS_UVM_OS_H
+#define KELLOS_UVM_OS_H
 
-#include <rustos/kernel.h>
-#include <rustos/io.h>
-#include <rustos/pci.h>
-#include <rustos/fs.h>
+#include <kellos/kernel.h>
+#include <kellos/io.h>
+#include <kellos/pci.h>
+#include <kellos/fs.h>
 
 
 /* ---------------- compiler and basic helpers ---------------- */
@@ -912,7 +912,7 @@ static inline dma_addr_t sg_page_iter_dma_address(struct sg_dma_page_iter *it) {
 
 /* ---------------- files, procfs, character devices ---------------- */
 
-/* Linux-shaped file operations, as UVM writes them (fs.h has rust-os's own: cdev_add
+/* Linux-shaped file operations, as UVM writes them (fs.h has kellos's own: cdev_add
  * in uvm-os.c bridges the two). */
 #define file_operations linux_file_operations
 struct inode;

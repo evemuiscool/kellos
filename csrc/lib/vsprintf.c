@@ -1,6 +1,6 @@
 /* printf-family formatting: C99 conversions d i u o x X c s p %, flags - + space # 0,
  * width and precision (numbers or *), lengths hh h l ll z t j L q. %n is refused. */
-#include <rustos/kernel.h>
+#include <kellos/kernel.h>
 
 struct out { char *buf; size_t size, len; };
 

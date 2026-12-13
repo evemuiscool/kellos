@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: ACPI methods. rust-os parses ACPI tables
+/* kellos glue for NVIDIA's resource manager: ACPI methods. kellos parses ACPI tables
  * but has no AML interpreter, so every method is unsupported - the same answers as
  * NVIDIA's own glue on a Linux kernel without ACPI events (kernel-open/nvidia/
  * nv-acpi.c, !NV_LINUX_ACPI_EVENTS_SUPPORTED). RM falls back to defaults for _DSM

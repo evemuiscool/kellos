@@ -387,14 +387,14 @@ unsafe extern "C" fn syscall_entry() {
 
 pub static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Set once any process has been traced (RUSTOS_STRACE=1), so untraced runs never look.
+/// Set once any process has been traced (KELLOS_STRACE=1), so untraced runs never look.
 pub static STRACE_USED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Syscall tracing for programs we can't see into (NVIDIA's closed libraries on bare
 /// metal, where the kernel log on the USB stick is all there is): run a program with
-/// RUSTOS_STRACE=1 in its environment and the kernel logs, for it and its children,
+/// KELLOS_STRACE=1 in its environment and the kernel logs, for it and its children,
 /// every syscall that takes a path (with the path), every ioctl, and every call that
-/// fails: `[strace] pid name nr(args) [path] = result`. RUSTOS_STRACE=2 logs every
+/// fails: `[strace] pid name nr(args) [path] = result`. KELLOS_STRACE=2 logs every
 /// syscall.
 mod strace {
     use super::nr;
@@ -996,7 +996,7 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
 
 fn sys_uname(buf: u64) -> SysResult {
     let mut out = [0u8; 65 * 6];
-    let fields: [&[u8]; 6] = [b"rust-os", b"rust-os", b"0.2.0", b"#1 rust-os", b"x86_64", b"(none)"];
+    let fields: [&[u8]; 6] = [b"kellos", b"kellos", b"0.2.0", b"#1 kellos", b"x86_64", b"(none)"];
     for (i, f) in fields.iter().enumerate() { out[i * 65..i * 65 + f.len()].copy_from_slice(f); }
     copy_to_user(buf, &out)?;
     Ok(0)
@@ -1206,7 +1206,7 @@ fn cap_header(hdrp: u64) -> Result<(usize, i32), i64> {
 }
 
 /// capget(2): this process's (or another's) effective, permitted and inheritable sets.
-/// rust-os keeps them (fork inherits, capset lowers) but does not enforce them.
+/// kellos keeps them (fork inherits, capset lowers) but does not enforce them.
 fn sys_capget(hdrp: u64, datap: u64) -> SysResult {
     let (n, pid) = match cap_header(hdrp) {
         Ok(v) => v,

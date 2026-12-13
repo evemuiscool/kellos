@@ -10,7 +10,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -20,26 +20,26 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
-use rust_os::mm::swap;
-use rust_os::process::{self, exited};
-use rust_os::{block, entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, frame, programs, serial_println, tty, vfs};
+use kellos::mm::swap;
+use kellos::process::{self, exited};
+use kellos::{block, entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{ext2, frame, programs, serial_println, tty, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Run a script with BusyBox ash.
 fn ash(script: &str) -> (i32, String) {
@@ -84,11 +84,11 @@ fn a_swap_partition_holds_more_than_ram() {
     assert!(total > 120_000 && free == total, "swap {} free {}", total, free);
     stats("after swapon");
     let out0 = swap::PSWPOUT.load(Ordering::Relaxed);
-    let t0 = rust_os::task::timer::uptime_ms();
+    let t0 = kellos::task::timer::uptime_ms();
     // 300 MiB in a 256 MiB machine, then a child rewriting half of it (150 MiB more).
     let (st, out) = ash("/usr/bin/swaptest 300 1\nexit $?\n");
     serial_println!("{}", out);
-    stats(&format!("after swaptest ({} ms)", rust_os::task::timer::uptime_ms() - t0));
+    stats(&format!("after swaptest ({} ms)", kellos::task::timer::uptime_ms() - t0));
     assert_eq!(st, exited(0), "{}", out);
     assert!(out.contains("swaptest ok"), "{}", out);
     assert!(swap::PSWPOUT.load(Ordering::Relaxed) - out0 > 20_000, "hardly anything was swapped out");
@@ -114,10 +114,10 @@ fn b_swap_file_and_swapoff_with_pages_in_use() {
     stats("after swapon of the file");
     // The file (priority 5) fills first; swapoff of it then has 64 MiB to bring back
     // while the program's other pages are swapped out to the partition.
-    let t0 = rust_os::task::timer::uptime_ms();
+    let t0 = kellos::task::timer::uptime_ms();
     let (st, out) = ash("/usr/bin/swaptest 280 0 /disk/swapfile\nexit $?\n");
     serial_println!("{}", out);
-    stats(&format!("after swaptest with swapoff ({} ms)", rust_os::task::timer::uptime_ms() - t0));
+    stats(&format!("after swaptest with swapoff ({} ms)", kellos::task::timer::uptime_ms() - t0));
     assert_eq!(st, exited(0), "{}", out);
     assert!(out.contains("swapoff /disk/swapfile ok") && out.contains("swaptest ok"), "{}", out);
     let (st, out) = ash("cat /proc/swaps\nif echo x >> /disk/swapfile; then echo write-ok; fi\nrm /disk/swapfile\nexit 0\n");

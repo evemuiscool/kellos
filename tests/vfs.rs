@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -12,12 +12,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process;
-use rust_os::syscall::errno::*;
-use rust_os::vfs::mount::{self, Path};
-use rust_os::vfs::namei::{self, RENAME_EXCHANGE, RENAME_NOREPLACE};
-use rust_os::vfs::{self, dentry, pagecache, tmpfs, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_WRONLY};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::process;
+use kellos::syscall::errno::*;
+use kellos::vfs::mount::{self, Path};
+use kellos::vfs::namei::{self, RENAME_EXCHANGE, RENAME_NOREPLACE};
+use kellos::vfs::{self, dentry, pagecache, tmpfs, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_WRONLY};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
@@ -25,8 +25,8 @@ static TMPFS: tmpfs::TmpfsType = tmpfs::TmpfsType("tmpfs");
 static HELLO: &[u8] = b"hello from the kernel image\n";
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     process::init();
     mount::register_fs(&TMPFS);
     let (sb, root) = tmpfs::new_instance("rootfs", 0, 0o755);
@@ -35,11 +35,11 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     tmpfs::add_dir(&root, "mnt", 0o755);
     mount::set_root(sb, root);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn root() -> Path { mount::root_path() }
 

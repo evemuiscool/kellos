@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -13,25 +13,25 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, programs, serial_println, tty, vfs};
+use kellos::process::{self, exited};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{ext2, programs, serial_println, tty, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     ext2::init().expect("scratch disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 #[test_case]
 fn stress_then_stop_without_sync() {

@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -16,30 +16,30 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::block::{self, BlockDevice};
-use rust_os::process::{self, exited};
-use rust_os::sync::SpinLockNoIrq;
-use rust_os::syscall::errno::*;
-use rust_os::vfs::mount::{self, Path, MS_RDONLY};
-use rust_os::vfs::namei;
-use rust_os::vfs::{self, O_RDONLY};
-use rust_os::{entry_point, ext2, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
+use kellos::block::{self, BlockDevice};
+use kellos::process::{self, exited};
+use kellos::sync::SpinLockNoIrq;
+use kellos::syscall::errno::*;
+use kellos::vfs::mount::{self, Path, MS_RDONLY};
+use kellos::vfs::namei;
+use kellos::vfs::{self, O_RDONLY};
+use kellos::{entry_point, ext2, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn root() -> Path { mount::root_path() }
 fn lookup(path: &str) -> vfs::Result<Path> { namei::lookup_path(&root(), &root(), path, namei::FOLLOW) }

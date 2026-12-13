@@ -1,7 +1,7 @@
 /* What NVIDIA's kernel-open/nvidia/nv_uvm_interface.c (compiled by nv-uvm-interface.c)
  * takes from Linux's nv-linux.h. The rest of the glue doesn't include this. */
-#ifndef RUSTOS_NV_LINUX_H
-#define RUSTOS_NV_LINUX_H
+#ifndef KELLOS_NV_LINUX_H
+#define KELLOS_NV_LINUX_H
 /* NVIDIA's nv-linux.h (common/inc) is next to nv_uvm_interface.h, so its quoted
  * include finds that one first: this makes it empty. */
 #define _NV_LINUX_H_

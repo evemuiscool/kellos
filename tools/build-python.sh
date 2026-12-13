@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build a static CPython (musl) for rust-os and stage it under third_party/python-root:
+# Cross-build a static CPython (musl) for kellos and stage it under third_party/python-root:
 #   bin/python3              the interpreter (static ELF linked at 0x4040_0000)
 #   lib/python313.zip        the pure-Python standard library (compiled .pyc, zlib-compressed)
 #   lib/python3.13/lib-dynload/   (empty: every C extension module is linked in)
@@ -30,7 +30,7 @@ if [ ! -f "$tp/zlib/lib/libz.a" ]; then
 fi
 
 # ncurses (wide-char) for the curses module and Python 3.13's REPL. There is no terminfo
-# database on rust-os: the entries we need are compiled in as fallbacks.
+# database on kellos: the entries we need are compiled in as fallbacks.
 if [ ! -f "$tp/ncurses/lib/libncursesw.a" ]; then
     rm -rf "$tp/build-ncurses" && mkdir -p "$tp/build-ncurses" && cd "$tp/build-ncurses"
     tar xf "$tp/dl/$NCURSES.tar.gz" --strip-components=1
@@ -75,7 +75,7 @@ SITE
         --with-build-python="$(command -v python3.13 || command -v python3)" \
         --prefix=/disk --disable-shared --disable-test-modules --without-ensurepip \
         --without-doc-strings --with-pymalloc >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
-    # No dynamic loading on rust-os: link every extension module into the interpreter.
+    # No dynamic loading on kellos: link every extension module into the interpreter.
     sed -i 's/^\*shared\*/*static*/' Modules/Setup.stdlib
 fi
 cd "$src"

@@ -2,29 +2,29 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::frame::{self, Zone, MAX_ORDER, PAGE};
-use rust_os::memory;
+use kellos::frame::{self, Zone, MAX_ORDER, PAGE};
+use kellos::memory;
 use x86_64::PhysAddr;
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn virt(p: PhysAddr) -> *mut u8 { (memory::phys_offset() + p.as_u64()) as *mut u8 }
 
@@ -110,7 +110,7 @@ fn exact_contiguous_allocations() {
 
 #[test_case]
 fn per_frame_metadata_tracks_references() {
-    use rust_os::page::{self, PG_ANON, PG_COW};
+    use kellos::page::{self, PG_ANON, PG_COW};
     use x86_64::structures::paging::PhysFrame;
     let before = frame::free_frames();
     // The buddy allocator hands frames out with one reference and resets the metadata.
@@ -145,7 +145,7 @@ fn per_frame_metadata_tracks_references() {
 
 #[test_case]
 fn meminfo_reports_the_allocator() {
-    let text = alloc::string::String::from_utf8(rust_os::vfs::procfs::meminfo()).unwrap();
+    let text = alloc::string::String::from_utf8(kellos::vfs::procfs::meminfo()).unwrap();
     let field = |name: &str| -> u64 {
         let line = text.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("no {} in {}", name, text));
         line.split_whitespace().nth(1).unwrap().parse().unwrap()
@@ -158,7 +158,7 @@ fn meminfo_reports_the_allocator() {
 
 // ---------------- vmalloc ----------------
 
-use rust_os::vmm;
+use kellos::vmm;
 
 #[test_case]
 fn vmalloc_maps_scattered_frames_contiguously() {
@@ -229,7 +229,7 @@ fn vmalloc_large_and_frees_everything() {
 
 // ---------------- PAT ----------------
 
-use rust_os::pat::{self, CacheType};
+use kellos::pat::{self, CacheType};
 
 #[test_case]
 fn pat_programmed_with_linux_layout() {
@@ -240,7 +240,7 @@ fn pat_programmed_with_linux_layout() {
 
 #[test_case]
 fn cache_type_pte_bits() {
-    use rust_os::memory::pte::*;
+    use kellos::memory::pte::*;
     assert_eq!(CacheType::WriteBack.pte_bits(false), 0);
     assert_eq!(CacheType::WriteCombining.pte_bits(false), PWT);
     assert_eq!(CacheType::UncachedMinus.pte_bits(false), PCD);

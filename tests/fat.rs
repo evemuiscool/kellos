@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -18,30 +18,30 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::block::{self, BlockDevice};
-use rust_os::fat;
-use rust_os::process::{self, exited};
-use rust_os::syscall::errno::*;
-use rust_os::vfs::mount::{self, Path, MS_RDONLY};
-use rust_os::vfs::namei;
-use rust_os::vfs::{self, O_CREAT, O_RDONLY, O_RDWR, O_WRONLY};
-use rust_os::{entry_point, ext2, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
+use kellos::block::{self, BlockDevice};
+use kellos::fat;
+use kellos::process::{self, exited};
+use kellos::syscall::errno::*;
+use kellos::vfs::mount::{self, Path, MS_RDONLY};
+use kellos::vfs::namei;
+use kellos::vfs::{self, O_CREAT, O_RDONLY, O_RDWR, O_WRONLY};
+use kellos::{entry_point, ext2, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 const PARTS: [&str; 3] = ["FAT12", "FAT16", "FAT32"];
 
@@ -141,7 +141,7 @@ fn check_host_files(m: &str, kind: &str) {
 
 /// Change things; the same state is what `check_changes` and tools/fatcheck.sh expect.
 fn make_changes(m: &str, kind: &str) {
-    write(&format!("{m}/Written by rust-os.txt"), format!("written on rust-os {}\n", kind).as_bytes());
+    write(&format!("{m}/Written by kellos.txt"), format!("written on kellos {}\n", kind).as_bytes());
     // A directory that grows over several clusters (60 long names: 3 entries each).
     namei::mkdir(&root(), &root(), &format!("{m}/new dir"), 0o755).unwrap();
     for i in 0..60 { write(&format!("{m}/new dir/entry {:02} with a long name.txt", i), format!("{}\n", i).as_bytes()); }
@@ -184,12 +184,12 @@ fn make_changes(m: &str, kind: &str) {
     let hl = lookup(&format!("{m}/new.bin")).unwrap();
     assert_eq!(namei::link(&root(), &hl, &root(), &format!("{m}/hard")).err(), Some(EPERM));
     // An existing name, in another case, is that file: O_EXCL fails.
-    let e = namei::open(&root(), &root(), &format!("{m}/WRITTEN BY RUST-OS.TXT"), O_WRONLY | O_CREAT | vfs::O_EXCL, 0o644).err();
+    let e = namei::open(&root(), &root(), &format!("{m}/WRITTEN BY KELLOS.TXT"), O_WRONLY | O_CREAT | vfs::O_EXCL, 0o644).err();
     assert_eq!(e, Some(EEXIST));
 }
 
 fn check_changes(m: &str, kind: &str) {
-    assert_eq!(read(&format!("{m}/written by rust-os.txt")), format!("written on rust-os {}\n", kind).as_bytes());
+    assert_eq!(read(&format!("{m}/written by kellos.txt")), format!("written on kellos {}\n", kind).as_bytes());
     let nd = names(&format!("{m}/new dir"));
     assert_eq!(nd.len(), 60, "{:?}", nd);
     assert_eq!(read(&format!("{m}/new dir/entry 42 with a long name.txt")), b"42\n");

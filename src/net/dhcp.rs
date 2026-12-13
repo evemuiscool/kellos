@@ -240,7 +240,7 @@ pub fn build(kind: u8, xid: u32, mac: [u8; 6], ciaddr: Ip, requested: Option<Ip>
     if let Some(ip) = server { m.extend_from_slice(&[54, 4]); m.extend_from_slice(&ip); }
     m.extend_from_slice(&[55, 7, 1, 3, 6, 15, 51, 58, 59]); // mask, router, DNS, domain, lease, T1, T2
     m.extend_from_slice(&[12, 7]);
-    m.extend_from_slice(b"rust-os");
+    m.extend_from_slice(b"kellos");
     m.push(255);
     while m.len() < 300 { m.push(0); } // BOOTP minimum size; some servers insist
     m

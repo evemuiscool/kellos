@@ -1435,7 +1435,7 @@ pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str, data: &str, l
 
 /// The "vfat" and "msdos" filesystem types for mount(2): the source is a block device
 /// path (/dev/sdb1) or name (sdb1). Which devices may be mounted is ext2's rule
-/// (`ext2::mount_source`): on bare metal, only the RAM disk and RUSTOS partitions, or
+/// (`ext2::mount_source`): on bare metal, only the RAM disk and KELLOS partitions, or
 /// devices the block layer keeps read-only.
 pub struct FatType { name: &'static str, lfn: bool }
 

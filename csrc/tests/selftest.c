@@ -1,7 +1,7 @@
 /* Self-tests of the C runtime and kernel API, called from tests/kernel_c.rs. Each
  * returns 0, or the line of the first failed check (after printing it). */
-#include <rustos/kernel.h>
-#include <rustos/fs.h>
+#include <kellos/kernel.h>
+#include <kellos/fs.h>
 
 /* Some cases below are deliberately odd formats (NULL %s, 0 flag with precision). */
 #pragma GCC diagnostic ignored "-Wformat"

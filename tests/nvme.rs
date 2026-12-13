@@ -1,10 +1,10 @@
 //! NVMe (QEMU `-device nvme`, see tools/runner.sh): a 512-byte-sector scratch disk, a
-//! 4 KiB-sector scratch namespace and a GPT disk with "RUSTOS" and "OTHER" partitions.
+//! 4 KiB-sector scratch namespace and a GPT disk with "KELLOS" and "OTHER" partitions.
 //! Also the real-hardware safety rule: read-only disks and the ext2 mount policy.
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -13,23 +13,23 @@ use alloc::sync::Arc;
 use alloc::vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
-use rust_os::block::{self, BlockDevice, DiskKind, SIMULATE_BARE_METAL};
-use rust_os::ext2::{self, MountSource};
-use rust_os::drivers::block::nvme;
-use rust_os::{entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
+use kellos::block::{self, BlockDevice, DiskKind, SIMULATE_BARE_METAL};
+use kellos::ext2::{self, MountSource};
+use kellos::drivers::block::nvme;
+use kellos::{entry_point, frame, serial_println, vmm, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     block::probe();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Namespace 1 of the controller whose serial number is `serial`.
 fn ns(serial: &str) -> Arc<BlockDevice> {
@@ -51,20 +51,20 @@ fn controllers_and_namespaces_identify() {
     let cs = nvme::controllers();
     assert!(cs.len() >= 4, "msix + scratch + 4k + gpt controllers, got {}", cs.len());
     assert!(cs.iter().all(|c| c.model.starts_with("QEMU NVMe")), "model");
-    let d = ns("rustos-nvme0");
+    let d = ns("kellos-nvme0");
     assert_eq!(d.sectors(), (32 << 20) / 512);
     assert_eq!(d.kind(), DiskKind::Physical);
     assert!(!d.read_only(), "QEMU disks are writable");
-    assert_eq!(ns("rustos-nvme4k").sectors(), (16 << 20) / 512);
+    assert_eq!(ns("kellos-nvme4k").sectors(), (16 << 20) / 512);
     // The MSI-X test controller has no namespace and is left disabled.
-    let msix = cs.iter().find(|c| c.serial == "rustos-msix").expect("MSI-X test controller");
+    let msix = cs.iter().find(|c| c.serial == "kellos-msix").expect("MSI-X test controller");
     let prefix = alloc::format!("nvme{}n", msix.index);
     assert!(block::devices().iter().all(|d| !d.name().starts_with(&prefix)));
 }
 
 #[test_case]
 fn reads_and_writes_with_prp_lists_and_msix() {
-    let d = ns("rustos-nvme0");
+    let d = ns("kellos-nvme0");
     let n = 600 * 512; // 300 KiB: PRP list, two 512 KiB-limited commands are not needed
     let buf = scattered_vmalloc(n / 4096 + 1);
     let b = unsafe { core::slice::from_raw_parts_mut(buf, n) };
@@ -84,7 +84,7 @@ fn reads_and_writes_with_prp_lists_and_msix() {
 
 #[test_case]
 fn large_transfers_are_split_and_odd_buffers_bounce() {
-    let d = ns("rustos-nvme0");
+    let d = ns("kellos-nvme0");
     let n = 3 << 20; // 3 MiB: several commands
     let mut a = vec![0u8; n];
     for (i, x) in a.iter_mut().enumerate() { *x = (i % 253) as u8; }
@@ -102,7 +102,7 @@ fn large_transfers_are_split_and_odd_buffers_bounce() {
 
 #[test_case]
 fn four_kib_sector_namespace_does_read_modify_write() {
-    let d = ns("rustos-nvme4k");
+    let d = ns("kellos-nvme4k");
     let mut before = vec![0u8; 16 * 512];
     for (i, x) in before.iter_mut().enumerate() { *x = (i / 512) as u8 + 1; }
     d.write(0, &before).unwrap(); // two whole 4 KiB blocks
@@ -121,22 +121,22 @@ fn four_kib_sector_namespace_does_read_modify_write() {
 }
 
 #[test_case]
-fn gpt_partitions_are_found_and_only_rustos_is_mountable() {
-    let disk = ns("rustos-gpt");
+fn gpt_partitions_are_found_and_only_kellos_is_mountable() {
+    let disk = ns("kellos-gpt");
     let p1 = block::find(&alloc::format!("{}-part1", disk.name())).expect("partition 1");
     let p2 = block::find(&alloc::format!("{}-part2", disk.name())).expect("partition 2");
-    assert_eq!(p1.gpt_name().as_deref(), Some("RUSTOS"));
+    assert_eq!(p1.gpt_name().as_deref(), Some("KELLOS"));
     assert_eq!(p2.gpt_name().as_deref(), Some("OTHER"));
     assert_eq!((p1.sectors(), p2.sectors()), (32768, 32768));
     // Reads are offset to the partition: each holds its own ext2.
     let fs = ext2::Ext2::mount(p1.clone()).unwrap();
-    assert_eq!(fs.label(), "rustos-part");
-    assert_eq!(ext2::mount_source(&p1), Some(MountSource::RustosPartition));
-    assert_eq!(ext2::mount_source(&p2), None, "a partition not named RUSTOS");
+    assert_eq!(fs.label(), "kellos-part");
+    assert_eq!(ext2::mount_source(&p1), Some(MountSource::KellosPartition));
+    assert_eq!(ext2::mount_source(&p2), None, "a partition not named KELLOS");
     // Out of everything here (test disk on AHCI, scratch NVMe, both partitions), the
-    // RUSTOS partition wins.
+    // KELLOS partition wins.
     let (chosen, src) = ext2::choose_device(&block::devices()).expect("something mountable");
-    assert_eq!((chosen.name(), src), (p1.name(), MountSource::RustosPartition));
+    assert_eq!((chosen.name(), src), (p1.name(), MountSource::KellosPartition));
     // A partition can't reach outside itself.
     let mut b = vec![0u8; 1024];
     assert!(p1.read(p1.sectors() - 1, &mut b).is_err());
@@ -148,11 +148,11 @@ fn gpt_partitions_are_found_and_only_rustos_is_mountable() {
 fn safety_rule_bare_metal_disks_are_read_only_and_mounts_follow_policy() {
     // Leave a marker while the disk is still writable.
     let marker: alloc::vec::Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
-    ns("rustos-nvme0").write(8000, &marker).unwrap();
+    ns("kellos-nvme0").write(8000, &marker).unwrap();
     SIMULATE_BARE_METAL.store(true, Ordering::Relaxed);
     let find = |serial: &str| nvme::controllers().into_iter().find(|c| c.serial == serial).unwrap().pci;
     // The scratch disk as it would be on real hardware.
-    let devs = nvme::attach(find("rustos-nvme0"), 10).unwrap();
+    let devs = nvme::attach(find("kellos-nvme0"), 10).unwrap();
     let d = &devs[0];
     assert!(d.read_only());
     let refused = block::WRITES_REFUSED.load(Ordering::Relaxed);
@@ -165,19 +165,19 @@ fn safety_rule_bare_metal_disks_are_read_only_and_mounts_follow_policy() {
     assert!(b == marker, "marker written before the re-attach");
     // A whole disk is never mounted on bare metal, even with ext2 on it.
     assert_eq!(ext2::mount_source(d), None);
-    // The GPT disk: RUSTOS mounts, but read-only (its disk is), and refuses changes.
-    let gdevs = nvme::attach(find("rustos-gpt"), 11).unwrap();
+    // The GPT disk: KELLOS mounts, but read-only (its disk is), and refuses changes.
+    let gdevs = nvme::attach(find("kellos-gpt"), 11).unwrap();
     let parts: alloc::vec::Vec<_> = block::devices().into_iter().filter(|p| p.name().starts_with("nvme11n1-part")).collect();
     assert_eq!(parts.len(), 2);
     assert!(gdevs[0].read_only() && parts.iter().all(|p| p.read_only()));
-    let rustos = parts.iter().find(|p| p.gpt_name().as_deref() == Some("RUSTOS")).unwrap();
-    assert_eq!(ext2::mount_source(rustos), Some(MountSource::RustosPartition));
-    let mut fs = ext2::Ext2::mount(rustos.clone()).unwrap();
+    let kellos = parts.iter().find(|p| p.gpt_name().as_deref() == Some("KELLOS")).unwrap();
+    assert_eq!(ext2::mount_source(kellos), Some(MountSource::KellosPartition));
+    let mut fs = ext2::Ext2::mount(kellos.clone()).unwrap();
     assert!(fs.read_only());
     let root = ext2::ROOT_INO;
     let ino = fs.lookup(root, "marker.txt").unwrap();
-    assert_eq!(&fs.read_all(ino).unwrap()[..], b"this is the rustos-part filesystem\n");
-    assert_eq!(fs.create(root, "new.txt", 0o644), Err(rust_os::syscall::errno::EROFS));
-    assert_eq!(fs.write(ino, 0, b"x"), Err(rust_os::syscall::errno::EROFS));
+    assert_eq!(&fs.read_all(ino).unwrap()[..], b"this is the kellos-part filesystem\n");
+    assert_eq!(fs.create(root, "new.txt", 0o644), Err(kellos::syscall::errno::EROFS));
+    assert_eq!(fs.write(ino, 0, b"x"), Err(kellos::syscall::errno::EROFS));
     SIMULATE_BARE_METAL.store(false, Ordering::Relaxed);
 }

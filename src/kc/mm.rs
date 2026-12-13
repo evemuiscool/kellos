@@ -352,7 +352,7 @@ unsafe extern "C" fn rk_mmap_locked(c: *mut CMm) -> bool { unsafe { mm_of(c) }.v
 
 // ---------------- VMAs ----------------
 
-/// C's `struct vm_area_struct` (rustos/fs.h), then our own fields: the persistent C
+/// C's `struct vm_area_struct` (kellos/fs.h), then our own fields: the persistent C
 /// view of one VMA (`Vma::cview`).
 #[repr(C)]
 #[derive(Clone)]
@@ -379,7 +379,7 @@ unsafe impl Sync for CVma {}
 
 /// vm_flags bits the C side owns (ours, `mm::VM_*`, are all below).
 pub const VM_C_ONLY: c_ulong = !0xF_FFFF;
-/// pgprot_t (rustos/fs.h).
+/// pgprot_t (kellos/fs.h).
 pub const PGPROT_CACHE_MASK: c_ulong = 0xf;
 pub const PGPROT_WRITE: c_ulong = 0x100;
 
@@ -426,7 +426,7 @@ unsafe extern "C" fn vma_lookup(c: *mut CMm, addr: c_ulong) -> *mut CVma {
     if !v.is_null() && unsafe { (*v).vm_start } <= addr { v } else { core::ptr::null_mut() }
 }
 
-/// A C driver's vm_operations_struct (rustos/fs.h).
+/// A C driver's vm_operations_struct (kellos/fs.h).
 #[repr(C)]
 pub struct CVmOps {
     pub open: Option<unsafe extern "C" fn(*mut CVma)>,

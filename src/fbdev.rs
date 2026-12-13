@@ -84,7 +84,7 @@ fn var_info(i: &FbInfo) -> VarScreenInfo {
 
 fn fix_info(i: &FbInfo) -> FixScreenInfo {
     let mut id = [0u8; 16];
-    id[..9].copy_from_slice(b"rustos-fb");
+    id[..9].copy_from_slice(b"kellos-fb");
     FixScreenInfo {
         id, smem_start: i.phys, smem_len: smem_len(i) as u32, type_: FB_TYPE_PACKED_PIXELS,
         visual: FB_VISUAL_TRUECOLOR, line_length: i.pitch as u32, ..Default::default()

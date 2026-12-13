@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a static GNU bash (musl + ncurses for readline) for rust-os:
+# Build a static GNU bash (musl + ncurses for readline) for kellos:
 #   tools/build-bash.sh      -> user/prebuilt/bash  (embedded in the kernel as /bin/bash)
 # Reuses the musl and ncurses that tools/build-busybox.sh / tools/build-python.sh build.
 set -euo pipefail

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Read the rust-os kernel log off the boot USB stick (see src/logdisk.rs).
+"""Read the kellos kernel log off the boot USB stick (see src/logdisk.rs).
 
-  sudo tools/usblog.py               newest boot, from the stick's RUSTOS-LOG partition
+  sudo tools/usblog.py               newest boot, from the stick's KELLOS-LOG partition
   sudo tools/usblog.py --list        which boots are on it
   sudo tools/usblog.py --boot 12     one boot
   sudo tools/usblog.py --all         every boot kept, oldest first
-  tools/usblog.py target/usb/rust-os-usb.img   a disk image (or /dev/sdX, or the
+  tools/usblog.py target/usb/kellos-usb.img   a disk image (or /dev/sdX, or the
                                                partition itself, e.g. /dev/sdX2)
 
-With no path it uses /dev/disk/by-partlabel/RUSTOS-LOG, the link udev makes for the
+With no path it uses /dev/disk/by-partlabel/KELLOS-LOG, the link udev makes for the
 partition when the stick is plugged in. Reading a device needs root.
 """
 import argparse
@@ -20,7 +20,7 @@ import sys
 SECTOR = 512
 SB_MAGIC = b"RSLOGSB1"
 SLOT_MAGIC = b"RSLOGBT1"
-LOG_NAME = "RUSTOS-LOG"
+LOG_NAME = "KELLOS-LOG"
 LOG_TYPE = "20f8b975-f1c5-438a-8c6f-f1ed4fc691a0"
 FLAGS = {1: "panicked", 2: "slot full, text cut", 4: "some text lost"}
 
@@ -38,7 +38,7 @@ def find_partition(f):
     f.seek(SECTOR)
     hdr = f.read(SECTOR)
     if hdr[:8] != b"EFI PART":
-        sys.exit("usblog: no GPT and no log superblock (is this the rust-os stick?)")
+        sys.exit("usblog: no GPT and no log superblock (is this the kellos stick?)")
     array_lba, count, esize = struct.unpack_from("<QII", hdr, 72)
     f.seek(array_lba * SECTOR)
     arr = f.read(count * esize)
@@ -47,14 +47,14 @@ def find_partition(f):
         name = e[56:128].decode("utf-16-le").split("\0")[0]
         if name == LOG_NAME and guid_str(e[0:16]) == LOG_TYPE:
             return struct.unpack_from("<Q", e, 32)[0] * SECTOR
-    sys.exit("usblog: the disk has no RUSTOS-LOG partition (made by an older tools/mkusb.sh?)")
+    sys.exit("usblog: the disk has no KELLOS-LOG partition (made by an older tools/mkusb.sh?)")
 
 
 def read_boots(f, base):
     f.seek(base)
     sb = f.read(SECTOR)
     if sb[:8] != SB_MAGIC:
-        sys.exit("usblog: the log partition is empty (rust-os has not booted from this stick yet)")
+        sys.exit("usblog: the log partition is empty (kellos has not booted from this stick yet)")
     _version, slots, per, boots = struct.unpack_from("<IIQQ", sb, 8)
     found = []
     for k in range(slots):

@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -12,25 +12,25 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, mm, programs, serial_println, tty, vfs};
+use kellos::process::{self, exited};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{ext2, mm, programs, serial_println, tty, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     let _ = ext2::init();
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn run(argv: &[&str]) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
@@ -113,29 +113,29 @@ fn exec_maps_programs_from_the_page_cache() { mmaptest(&["exec-shares"]); }
 
 #[test_case]
 fn framebuffer_mmap_draws_pixels() {
-    let Some(info) = rust_os::fbcon::info() else { serial_println!("(no framebuffer: skipped)"); return };
+    let Some(info) = kellos::fbcon::info() else { serial_println!("(no framebuffer: skipped)"); return };
     // The pixel at (40,40) through the kernel's own mapping (3 or 4 bytes).
     let pixel = || {
         let at = info.virt + 40 * info.pitch as u64 + 40 * info.bytes_per_pixel as u64;
         (0..info.bytes_per_pixel).fold(0u32, |v, b| v | (unsafe { core::ptr::read_volatile((at + b as u64) as *const u8) } as u32) << (8 * b))
     };
     let out = mmaptest(&["fb"]);
-    assert!(rust_os::fbcon::graphics(), "the program switched to graphics mode");
+    assert!(kellos::fbcon::graphics(), "the program switched to graphics mode");
     let px = pixel();
     let want = out.lines().find_map(|l| l.strip_prefix("fb-red ")).and_then(|h| u32::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok());
     assert_eq!(Some(px), want, "pixel at (40,40)");
     // The console doesn't draw over it in graphics mode...
-    rust_os::println!("this must not reach the screen");
+    kellos::println!("this must not reach the screen");
     assert_eq!(pixel(), px);
     // ...and repaints when text mode comes back.
-    rust_os::fbcon::set_graphics(false);
+    kellos::fbcon::set_graphics(false);
     assert_ne!(pixel(), px, "console redrawn over the square");
 }
 
 #[test_case]
 fn dev_mem_maps_firmware_tables() {
     // An ACPI table (firmware memory, not RAM the kernel manages): its signature.
-    let Some(acpi) = rust_os::acpi::get() else { serial_println!("(no ACPI: skipped)"); return };
+    let Some(acpi) = kellos::acpi::get() else { serial_println!("(no ACPI: skipped)"); return };
     let &(sig, phys) = acpi.tables.first().expect("an ACPI table");
     let arg = alloc::format!("{:#x}", phys);
     let out = mmaptest(&["devmem", &arg]);
@@ -151,7 +151,7 @@ fn z_no_frames_or_address_spaces_leak() {
         mmaptest(args);
     }
     let frames = process::frames_in_use();
-    let heap = rust_os::allocator::heap_free_bytes();
+    let heap = kellos::allocator::heap_free_bytes();
     let mms = mm::mm_count();
     for _ in 0..3 {
         for args in [&["anon"][..], &["private", "/tmp"], &["shared", "/tmp"], &["sigbus", "/tmp"], &["mprotect"], &["split"],
@@ -163,7 +163,7 @@ fn z_no_frames_or_address_spaces_leak() {
     assert_eq!(mm::shared_writable_vmas(), 0, "VMA accounting");
     let now = process::frames_in_use();
     assert!(now <= frames + 16, "physical frames leaked: {} -> {}", frames, now);
-    assert!(rust_os::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
+    assert!(kellos::allocator::heap_free_bytes() + 64 * 1024 >= heap, "kernel heap leaked");
 }
 
 #[test_case]

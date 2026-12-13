@@ -1,6 +1,6 @@
 /* Basic types and helpers for C code linked into the kernel (see csrc/README.md). */
-#ifndef RUSTOS_TYPES_H
-#define RUSTOS_TYPES_H
+#ifndef KELLOS_TYPES_H
+#define KELLOS_TYPES_H
 
 /* From the compiler (-ffreestanding): no libc headers exist here. */
 #include <stddef.h>

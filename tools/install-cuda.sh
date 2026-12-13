@@ -7,7 +7,7 @@
 # cudatest is compiled here with nvcc ($NVCC, default /usr/local/cuda/bin/nvcc, else
 # nvcc on PATH): SASS for sm_75 only (no PTX, so libcuda never needs its JIT library),
 # cudart linked statically. glibc must already be on the image, with nvidia-smi's
-# libraries (tools/install-glibc.sh, tools/install-nvidia-smi.sh). In rust-os:
+# libraries (tools/install-glibc.sh, tools/install-nvidia-smi.sh). In kellos:
 #   /disk/bin/cudatest
 #   /lib/x86_64-linux-gnu/libcuda.so.1 -> /disk/lib/x86_64-linux-gnu/
 #

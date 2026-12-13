@@ -1,36 +1,36 @@
-//! CPython 3.13 (static musl build, installed on the disk at /disk) running on rust-os.
+//! CPython 3.13 (static musl build, installed on the disk at /disk) running on kellos.
 //! Skipped when Python hasn't been built (tools/build-python.sh).
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{ext2, vfs, net, programs, serial_println, tty};
+use kellos::process::{self, exited};
+use kellos::{ext2, vfs, net, programs, serial_println, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     net::init().expect("no network");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn have_python() -> bool {
     let ok = ext2::with(|fs| fs.walk(&[String::from("bin"), String::from("python3")]).map(|_| ())).is_ok();
@@ -126,7 +126,7 @@ class P:
 print("json", json.dumps({"a": [1, 2, {"b": None}]}, sort_keys=True))
 print("re", re.findall(r"\d+", "a1b22c333"))
 print("math", math.factorial(20), round(math.pi, 5))
-print("hash", hashlib.sha256(b"rust-os").hexdigest()[:16])
+print("hash", hashlib.sha256(b"kellos").hexdigest()[:16])
 print("zlib", len(zlib.compress(b"a" * 10000)))
 print("dec", decimal.Decimal(1) / decimal.Decimal(7))
 print("frac", fractions.Fraction(3, 4) + fractions.Fraction(1, 4))
@@ -186,7 +186,7 @@ echo "exit=$?"
 NO_COLOR=1 python3 -c '1/0'
 exit 0
 "#);
-    expect(&out, &["argv ['a', 'b']", "sub 0 from child", "shell PIPED", "env rust-os", "fork forked hi 3",
+    expect(&out, &["argv ['a', 'b']", "sub 0 from child", "shell PIPED", "env kellos", "fork forked hi 3",
                    "stdin typed-input", "exit=5", "ModuleNotFoundError: No module named 'nosuchmodule'", "exit=1",
                    "ZeroDivisionError: division by zero"]);
     assert_eq!(st, exited(0), "{}", out);
@@ -282,16 +282,16 @@ fn python_startup_time() {
     sh("python3 -c pass\nexit 0\n"); // warm the exec cache and disk blocks
     let mut best = u64::MAX;
     let irqs = || { use core::sync::atomic::Ordering::Relaxed;
-        rust_os::interrupts::COUNTS[rust_os::lapic::TIMER_VECTOR as usize].load(Relaxed) };
-    let (n0, h0) = (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed), rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed));
-    let (i0, f0, k0) = (irqs(), rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed), rust_os::task::timer::ticks());
+        kellos::interrupts::COUNTS[kellos::lapic::TIMER_VECTOR as usize].load(Relaxed) };
+    let (n0, h0) = (kellos::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed), kellos::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed));
+    let (i0, f0, k0) = (irqs(), kellos::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed), kellos::task::timer::ticks());
     for _ in 0..3 {
-        let t0 = rust_os::time::monotonic_ns();
+        let t0 = kellos::time::monotonic_ns();
         let (st, out) = sh("python3 -c pass\nexit $?\n");
         assert_eq!(st, exited(0), "{}", out);
-        best = best.min((rust_os::time::monotonic_ns() - t0) / 1_000_000);
+        best = best.min((kellos::time::monotonic_ns() - t0) / 1_000_000);
     }
     serial_println!("[perf] python3 -c pass (incl. sh): best of 3 = {} ms ({} timer irqs, {} timers fired, {} ticks, idle {} ms in {} halts, for all 3)", best,
-        irqs() - i0, rust_os::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed) - f0, rust_os::task::timer::ticks() - k0,
-        (rust_os::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed) - n0) / 1_000_000, rust_os::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed) - h0);
+        irqs() - i0, kellos::timer::FIRED.load(core::sync::atomic::Ordering::Relaxed) - f0, kellos::task::timer::ticks() - k0,
+        (kellos::process::IDLE_NS.load(core::sync::atomic::Ordering::Relaxed) - n0) / 1_000_000, kellos::process::IDLE_HLTS.load(core::sync::atomic::Ordering::Relaxed) - h0);
 }

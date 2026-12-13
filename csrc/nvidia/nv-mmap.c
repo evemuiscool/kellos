@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: user mappings and user memory (Linux's
+/* kellos glue for NVIDIA's resource manager: user mappings and user memory (Linux's
  * nv-mmap.c, nv-usermap.c, os-usermap.c and os-mlock.c).
  *
  * Mapping RM memory into a process takes two steps, as on Linux. NV_ESC_RM_MAP_MEMORY
@@ -20,7 +20,7 @@
  * User memory RM pins (os_lock_user_pages, for DMA to user buffers) uses the kernel's
  * rk_pin_user_pages; our "page array" is the pages' physical addresses. */
 #include "nv-glue.h"
-#include <rustos/fs.h>
+#include <kellos/fs.h>
 
 #define NV_DBG_MEMINFO NV_DBG_INFO /* as nv-linux.h */
 

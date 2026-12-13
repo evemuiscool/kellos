@@ -3,30 +3,30 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
-use rust_os::memory::{self, pte};
-use rust_os::pat::CacheType;
-use rust_os::{pci, serial_println, vmm};
+use kellos::memory::{self, pte};
+use kellos::pat::CacheType;
+use kellos::{pci, serial_println, vmm};
 use x86_64::instructions::port::Port;
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Cache type of the kernel mapping of `va`.
 fn mapped_type(va: u64) -> Option<CacheType> {
@@ -41,11 +41,11 @@ fn in_ioremap_region(va: u64) -> bool {
 
 #[test_case]
 fn phase1_mappings_use_ioremap_uncached() {
-    let lapic = rust_os::lapic::virt_base();
+    let lapic = kellos::lapic::virt_base();
     assert!(in_ioremap_region(lapic), "LAPIC at {:#x}", lapic);
-    assert_eq!(rust_os::vmm::ioremap_info(lapic), Some((rust_os::lapic::phys_base(), CacheType::Uncached)));
+    assert_eq!(kellos::vmm::ioremap_info(lapic), Some((kellos::lapic::phys_base(), CacheType::Uncached)));
     assert_eq!(mapped_type(lapic), Some(CacheType::Uncached));
-    assert_eq!(memory::kernel_virt_to_phys(lapic), Some(rust_os::lapic::phys_base()));
+    assert_eq!(memory::kernel_virt_to_phys(lapic), Some(kellos::lapic::phys_base()));
     // The old fixed MMIO window (PML4 slot 136) is gone.
     assert!(memory::kernel_virt_to_phys(0x4445_0000_0000).is_none());
 }
@@ -53,7 +53,7 @@ fn phase1_mappings_use_ioremap_uncached() {
 #[test_case]
 fn ioremap_refuses_ram_and_conflicting_types() {
     assert_eq!(vmm::ioremap(0x10_0000, 4096, CacheType::Uncached), Err("ioremap of RAM"));
-    let lapic = rust_os::lapic::phys_base();
+    let lapic = kellos::lapic::phys_base();
     assert!(vmm::ioremap(lapic, 4096, CacheType::WriteCombining).is_err(), "LAPIC is mapped UC already");
     // Same type again is fine (a second mapping), and it can be unmapped.
     let v = vmm::ioremap(lapic, 4096, CacheType::Uncached).unwrap();
@@ -64,7 +64,7 @@ fn ioremap_refuses_ram_and_conflicting_types() {
 
 #[test_case]
 fn physmap_alias_of_mmio_is_not_write_back() {
-    let lapic = rust_os::lapic::phys_base();
+    let lapic = kellos::lapic::phys_base();
     let alias = memory::phys_offset() + lapic;
     let t = mapped_type(alias).expect("the physical map covers the LAPIC");
     assert!(t == CacheType::UncachedMinus || t == CacheType::Uncached, "alias is {:?}", t);
@@ -147,7 +147,7 @@ fn framebuffer_write_combining() {
     if let Some(ms) = option_env!("SCREENSHOT_PAUSE_MS") {
         let ms: u64 = ms.parse().unwrap_or(0);
         serial_println!("[ioremap] pattern drawn; pausing {} ms for a screendump", ms);
-        let end = unsafe { core::arch::x86_64::_rdtsc() } + ms * rust_os::time::tsc_mhz() * 1000;
+        let end = unsafe { core::arch::x86_64::_rdtsc() } + ms * kellos::time::tsc_mhz() * 1000;
         while unsafe { core::arch::x86_64::_rdtsc() } < end { core::hint::spin_loop(); }
     }
     vmm::iounmap(fb);
@@ -219,7 +219,7 @@ fn ioremap_huge_pages_and_va_reuse() {
 /// RM maps the ACPI RSDP; on bare metal it sits in a UEFI ACPI-reclaim region).
 #[test_case]
 fn ioremap_maps_acpi_tables() {
-    let rsdp = rust_os::boot::handover().and_then(|h| h.rsdp).expect("bootloader gave an RSDP");
+    let rsdp = kellos::boot::handover().and_then(|h| h.rsdp).expect("bootloader gave an RSDP");
     let v = vmm::ioremap(rsdp, 36, CacheType::WriteBack).expect("ioremap of the RSDP");
     let sig = unsafe { core::slice::from_raw_parts(v as *const u8, 8) };
     assert_eq!(sig, b"RSD PTR ");

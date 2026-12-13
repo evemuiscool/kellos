@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: what RM asks about the machine
+/* kellos glue for NVIDIA's resource manager: what RM asks about the machine
  * (firmware tables, chassis, power management). */
 #include "nv-glue.h"
 
@@ -43,7 +43,7 @@ NV_STATUS NV_API_CALL os_get_smbios_header(NvU64 *pSmbsAddr) {
 /* ---------------- chassis and power management ---------------- */
 
 /* Linux reads the DMI chassis type (9 laptop, 10 notebook). The target machine is a
- * desktop; parse SMBIOS type 3 here if rust-os ever runs on a laptop GPU. */
+ * desktop; parse SMBIOS type 3 here if kellos ever runs on a laptop GPU. */
 NvBool NV_API_CALL nv_is_chassis_notebook(void) { return NV_FALSE; }
 
 /* No S0ix/s2idle, no runtime power management: the GPU stays powered. */

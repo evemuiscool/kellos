@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -12,25 +12,25 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering::*};
-use rust_os::kthread::{self, kthread_should_stop};
-use rust_os::process::{self, KSTACK_BYTES};
-use rust_os::sync::{Completion, Mutex, Semaphore, WaitQueue};
-use rust_os::timer::msleep;
-use rust_os::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
+use kellos::kthread::{self, kthread_should_stop};
+use kellos::process::{self, KSTACK_BYTES};
+use kellos::sync::{Completion, Mutex, Semaphore, WaitQueue};
+use kellos::timer::msleep;
+use kellos::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
-    rust_os::vfs::rootfs::init(rust_os::programs::PROGRAMS);
+    kellos::init();
+    kellos::init_memory(boot_info);
+    kellos::vfs::rootfs::init(kellos::programs::PROGRAMS);
     process::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 #[test_case]
 fn kthread_sleeps_on_every_primitive() {
@@ -45,9 +45,9 @@ fn kthread_sleeps_on_every_primitive() {
         WQ.wait_event(|| FLAG.load(SeqCst) == 1);           // wait queue
         sem2.down();                                         // semaphore
         { let mut g = m2.lock(); *g += 1; msleep(20); }      // mutex held across a sleep
-        let t0 = rust_os::time::monotonic_ns();
+        let t0 = kellos::time::monotonic_ns();
         msleep(30);                                          // timer
-        assert!(rust_os::time::monotonic_ns() - t0 >= 30_000_000);
+        assert!(kellos::time::monotonic_ns() - t0 >= 30_000_000);
         while !kthread_should_stop() {
             WQ.wait_event(|| kthread_should_stop());
         }
@@ -80,8 +80,8 @@ fn kthreads_are_listed_and_ignore_signals() {
     assert!(info.kernel_thread);
     assert!(info.cmdline.is_empty(), "kernel threads have an empty cmdline (ps shows [name])");
     assert_eq!(info.name, "ktest-ps");
-    let r = rust_os::vfs::mount::root_path();
-    let f = rust_os::vfs::namei::open(&r, &r, &alloc::format!("/proc/{}/stat", t.pid), 0, 0).expect("no /proc/<pid>/stat");
+    let r = kellos::vfs::mount::root_path();
+    let f = kellos::vfs::namei::open(&r, &r, &alloc::format!("/proc/{}/stat", t.pid), 0, 0).expect("no /proc/<pid>/stat");
     let mut buf = [0u8; 512];
     let n = f.read(&mut buf).unwrap();
     let stat = alloc::string::String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -123,7 +123,7 @@ fn stop_frees_stacks_no_leaks() {
     cycle(&ran);
     msleep(20); // let leftover sleep timers expire
     let mut free = Vec::new();
-    for _ in 0..3 { cycle(&ran); msleep(20); free.push(rust_os::allocator::heap_free_bytes()); }
+    for _ in 0..3 { cycle(&ran); msleep(20); free.push(kellos::allocator::heap_free_bytes()); }
     serial_println!("[kthread] heap free after cycles: {:?}", free);
     let (heap1, heap2) = (free[1], free[2]);
     assert_eq!(ran.load(SeqCst), 400);

@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -16,25 +16,25 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, programs, serial_println, tty, uaccess, vfs};
+use kellos::process::{self, exited};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{ext2, programs, serial_println, tty, uaccess, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 const CASES: &[&str] = &["basic", "tls", "condvar", "barrier", "many", "signal_thread", "signal_process", "fds",
                          "proc", "robust", "pi", "tlb", "fork", "stop", "spawn", "cancel", "unmap"];
@@ -119,17 +119,17 @@ fn glibc_thread_endings() {
 // try to fault the page in).
 #[test_case]
 fn unmapped_user_memory_is_efault() {
-    let addr = rust_os::process::USER_START + 0x4000_0000;
+    let addr = kellos::process::USER_START + 0x4000_0000;
     let mut b = [1u8; 64];
-    assert_eq!(uaccess::copy_from_user(&mut b, addr), Err(rust_os::syscall::errno::EFAULT));
+    assert_eq!(uaccess::copy_from_user(&mut b, addr), Err(kellos::syscall::errno::EFAULT));
     assert!(b.iter().all(|&x| x == 0), "not zero-filled");
-    assert_eq!(uaccess::copy_to_user(addr, &b), Err(rust_os::syscall::errno::EFAULT));
-    assert_eq!(uaccess::clear_user(addr, 10), Err(rust_os::syscall::errno::EFAULT));
-    assert_eq!(uaccess::cmpxchg_u32(addr, 0, 1), Err(rust_os::syscall::errno::EFAULT));
-    assert_eq!(uaccess::load_u32(addr), Err(rust_os::syscall::errno::EFAULT));
-    let lock = rust_os::sync::SpinLock::new(());
+    assert_eq!(uaccess::copy_to_user(addr, &b), Err(kellos::syscall::errno::EFAULT));
+    assert_eq!(uaccess::clear_user(addr, 10), Err(kellos::syscall::errno::EFAULT));
+    assert_eq!(uaccess::cmpxchg_u32(addr, 0, 1), Err(kellos::syscall::errno::EFAULT));
+    assert_eq!(uaccess::load_u32(addr), Err(kellos::syscall::errno::EFAULT));
+    let lock = kellos::sync::SpinLock::new(());
     let _g = lock.lock();
-    assert_eq!(uaccess::copy_to_user(addr + 0x1000, &b), Err(rust_os::syscall::errno::EFAULT));
+    assert_eq!(uaccess::copy_to_user(addr + 0x1000, &b), Err(kellos::syscall::errno::EFAULT));
     assert_eq!(unsafe { uaccess::copy_raw(b.as_mut_ptr(), (addr + 7) as *const u8, 50) }, 50);
 }
 

@@ -1,11 +1,11 @@
-/* The nvidia side of nvidia-uvm (RUSTOS_NVIDIA_UVM=1): NVIDIA's own
+/* The nvidia side of nvidia-uvm (KELLOS_NVIDIA_UVM=1): NVIDIA's own
  * kernel-open/nvidia/nv_uvm_interface.c, unchanged (the nvUvmInterface* calls UVM makes
  * into RM, and the callbacks RM makes into UVM), and what it needs from Linux's nv.c
  * and nv-pci.c: finding and holding a GPU by UUID. Without UVM, the RM hooks UVM
  * would get are no-ops. */
 #include "nv-glue.h"
 
-#if RUSTOS_NVIDIA_UVM
+#if KELLOS_NVIDIA_UVM
 
 #define NV_UVM_ENABLE 1
 #include "nv-linux.h" /* ours (csrc/nvidia/include), before NVIDIA's */

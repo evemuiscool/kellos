@@ -1,8 +1,8 @@
 /* MMIO, port I/O and cache control. */
-#ifndef RUSTOS_IO_H
-#define RUSTOS_IO_H
+#ifndef KELLOS_IO_H
+#define KELLOS_IO_H
 
-#include <rustos/kernel.h>
+#include <kellos/kernel.h>
 
 /* Cache types (src/pat.rs). */
 #define RK_CACHE_WB 0

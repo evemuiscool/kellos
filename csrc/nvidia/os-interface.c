@@ -1,8 +1,8 @@
-/* rust-os glue for NVIDIA's resource manager: the os_* services RM calls (memory,
+/* kellos glue for NVIDIA's resource manager: the os_* services RM calls (memory,
  * locks, time, strings, I/O, mappings). Semantics follow kernel-open/nvidia/
  * os-interface.c (MIT/GPL-2.0, NVIDIA); the implementation is ours. */
 #include "nv-glue.h"
-#include <rustos/fs.h>
+#include <kellos/fs.h>
 
 NvU64 os_page_size     = PAGE_SIZE;
 NvU64 os_max_page_size = PAGE_SIZE << 9;   /* NV_MAX_PAGE_ORDER: 2 MiB */
@@ -254,7 +254,7 @@ NV_STATUS NV_API_CALL os_get_current_thread(NvU64 *threadId) {
     return NV_OK;
 }
 
-/* Everyone is root in rust-os. */
+/* Everyone is root in kellos. */
 NvBool NV_API_CALL os_is_administrator(void) { return NV_TRUE; }
 NV_STATUS NV_API_CALL os_get_euid(NvU32 *pSecToken) { *pSecToken = 0; return NV_OK; }
 
@@ -306,7 +306,7 @@ NV_STATUS NV_API_CALL os_get_version_info(os_version_info *info) {
     info->os_major_version = 6;
     info->os_minor_version = 0;
     info->os_build_number = 0;
-    info->os_build_version_str = "rust-os";
+    info->os_build_version_str = "kellos";
     info->os_build_date_plus_str = NULL;
     return NV_OK;
 }

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Create an ext2 disk image for rust-os:  tools/mkdisk.sh <image> [label]
+# Create an ext2 disk image for kellos:  tools/mkdisk.sh <image> [label]
 # Inspect it from Linux without mounting:  debugfs -R 'ls -l /' disk.img
 # Check it:                                e2fsck -fn disk.img
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 img=$1
-label=${2:-rust-os}
+label=${2:-kellos}
 mkdir -p "$(dirname "$img")"
 rm -f "$img"
 truncate -s 32M "$img"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the OS-independent core of NVIDIA's open GPU kernel driver for rust-os:
-#   tools/build-nvidia.sh  ->  target/nvidia/nv-kernel.o     (link with RUSTOS_NVIDIA=that path)
+# Build the OS-independent core of NVIDIA's open GPU kernel driver for kellos:
+#   tools/build-nvidia.sh  ->  target/nvidia/nv-kernel.o     (link with KELLOS_NVIDIA=that path)
 #                              target/nvidia/undefined.txt   (symbols our glue must provide)
 #                              target/nvidia/nv-modeset-kernel.o + modeset-undefined.txt (display core)
 #                              target/nvidia/gsp_tu10x.bin   (GSP firmware, Turing; and ucodes)

@@ -1,7 +1,7 @@
 /* The few libgcc helpers GCC emits calls to for -mgeneral-regs-only code that Rust's
  * compiler_builtins doesn't provide (it has the division and shift ones). Weak, so a
  * real libgcc (or compiler_builtins) copy wins if one is ever linked. */
-#include <rustos/types.h>
+#include <kellos/types.h>
 
 #define WEAK __attribute__((weak))
 

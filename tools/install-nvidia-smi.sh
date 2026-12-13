@@ -6,7 +6,7 @@
 #   libnvidia-ml1_<ver>-1_amd64.deb        libnvidia-ml.so.<ver>
 # found in $NVIDIA_DEB_DIR (default: the local CUDA repo /var/cuda-repo-*-local).
 # glibc must already be on the image (tools/install-glibc.sh): this adds the glibc
-# libraries nvidia-smi needs (libpthread, libdl, librt stubs) next to it. In rust-os:
+# libraries nvidia-smi needs (libpthread, libdl, librt stubs) next to it. In kellos:
 #   /disk/bin/nvidia-smi
 #   /lib/x86_64-linux-gnu/libnvidia-ml.so.1 -> /disk/lib/x86_64-linux-gnu/
 #

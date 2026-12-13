@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the CPython built by tools/build-python.sh onto an ext2 image (default disk.img),
-# growing the image if needed. In rust-os it then lives at:
+# growing the image if needed. In kellos it then lives at:
 #   /disk/bin/python3, /disk/bin/python      (on PATH)
 #   /disk/lib/python313.zip                  (standard library)
 #   /disk/lib/python3.13/site-packages       (pure-Python packages you add)

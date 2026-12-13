@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: the features this machine does not have.
+/* kellos glue for NVIDIA's resource manager: the features this machine does not have.
  *
  * nv-kernel.o references the OS side of every feature RM supports on any platform.
  * Ours is one PCIe GPU on an x86 PC, so most of those answer "not supported", in the

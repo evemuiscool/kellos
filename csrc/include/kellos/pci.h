@@ -1,9 +1,9 @@
 /* PCI drivers, interrupts and DMA for kernel C code. */
-#ifndef RUSTOS_PCI_H
-#define RUSTOS_PCI_H
+#ifndef KELLOS_PCI_H
+#define KELLOS_PCI_H
 
-#include <rustos/kernel.h>
-#include <rustos/io.h>
+#include <kellos/kernel.h>
+#include <kellos/io.h>
 
 /* ---------------- devices ---------------- */
 

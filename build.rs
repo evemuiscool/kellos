@@ -24,7 +24,7 @@ fn main() {
     // Disk images: disk.img is created once and then persists across runs;
     // target/test-disk.img is what the tests boot with (read-only snapshot).
     println!("cargo:rerun-if-changed={}", root.join("tools/mkdisk.sh").display());
-    for (img, label) in [("disk.img", "rust-os"), ("target/test-disk.img", "test")] {
+    for (img, label) in [("disk.img", "kellos"), ("target/test-disk.img", "test")] {
         let path = root.join(img);
         if !path.exists() {
             let ok = Command::new("bash")
@@ -92,7 +92,7 @@ fn main() {
             applet_list += &format!("{:?}, ", a);
         }
     } else {
-        println!("cargo:warning=BusyBox not built (run tools/build-busybox.sh); /bin will only have rust-os's own programs");
+        println!("cargo:warning=BusyBox not built (run tools/build-busybox.sh); /bin will only have kellos's own programs");
     }
     // GNU bash (tools/build-bash.sh): the login shell when present.
     let bash = user.join("prebuilt/bash");
@@ -116,7 +116,7 @@ fn main() {
         out += &format!("    (\"/{}\", {:#o}, include_bytes!({:?})),\n", rel, if exec { 0o755 } else { 0o644 }, f.display().to_string());
     }
     out += "];\n";
-    out += &format!("/// BusyBox applets: each becomes /bin/<name> unless rust-os has its own program.\npub static BUSYBOX_APPLETS: &[&str] = &[{}];\n", applet_list);
+    out += &format!("/// BusyBox applets: each becomes /bin/<name> unless kellos has its own program.\npub static BUSYBOX_APPLETS: &[&str] = &[{}];\n", applet_list);
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("programs.rs"), out).unwrap();
 }
 
@@ -129,7 +129,7 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Kernel C (csrc/, see csrc/README.md): every .c in csrc/{lib,drivers,tests} plus the
-/// prebuilt objects in `RUSTOS_KC_OBJECTS` (space-separated paths, e.g. NVIDIA's
+/// prebuilt objects in `KELLOS_KC_OBJECTS` (space-separated paths, e.g. NVIDIA's
 /// nv-kernel.o) go into libkc.a, linked in whole (init calls are found by section, so
 /// nothing may be dropped for being unreferenced; unused functions are still removed
 /// by --gc-sections). Flags match what Linux and NVIDIA build kernel objects with.
@@ -139,8 +139,8 @@ fn build_kernel_c(root: &std::path::Path) {
     let _ = fs::remove_dir_all(&out);
     fs::create_dir_all(&out).unwrap();
     println!("cargo:rerun-if-changed={}", csrc.display());
-    println!("cargo:rerun-if-env-changed=RUSTOS_KC_OBJECTS");
-    println!("cargo:rerun-if-env-changed=RUSTOS_KC_CFLAGS");
+    println!("cargo:rerun-if-env-changed=KELLOS_KC_OBJECTS");
+    println!("cargo:rerun-if-env-changed=KELLOS_KC_CFLAGS");
 
     let gcc_include = Command::new("gcc").arg("-print-file-name=include").output().expect("gcc not found (needed for csrc/)");
     let gcc_include = String::from_utf8(gcc_include.stdout).unwrap().trim().to_string();
@@ -158,7 +158,7 @@ fn build_kernel_c(root: &std::path::Path) {
     ].iter().map(|s| s.to_string()).collect();
     flags.push(format!("-isystem{}", gcc_include));
     flags.push(format!("-I{}", csrc.join("include").display()));
-    if let Ok(extra) = env::var("RUSTOS_KC_CFLAGS") { flags.extend(extra.split_whitespace().map(String::from)); }
+    if let Ok(extra) = env::var("KELLOS_KC_CFLAGS") { flags.extend(extra.split_whitespace().map(String::from)); }
 
     let mut objs = Vec::new();
     for dir in ["lib", "drivers", "tests"] {
@@ -172,16 +172,16 @@ fn build_kernel_c(root: &std::path::Path) {
             objs.push(obj);
         }
     }
-    println!("cargo::rustc-check-cfg=cfg(rustos_nvidia)");
-    println!("cargo:rerun-if-env-changed=RUSTOS_NVIDIA");
-    if let Some(nv) = env::var("RUSTOS_NVIDIA").ok().filter(|s| !s.is_empty()) {
+    println!("cargo::rustc-check-cfg=cfg(kellos_nvidia)");
+    println!("cargo:rerun-if-env-changed=KELLOS_NVIDIA");
+    if let Some(nv) = env::var("KELLOS_NVIDIA").ok().filter(|s| !s.is_empty()) {
         objs.extend(build_nvidia_glue(root, &flags, &out, &PathBuf::from(nv)));
-        println!("cargo:rustc-cfg=rustos_nvidia");
+        println!("cargo:rustc-cfg=kellos_nvidia");
     }
-    if let Ok(extra) = env::var("RUSTOS_KC_OBJECTS") {
+    if let Ok(extra) = env::var("KELLOS_KC_OBJECTS") {
         for o in extra.split_whitespace() {
             let p = PathBuf::from(o);
-            assert!(p.exists(), "RUSTOS_KC_OBJECTS: {} does not exist", o);
+            assert!(p.exists(), "KELLOS_KC_OBJECTS: {} does not exist", o);
             println!("cargo:rerun-if-changed={}", p.display());
             objs.push(p);
         }
@@ -193,16 +193,16 @@ fn build_kernel_c(root: &std::path::Path) {
     println!("cargo:rustc-link-lib=static:+whole-archive=kc");
 }
 
-/// NVIDIA's resource manager core (`RUSTOS_NVIDIA=target/nvidia/nv-kernel.o`, built by
+/// NVIDIA's resource manager core (`KELLOS_NVIDIA=target/nvidia/nv-kernel.o`, built by
 /// tools/build-nvidia.sh) and our glue for it, csrc/nvidia/*.c, compiled against
 /// NVIDIA's kernel-interface headers. Every symbol nv-kernel.o needs that the glue does
 /// not define yet gets a weak stub that panics with its name; the list is written to
 /// missing.txt next to nv-kernel.o (the glue to-do list).
 ///
 /// If nv-modeset-kernel.o (NVKMS, the display core) is next to it, that and its glue,
-/// csrc/nvidia-modeset/*.c, are linked too (cfg rustos_nvidia_modeset).
+/// csrc/nvidia-modeset/*.c, are linked too (cfg kellos_nvidia_modeset).
 fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::Path, nv: &std::path::Path) -> Vec<PathBuf> {
-    assert!(nv.exists(), "RUSTOS_NVIDIA: {} does not exist (run tools/build-nvidia.sh)", nv.display());
+    assert!(nv.exists(), "KELLOS_NVIDIA: {} does not exist (run tools/build-nvidia.sh)", nv.display());
     println!("cargo:rerun-if-changed={}", nv.display());
     let glue = root.join("csrc/nvidia");
     let kopen = root.join("third_party/nvidia-open/kernel-open");
@@ -216,11 +216,11 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
         flags.push(d.to_string());
     }
     flags.push(format!("-DNV_VERSION_STRING=\"{}\"", version.trim()));
-    println!("cargo:rustc-env=RUSTOS_NVIDIA_VERSION={}", version.trim());
-    println!("cargo:rerun-if-env-changed=RUSTOS_NVIDIA_UVM");
-    let uvm_enabled = env::var("RUSTOS_NVIDIA_UVM").is_ok_and(|v| v == "1");
+    println!("cargo:rustc-env=KELLOS_NVIDIA_VERSION={}", version.trim());
+    println!("cargo:rerun-if-env-changed=KELLOS_NVIDIA_UVM");
+    let uvm_enabled = env::var("KELLOS_NVIDIA_UVM").is_ok_and(|v| v == "1");
     // The glue's side of UVM (nv-uvm-interface.c): NVIDIA's nv_uvm_interface.c, or no-ops.
-    flags.push(format!("-DRUSTOS_NVIDIA_UVM={}", uvm_enabled as u8));
+    flags.push(format!("-DKELLOS_NVIDIA_UVM={}", uvm_enabled as u8));
 
     let mut objs = Vec::new();
     let mut srcs: Vec<PathBuf> = fs::read_dir(&glue).unwrap().map(|e| e.unwrap().path())
@@ -236,7 +236,7 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
     // NVKMS: its glue sees NVIDIA's nvidia-modeset headers as well. Its objects come
     // after nvidia's, and it loads by late_initcall, after nvidia's module_init.
     let modeset = nv.with_file_name("nv-modeset-kernel.o");
-    println!("cargo::rustc-check-cfg=cfg(rustos_nvidia_modeset)");
+    println!("cargo::rustc-check-cfg=cfg(kellos_nvidia_modeset)");
     println!("cargo:rerun-if-changed={}", modeset.display());
     let mut cores = vec![nv.to_path_buf()];
     if modeset.exists() {
@@ -252,19 +252,19 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
             objs.push(obj);
         }
         cores.push(modeset);
-        println!("cargo:rustc-cfg=rustos_nvidia_modeset");
+        println!("cargo:rustc-cfg=kellos_nvidia_modeset");
     }
 
-    // nvidia-uvm (RUSTOS_NVIDIA_UVM=1): compiled from NVIDIA's source by us, so its
+    // nvidia-uvm (KELLOS_NVIDIA_UVM=1): compiled from NVIDIA's source by us, so its
     // undefined symbols get stubs like the prebuilt cores'.
-    println!("cargo::rustc-check-cfg=cfg(rustos_nvidia_uvm)");
+    println!("cargo::rustc-check-cfg=cfg(kellos_nvidia_uvm)");
     if uvm_enabled {
         let uvm = build_nvidia_uvm(root, &flags, out, &kopen, version.trim());
         let all = out.join("nvidia-uvm-all.o");
         let st = Command::new("ld").arg("-r").arg("-o").arg(&all).args(&uvm).status().expect("ld");
         assert!(st.success(), "ld -r of nvidia-uvm failed");
         cores.push(all);
-        println!("cargo:rustc-cfg=rustos_nvidia_uvm");
+        println!("cargo:rustc-cfg=kellos_nvidia_uvm");
     }
 
     // Undefined in nv-kernel.o and not defined by the glue -> weak panicking stub.
@@ -312,7 +312,7 @@ fn build_nvidia_uvm(root: &std::path::Path, flags: &[String], out: &std::path::P
     let kbuild = fs::read_to_string(dir.join("nvidia-uvm-sources.Kbuild")).expect("nvidia-uvm-sources.Kbuild");
     let mut jobs: Vec<(PathBuf, Vec<String>)> = Vec::new();
     let mut common: Vec<String> = flags.iter()
-        .filter(|f| !f.starts_with("-I") && !f.starts_with("-iquote") && !f.starts_with("-DRUSTOS_NVIDIA_UVM")).cloned().collect();
+        .filter(|f| !f.starts_with("-I") && !f.starts_with("-iquote") && !f.starts_with("-DKELLOS_NVIDIA_UVM")).cloned().collect();
     common.splice(0..0, [format!("-I{}", ours.join("include").display())]);
     common.push(format!("-I{}", root.join("csrc/include").display()));
     common.push(format!("-I{}", kopen.join("common/inc").display()));

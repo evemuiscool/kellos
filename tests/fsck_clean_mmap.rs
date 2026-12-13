@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -14,26 +14,26 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
-use rust_os::{ext2, programs, serial_println, tty, vfs};
+use kellos::process::{self, exited};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{ext2, programs, serial_println, tty, vfs};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     let d = ext2::init().expect("scratch disk did not mount");
     serial_println!("[fsck] {}", d);
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn run(argv: &[&str]) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
@@ -78,12 +78,12 @@ fn b_truncate_while_mapped_keeps_the_filesystem_consistent() {
 
 #[test_case]
 fn c_big_shared_mapping_under_memory_pressure() {
-    let t0 = rust_os::task::timer::uptime_ms();
+    let t0 = kellos::task::timer::uptime_ms();
     let (st, out) = run(&["/usr/bin/mmaptest", "bigmap", "/disk/big"]);
     serial_println!("{}", out);
     assert_eq!(st, exited(0), "{}", out);
     serial_println!("[fsck] 160 MiB through a shared mapping: {} ms; {} writeback errors",
-        rust_os::task::timer::uptime_ms() - t0, rust_os::vfs::pagecache::WRITEBACK_ERRORS.load(core::sync::atomic::Ordering::Relaxed));
+        kellos::task::timer::uptime_ms() - t0, kellos::vfs::pagecache::WRITEBACK_ERRORS.load(core::sync::atomic::Ordering::Relaxed));
 }
 
 #[test_case]

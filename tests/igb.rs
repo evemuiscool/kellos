@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -12,28 +12,28 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
-use rust_os::process::{self};
-use rust_os::{entry_point, vfs, net, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
+use kellos::process::{self};
+use kellos::{entry_point, vfs, net, programs, serial_println, tty, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 static mut DESC: Option<String> = None;
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     let d = net::init().expect("no network");
     serial_println!("[test] net: {}", d);
     unsafe { DESC = Some(d) };
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn sh(script: &str) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -62,12 +62,12 @@ fn igb_comes_up_with_msix_and_a_dhcp_lease() {
 
 #[test_case]
 fn ping_dns_config_and_interrupts() {
-    let irqs = rust_os::drivers::net::igb::IRQS.load(Ordering::Relaxed);
+    let irqs = kellos::drivers::net::igb::IRQS.load(Ordering::Relaxed);
     let (st, out) = sh("ping -c 2 10.0.2.2\ncat /etc/resolv.conf\nexit\n");
     assert_eq!(st, 0, "{}", out);
     assert!(out.contains("2 packets received") || out.contains("2 received"), "{}", out);
     assert!(out.contains("nameserver 10.0.2.3"), "{}", out);
-    assert!(rust_os::drivers::net::igb::IRQS.load(Ordering::Relaxed) > irqs, "no igb MSI-X interrupts");
+    assert!(kellos::drivers::net::igb::IRQS.load(Ordering::Relaxed) > irqs, "no igb MSI-X interrupts");
 }
 
 #[test_case]
@@ -78,8 +78,8 @@ fn dhcp_lease_renews() {
     }
     let acks = dhcp(|d| d.acks);
     dhcp(|d| d.force_renew());
-    let end = rust_os::time::tsc_deadline_ms(10_000);
-    while dhcp(|d| d.acks) == acks && !rust_os::time::tsc_passed(end) {
+    let end = kellos::time::tsc_deadline_ms(10_000);
+    while dhcp(|d| d.acks) == acks && !kellos::time::tsc_passed(end) {
         net::poll();
         x86_64::instructions::hlt();
     }
@@ -96,10 +96,10 @@ fn netconsole_sends_log_lines_as_udp() {
     so::bind(id, SockAddr::Inet { addr: net::addr::ANY4, port: 6666, scope: 0, v6: false }).unwrap();
     net::set_netconsole(Some((net::our_ip(), 6666)));
     serial_println!("netconsole marker 4711");
-    let end = rust_os::time::tsc_deadline_ms(5000);
+    let end = kellos::time::tsc_deadline_ms(5000);
     let mut seen = Vec::new();
     let mut boot_lines = 0;
-    'outer: while !rust_os::time::tsc_passed(end) {
+    'outer: while !kellos::time::tsc_passed(end) {
         net::poll();
         loop {
             let mut buf = [0u8; 1500];

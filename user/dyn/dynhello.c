@@ -22,7 +22,7 @@ static int count_libs(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 int main(int argc, char **argv) {
-    printf("%s\n", demo_greeting("rust-os"));
+    printf("%s\n", demo_greeting("kellos"));
     printf("ctor=%d counter=%d\n", demo_ctor_ran(), demo_counter);
     int a = demo_tls_bump(), b = demo_tls_bump();
     printf("tls=%d,%d\n", a, b);

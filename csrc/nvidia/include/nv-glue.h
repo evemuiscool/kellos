@@ -1,11 +1,11 @@
-/* Shared by the rust-os NVIDIA glue (the .c files in csrc/nvidia): our kernel C API and NVIDIA's
+/* Shared by the kellos NVIDIA glue (the .c files in csrc/nvidia): our kernel C API and NVIDIA's
  * kernel-interface headers (third_party/nvidia-open/kernel-open/common/inc). */
-#ifndef RUSTOS_NV_GLUE_H
-#define RUSTOS_NV_GLUE_H
+#ifndef KELLOS_NV_GLUE_H
+#define KELLOS_NV_GLUE_H
 
-#include <rustos/kernel.h>
-#include <rustos/io.h>
-#include <rustos/pci.h>
+#include <kellos/kernel.h>
+#include <kellos/io.h>
+#include <kellos/pci.h>
 #include "os-interface.h"
 #include "nv.h"
 

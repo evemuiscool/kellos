@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: bringing a GPU up and down.
+/* kellos glue for NVIDIA's resource manager: bringing a GPU up and down.
  *
  * Linux's nv_open_device / nv_start_device / nv_stop_device / nv_shutdown_adapter
  * (kernel-open/nvidia/nv.c), run on the first open of /dev/nvidiaN and the last close:
@@ -18,7 +18,7 @@
  * Every step is logged at KERN_INFO with its duration, since on bare metal the USB
  * stick's log is the only record of how far bring-up got. */
 #include "nv-glue.h"
-#include <rustos/fs.h>
+#include <kellos/fs.h>
 #include "nv-chardev-numbers.h"
 
 static void nv_log_step(nv_state_t *nv, const char *what, u64 t0, int rc) {

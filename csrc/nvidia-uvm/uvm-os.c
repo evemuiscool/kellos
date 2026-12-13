@@ -1,5 +1,5 @@
 /*
- * rust-os: the out-of-line half of uvm-os.h, the Linux kernel API as nvidia-uvm uses
+ * kellos: the out-of-line half of uvm-os.h, the Linux kernel API as nvidia-uvm uses
  * it: bitmaps, red-black trees, the radix tree, sort, bit locks, slab caches, procfs and
  * seq_file, character-device registration and vmap of struct pages.
  *
@@ -723,7 +723,7 @@ loff_t seq_lseek(struct file *f, loff_t off, int whence) {
 /* ---------------- character devices ---------------- */
 
 /* UVM registers Linux-style (alloc_chrdev_region + cdev_add with Linux-shaped file
- * operations); rust-os's register_chrdev takes its own operations. One major is
+ * operations); kellos's register_chrdev takes its own operations. One major is
  * registered per region with the bridge below, which finds the cdev of the file's
  * minor and calls its operations with a Linux inode. Device nodes: minor 0 of a
  * region is /dev/<name>, minor N > 0 is /dev/<name>-tools for N == 1 (UVM's tools

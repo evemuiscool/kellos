@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager: deferred work and timers.
+/* kellos glue for NVIDIA's resource manager: deferred work and timers.
  *
  * - Kernel-thread queues (Linux's nv_kthread_q, nv-kthread-q.c): one thread per queue
  *   running items in FIFO order. RM's work items (os_queue_work_item) go to the GPU's

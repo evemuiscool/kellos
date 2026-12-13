@@ -1,4 +1,4 @@
-//! Boot splash: the rust-os wordmark and a progress bar on the framebuffer instead of the boot log.
+//! Boot splash: the kellos wordmark and a progress bar on the framebuffer instead of the boot log.
 //!
 //! While it is up the console keeps its text (and the USB/serial/klog copies get
 //! everything as usual) but does not draw it. It ends, showing the console with the

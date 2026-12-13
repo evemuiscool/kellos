@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the host's glibc (Debian layout) onto an ext2 image (default disk.img), with
 # the glibc test programs from user/glibc/ and any host programs named on the command
-# line, plus every shared library they need (found with the host's ldd). In rust-os:
+# line, plus every shared library they need (found with the host's ldd). In kellos:
 #   /lib64/ld-linux-x86-64.so.2     -> /disk/lib64/        (glibc's dynamic linker)
 #   /lib/x86_64-linux-gnu/*.so*     -> /disk/lib/x86_64-linux-gnu/
 #   /disk/bin/ghello, gxx, gthreads, <programs>           (on PATH)

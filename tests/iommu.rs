@@ -8,7 +8,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -18,28 +18,28 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
-use rust_os::dma::{self, Direction, DmaDevice};
-use rust_os::iommu::{self, amd};
-use rust_os::pci::{self, Bar};
-use rust_os::{entry_point, memory, serial_println, BootInfo, BOOTLOADER_CONFIG};
+use kellos::dma::{self, Direction, DmaDevice};
+use kellos::iommu::{self, amd};
+use kellos::pci::{self, Bar};
+use kellos::{entry_point, memory, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info); // ACPI, PCI, and the IOMMU
+    kellos::init();
+    kellos::init_memory(boot_info); // ACPI, PCI, and the IOMMU
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Wait (up to ~2 s) for `f`.
 fn wait_for(f: impl Fn() -> bool) -> bool {
-    let end = rust_os::task::timer::ticks() + 200;
+    let end = kellos::task::timer::ticks() + 200;
     while !f() {
-        if rust_os::task::timer::ticks() > end { return false; }
+        if kellos::task::timer::ticks() > end { return false; }
         x86_64::instructions::hlt();
     }
     true
@@ -73,7 +73,7 @@ fn edu() -> (pci::Device, DmaDevice) {
     if EDU_MMIO.load(Ordering::Relaxed) == 0 {
         d.enable_bus_master();
         let Some(Bar::Memory { addr, .. }) = d.bar_info(0) else { panic!("edu BAR0") };
-        EDU_MMIO.store(rust_os::vmm::ioremap(addr, 4096, rust_os::pat::CacheType::Uncached).unwrap(), Ordering::Relaxed);
+        EDU_MMIO.store(kellos::vmm::ioremap(addr, 4096, kellos::pat::CacheType::Uncached).unwrap(), Ordering::Relaxed);
     }
     // Tests run in name order: make sure edu is translated (not blocked) whichever is first.
     if !iommu::units().is_empty() { let _ = iommu::domain_for(&d); }
@@ -120,7 +120,7 @@ fn edu_dma_round_trip_through_its_domain() {
 
 /// A page of RAM below 256 MiB (edu's reach), filled with `fill`: (virt, phys).
 fn low_page(fill: u8) -> (u64, u64) {
-    let phys = rust_os::frame::alloc_contiguous_below(1, 1 << 28).expect("a page below 256 MiB").as_u64();
+    let phys = kellos::frame::alloc_contiguous_below(1, 1 << 28).expect("a page below 256 MiB").as_u64();
     let virt = memory::phys_offset() + phys;
     unsafe { core::ptr::write_bytes(virt as *mut u8, fill, 4096) };
     (virt, phys)
@@ -142,7 +142,7 @@ fn dma_to_an_unmapped_address_is_blocked() {
     // Without an IOMMU this would land: the bus address is the page's physical address.
     edu_dma(phys, 4096, false);
     assert!(page_is(v, 0x55), "DMA to an unmapped I/O address reached RAM");
-    rust_os::frame::free_frame(x86_64::PhysAddr::new(phys));
+    kellos::frame::free_frame(x86_64::PhysAddr::new(phys));
 }
 
 #[test_case]
@@ -197,7 +197,7 @@ fn scatter_gather_is_one_run_of_io_addresses() {
     let mapped0 = iommu::mapped_pages();
     // vmalloc: physically scattered pages.
     let n = 37 * 4096 + 100;
-    let p = rust_os::vmm::vmalloc(n + 4096).unwrap();
+    let p = kellos::vmm::vmalloc(n + 4096).unwrap();
     for _ in 0..200 {
         let sg = dma::dma_map_sg(&dev, p as u64 + 100, n, Direction::Bidirectional).unwrap();
         assert_eq!(sg.entries.len(), 1, "contiguous I/O addresses merge: {:?}", &sg.entries[..sg.entries.len().min(4)]);
@@ -209,7 +209,7 @@ fn scatter_gather_is_one_run_of_io_addresses() {
         }
         dma::dma_unmap_sg(&dev, &sg, Direction::Bidirectional);
     }
-    rust_os::vmm::vfree(p);
+    kellos::vmm::vfree(p);
     assert_eq!(dom.used_pages(), used0, "I/O addresses all given back");
     assert_eq!(iommu::mapped_pages(), mapped0, "page table entries all cleared");
     // A device's boundary still splits the run: 64 KiB windows.
@@ -241,7 +241,7 @@ fn bad_device_table_entry_blocks_and_is_reported() {
         serial_println!("[iommu] no event logged (QEMU's AMD-Vi never logs any)");
     }
     u.set_dte(id, good);
-    rust_os::frame::free_frame(x86_64::PhysAddr::new(phys));
+    kellos::frame::free_frame(x86_64::PhysAddr::new(phys));
 }
 
 #[test_case]
@@ -266,7 +266,7 @@ fn passthrough_and_detach() {
     let (v, phys) = low_page(0x11);
     edu_dma(phys, 4096, false);
     assert!(page_is(v, 0x11), "blocked DMA landed");
-    rust_os::frame::free_frame(x86_64::PhysAddr::new(phys));
+    kellos::frame::free_frame(x86_64::PhysAddr::new(phys));
     // Back to a (new) translated domain on the next DMA API call.
     let (v, bus) = dma::dma_alloc_coherent(&dev, 4096, false).unwrap();
     assert!(iommu::domain_for(&d).is_some());
@@ -280,8 +280,8 @@ fn drivers_work_through_the_iommu() {
     let f0 = amd::IO_PAGE_FAULTS.load(Ordering::Relaxed);
     let e0 = amd::EVENTS.load(Ordering::Relaxed);
     // AHCI (boot disk + test disk) and NVMe (a scratch namespace).
-    rust_os::block::probe();
-    let disks = rust_os::block::devices();
+    kellos::block::probe();
+    let disks = kellos::block::devices();
     let names: Vec<_> = disks.iter().map(|d| d.name()).collect();
     serial_println!("[iommu] disks: {:?}", names);
     let data = disks.iter().find(|d| d.name() == "ahci0p1").expect("AHCI test disk");
@@ -299,10 +299,10 @@ fn drivers_work_through_the_iommu() {
         assert!(iommu::domain_for(&p).is_some(), "{:04x}:{:04x} translated", v, id);
     }
     // xHCI and HD Audio bring up their rings.
-    serial_println!("[iommu] usb: {}", rust_os::drivers::usb::init());
-    serial_println!("[iommu] sound: {}", rust_os::drivers::sound::init());
+    serial_println!("[iommu] usb: {}", kellos::drivers::usb::init());
+    serial_println!("[iommu] sound: {}", kellos::drivers::sound::init());
     // e1000: DHCP over DMA rings.
-    let net = rust_os::net::init().expect("network");
+    let net = kellos::net::init().expect("network");
     serial_println!("[iommu] net: {}", net);
     let e1000 = pci::find(0x8086, 0x100E).expect("e1000");
     assert!(iommu::domain_for(&e1000).is_some());

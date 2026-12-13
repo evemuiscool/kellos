@@ -8,21 +8,21 @@
 extern crate alloc;
 
 use core::panic::PanicInfo;
-use rust_os::drivers::usb;
-use rust_os::{exit_qemu, logdisk, serial_print, serial_println, QemuExitCode};
+use kellos::drivers::usb;
+use kellos::{exit_qemu, logdisk, serial_print, serial_println, QemuExitCode};
 
-rust_os::entry_point!(main, config = &rust_os::BOOTLOADER_CONFIG);
+kellos::entry_point!(main, config = &kellos::BOOTLOADER_CONFIG);
 
-fn main(boot_info: &'static mut rust_os::BootInfo) -> ! {
+fn main(boot_info: &'static mut kellos::BootInfo) -> ! {
     serial_print!("usbstick_panic::panic_reaches_the_stick...\t");
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     usb::init();
-    rust_os::process::init();
+    kellos::process::init();
     let desc = logdisk::start().unwrap_or_else(|| {
         serial_println!("[failed]: no log partition");
         exit_qemu(QemuExitCode::Failed);
-        rust_os::hlt_loop();
+        kellos::hlt_loop();
     });
     serial_println!("\nlog: {}", desc);
     // Hold the controller lock while panicking, as a panic inside the USB driver would.
@@ -32,10 +32,10 @@ fn main(boot_info: &'static mut rust_os::BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    rust_os::panic_prepare();
+    kellos::panic_prepare();
     serial_println!("KERNEL PANIC: {}", info);
     logdisk::panic_flush();
     serial_println!("[ok] (the runner checks the stick)");
     exit_qemu(QemuExitCode::Success);
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }

@@ -6,7 +6,7 @@
 
 use core::panic::PanicInfo;
 use lazy_static::lazy_static;
-use rust_os::{exit_qemu, serial_print, serial_println, QemuExitCode};
+use kellos::{exit_qemu, serial_print, serial_println, QemuExitCode};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 lazy_static! {
@@ -15,17 +15,17 @@ lazy_static! {
         unsafe {
             idt.double_fault
                 .set_handler_fn(test_double_fault_handler)
-                .set_stack_index(rust_os::gdt::DOUBLE_FAULT_IST_INDEX);
+                .set_stack_index(kellos::gdt::DOUBLE_FAULT_IST_INDEX);
         }
         idt
     };
 }
 
-rust_os::entry_point!(main, config = &rust_os::BOOTLOADER_CONFIG);
+kellos::entry_point!(main, config = &kellos::BOOTLOADER_CONFIG);
 
-fn main(_boot_info: &'static mut rust_os::BootInfo) -> ! {
+fn main(_boot_info: &'static mut kellos::BootInfo) -> ! {
     serial_print!("stack_overflow::stack_overflow...\t");
-    rust_os::gdt::init();
+    kellos::gdt::init();
     TEST_IDT.load();
     stack_overflow();
     panic!("Execution continued after stack overflow");
@@ -44,4 +44,4 @@ extern "x86-interrupt" fn test_double_fault_handler(_f: InterruptStackFrame, _c:
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }

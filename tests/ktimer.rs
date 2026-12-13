@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -13,24 +13,24 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use rust_os::sync::WaitQueue;
-use rust_os::time::{monotonic_ns, udelay};
-use rust_os::timer::{self, Timer};
-use rust_os::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
+use kellos::sync::WaitQueue;
+use kellos::time::{monotonic_ns, udelay};
+use kellos::timer::{self, Timer};
+use kellos::{entry_point, serial_println, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
-    rust_os::process::init();
+    kellos::init();
+    kellos::init_memory(boot_info);
+    kellos::process::init();
     serial_println!("[ktimer] clock event: {}", timer::mode_name());
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 /// Small xorshift for jitter.
 fn rnd(state: &mut u64) -> u64 { *state ^= *state << 13; *state ^= *state >> 7; *state ^= *state << 17; *state }
@@ -71,13 +71,13 @@ fn udelay_and_ndelay_busy_wait() {
     let d = monotonic_ns() - t0;
     assert!((500_000..5_000_000).contains(&d), "udelay(500) took {} ns", d);
     let t0 = monotonic_ns();
-    rust_os::time::ndelay(20_000);
+    kellos::time::ndelay(20_000);
     assert!(monotonic_ns() - t0 >= 20_000);
 }
 
 #[test_case]
 fn timers_fire_once_in_expiry_order() {
-    let order = Arc::new(rust_os::sync::SpinLock::new(Vec::new()));
+    let order = Arc::new(kellos::sync::SpinLock::new(Vec::new()));
     let now = monotonic_ns();
     let mut seed = 0x1234_5678u64;
     let mut timers = Vec::new();
@@ -171,9 +171,9 @@ fn waitqueue_fed_by_timer_interrupt_loses_no_wakeups() {
 #[test_case]
 fn tick_rate_and_uptime_unchanged() {
     // The emulated tick still runs at 100 Hz (TICKS_PER_SEC), also across tickless idle.
-    let (k0, u0, t0) = (rust_os::task::timer::ticks(), rust_os::task::timer::uptime_ms(), monotonic_ns());
+    let (k0, u0, t0) = (kellos::task::timer::ticks(), kellos::task::timer::uptime_ms(), monotonic_ns());
     timer::msleep(500);
-    let (k1, u1, t1) = (rust_os::task::timer::ticks(), rust_os::task::timer::uptime_ms(), monotonic_ns());
+    let (k1, u1, t1) = (kellos::task::timer::ticks(), kellos::task::timer::uptime_ms(), monotonic_ns());
     let real_ms = (t1 - t0) / 1_000_000;
     serial_println!("[ktimer] {} ticks and {} ms uptime over {} ms", k1 - k0, u1 - u0, real_ms);
     let want = real_ms / 10;
@@ -181,7 +181,7 @@ fn tick_rate_and_uptime_unchanged() {
     assert!((u1 - u0).abs_diff(real_ms) <= 20);
     // Since boot the tick count trails the TSC by what the PIT dropped during early
     // boot with interrupts off (e.g. LAPIC calibration); after that, catch-up keeps it.
-    serial_println!("[ktimer] uptime {} ms by ticks, {} ms by TSC", rust_os::task::timer::uptime_ms(), monotonic_ns() / 1_000_000);
+    serial_println!("[ktimer] uptime {} ms by ticks, {} ms by TSC", kellos::task::timer::uptime_ms(), monotonic_ns() / 1_000_000);
 }
 
 #[test_case]

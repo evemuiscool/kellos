@@ -1,4 +1,4 @@
-/* rust-os glue for NVIDIA's resource manager (nv-kernel.o): driver entry, logging,
+/* kellos glue for NVIDIA's resource manager (nv-kernel.o): driver entry, logging,
  * the registry parameter table, and runtime pieces nv-kernel.o expects from the
  * kernel. Modelled on kernel-open/nvidia/nv.c (MIT/GPL-2.0, NVIDIA), much smaller. */
 #include "nv-glue.h"
@@ -101,7 +101,7 @@ static int nvidia_init_module(void) {
     int rc;
     BUG_ON(rm_is_altstack_in_use());
 
-    pr_info("NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64 " NV_VERSION_STRING " (rust-os glue)\n");
+    pr_info("NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64 " NV_VERSION_STRING " (kellos glue)\n");
 
     nvidia_caps_root = os_nv_cap_init("driver/nvidia");
     if (!nvidia_caps_root) {

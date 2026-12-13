@@ -3,33 +3,33 @@
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use kellos::{entry_point, BootInfo, BOOTLOADER_CONFIG};
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{vfs, net, programs, tty};
+use kellos::process::{self, exited};
+use kellos::{vfs, net, programs, tty};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
     net::init().expect("no network");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 fn sh(script: &str) -> (i32, String) {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -62,13 +62,13 @@ fn ping_the_gateway() {
 /// interrupts actually arrive: ping completing alone doesn't prove it, the stack polls.
 #[test_case]
 fn nic_interrupts_arrive_through_ioapic() {
-    use rust_os::interrupts::{self, IrqSource, COUNTS};
+    use kellos::interrupts::{self, IrqSource, COUNTS};
     use core::sync::atomic::Ordering;
     assert!(interrupts::apic_mode());
     let line = net::nic_irq_line();
     let v = interrupts::irq_vector(IrqSource::PciIntx(line)).expect("NIC line not routed");
-    let (gsi, level, _) = rust_os::ioapic::resolve(IrqSource::PciIntx(line));
-    let entry = rust_os::ioapic::entry(gsi).unwrap();
+    let (gsi, level, _) = kellos::ioapic::resolve(IrqSource::PciIntx(line));
+    let entry = kellos::ioapic::entry(gsi).unwrap();
     assert_eq!(entry & 0xFF, v as u64);
     assert!(level && entry & (1 << 15) != 0, "PCI INTx must be level-triggered");
     assert_eq!(entry & (1 << 16), 0, "NIC line is masked");

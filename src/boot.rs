@@ -30,7 +30,7 @@ pub const BOOT_INFO_SLOT: usize = 448;
 pub const BOOT_FB_SLOT: usize = 449;
 pub const RAMDISK_SLOT: usize = 450;
 pub const DYNAMIC_SLOTS: core::ops::Range<usize> = 451..460;
-/// Where the kernel is linked (x86_64-rust_os.json: --image-base).
+/// Where the kernel is linked (x86_64-kellos.json: --image-base).
 pub const KERNEL_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 
 const fn slot(n: usize) -> u64 { 0xFFFF_0000_0000_0000 | (n as u64) << 39 }

@@ -2,7 +2,7 @@
 
 extern crate alloc;
 
-#[path = "../../rust-os/src/elf.rs"]
+#[path = "../../kellos/src/elf.rs"]
 mod elf;
 
 use libfuzzer_sys::fuzz_target;

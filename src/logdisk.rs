@@ -1,8 +1,8 @@
 //! The kernel log on the boot USB stick, for bare-metal runs where the screen goes
 //! dark (the NVIDIA driver takes the GPU) and nothing else is listening.
 //!
-//! tools/mkusb.sh gives the stick a small GPT partition named `RUSTOS-LOG` (type
-//! `block::GUID_RUSTOS_LOG`); the block layer lets the kernel write that partition and
+//! tools/mkusb.sh gives the stick a small GPT partition named `KELLOS-LOG` (type
+//! `block::GUID_KELLOS_LOG`); the block layer lets the kernel write that partition and
 //! nothing else on the stick. At boot `start` finds it and claims the next of its slots,
 //! one per boot, so the last few boots are kept. The log is written:
 //!
@@ -65,7 +65,7 @@ fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().u
 /// The log partition, if a stick with one is attached.
 pub fn find() -> Option<Arc<BlockDevice>> {
     block::devices().into_iter().find(|d| {
-        d.gpt_name().as_deref() == Some(block::LOG_PARTITION_NAME) && d.gpt_type() == Some(block::GUID_RUSTOS_LOG) && !d.read_only()
+        d.gpt_name().as_deref() == Some(block::LOG_PARTITION_NAME) && d.gpt_type() == Some(block::GUID_KELLOS_LOG) && !d.read_only()
     })
 }
 

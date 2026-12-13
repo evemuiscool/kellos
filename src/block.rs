@@ -17,9 +17,9 @@
 //!   AHCI/NVMe drivers check a copy of the flag as well, as a second line of defence.)
 //! - A USB disk (`DiskKind::Usb`) is read-only the same way, with two exceptions, both
 //!   GPT partitions matched by name *and* our own type GUID:
-//!   - `RUSTOS-LOG` (`GUID_RUSTOS_LOG`), which tools/mkusb.sh puts on the boot stick
+//!   - `KELLOS-LOG` (`GUID_KELLOS_LOG`), which tools/mkusb.sh puts on the boot stick
 //!     for the kernel log (logdisk.rs), and
-//!   - `RUSTOS-DATA` (`GUID_RUSTOS_DATA`), which tools/flashusb.sh adds to the stick:
+//!   - `KELLOS-DATA` (`GUID_KELLOS_DATA`), which tools/flashusb.sh adds to the stick:
 //!     the ext2 filesystem that keeps /root between boots (ext2::mount_data).
 //!   Their sectors become the disk's *write windows*; nothing outside them is ever
 //!   written. Only the first partition of each kind on a disk counts.
@@ -190,23 +190,23 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
 
 /// The kernel-log partition tools/mkusb.sh makes: name and type must both match.
 pub fn is_log_partition(s: &Scheme) -> bool {
-    matches!(s, Scheme::Gpt { type_guid, name } if *type_guid == GUID_RUSTOS_LOG && name == LOG_PARTITION_NAME)
+    matches!(s, Scheme::Gpt { type_guid, name } if *type_guid == GUID_KELLOS_LOG && name == LOG_PARTITION_NAME)
 }
 
-pub const LOG_PARTITION_NAME: &str = "RUSTOS-LOG";
+pub const LOG_PARTITION_NAME: &str = "KELLOS-LOG";
 
 /// The data partition tools/flashusb.sh adds to the stick: name and type must both match.
 pub fn is_data_partition(s: &Scheme) -> bool {
-    matches!(s, Scheme::Gpt { type_guid, name } if *type_guid == GUID_RUSTOS_DATA && name == DATA_PARTITION_NAME)
+    matches!(s, Scheme::Gpt { type_guid, name } if *type_guid == GUID_KELLOS_DATA && name == DATA_PARTITION_NAME)
 }
 
-pub const DATA_PARTITION_NAME: &str = "RUSTOS-DATA";
+pub const DATA_PARTITION_NAME: &str = "KELLOS-DATA";
 
 fn add(d: Arc<BlockDevice>) {
     crate::serial_println!("[block] {}: {} MiB{}{}{}", d.name(), d.sectors() * SECTOR as u64 >> 20,
         if d.model().is_empty() { String::new() } else { alloc::format!(" \"{}\"", d.model()) },
         d.label().map(|l| alloc::format!(" {}", l)).unwrap_or_default(),
-        if d.read_only() && !d.write_windows().is_empty() { " (read-only except its rust-os partitions)" }
+        if d.read_only() && !d.write_windows().is_empty() { " (read-only except its kellos partitions)" }
         else if d.read_only() { " (read-only)" } else { "" });
     x86_64::instructions::interrupts::without_interrupts(|| DEVICES.lock().push(d));
 }
@@ -279,13 +279,13 @@ pub const GUID_ESP: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 
 /// Linux filesystem data: 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
 pub const GUID_LINUX: [u8; 16] = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4];
 
-/// rust-os kernel log: 20F8B975-F1C5-438A-8C6F-F1ED4FC691A0 (our own, random).
-pub const GUID_RUSTOS_LOG: [u8; 16] = [0x75, 0xB9, 0xF8, 0x20, 0xC5, 0xF1, 0x8A, 0x43, 0x8C, 0x6F, 0xF1, 0xED, 0x4F, 0xC6, 0x91, 0xA0];
-/// rust-os data (/root): 326B31F5-4C58-4EE9-806B-4EBBC6B98DDC (our own, random).
-pub const GUID_RUSTOS_DATA: [u8; 16] = [0xF5, 0x31, 0x6B, 0x32, 0x58, 0x4C, 0xE9, 0x4E, 0x80, 0x6B, 0x4E, 0xBB, 0xC6, 0xB9, 0x8D, 0xDC];
+/// kellos kernel log: 20F8B975-F1C5-438A-8C6F-F1ED4FC691A0 (our own, random).
+pub const GUID_KELLOS_LOG: [u8; 16] = [0x75, 0xB9, 0xF8, 0x20, 0xC5, 0xF1, 0x8A, 0x43, 0x8C, 0x6F, 0xF1, 0xED, 0x4F, 0xC6, 0x91, 0xA0];
+/// kellos data (/root): 326B31F5-4C58-4EE9-806B-4EBBC6B98DDC (our own, random).
+pub const GUID_KELLOS_DATA: [u8; 16] = [0xF5, 0x31, 0x6B, 0x32, 0x58, 0x4C, 0xE9, 0x4E, 0x80, 0x6B, 0x4E, 0xBB, 0xC6, 0xB9, 0x8D, 0xDC];
 
 fn guid_type_name(g: &[u8; 16]) -> &'static str {
-    if *g == GUID_ESP { "(EFI system)" } else if *g == GUID_LINUX { "(Linux data)" } else if *g == GUID_RUSTOS_LOG { "(rust-os log)" } else if *g == GUID_RUSTOS_DATA { "(rust-os data)" } else { "" }
+    if *g == GUID_ESP { "(EFI system)" } else if *g == GUID_LINUX { "(Linux data)" } else if *g == GUID_KELLOS_LOG { "(kellos log)" } else if *g == GUID_KELLOS_DATA { "(kellos data)" } else { "" }
 }
 
 /// CRC-32 (IEEE, reflected), as GPT uses.
@@ -420,12 +420,12 @@ pub fn make_gpt_image(sectors: u64, parts: &[(u64, u64, [u8; 16], &str)]) -> Vec
 
 #[test_case]
 fn gpt_and_mbr_tables_parse() {
-    let img = make_gpt_image(4096, &[(64, 1087, GUID_ESP, "EFI"), (1088, 4000, GUID_LINUX, "RUSTOS")]);
+    let img = make_gpt_image(4096, &[(64, 1087, GUID_ESP, "EFI"), (1088, 4000, GUID_LINUX, "KELLOS")]);
     let mut rd = |lba: u64, n: usize| Ok(img[lba as usize * SECTOR..(lba as usize + n) * SECTOR].to_vec());
     let v = parse_table(4096, &mut rd).unwrap();
     assert_eq!(v.len(), 2);
     assert_eq!((v[0].start, v[0].count), (64, 1024));
-    assert_eq!(v[1].scheme, Scheme::Gpt { type_guid: GUID_LINUX, name: "RUSTOS".into() });
+    assert_eq!(v[1].scheme, Scheme::Gpt { type_guid: GUID_LINUX, name: "KELLOS".into() });
     // Corrupt the primary header: the backup is missing too, so it's an error.
     let mut bad = img.clone();
     bad[SECTOR + 30] ^= 1;
