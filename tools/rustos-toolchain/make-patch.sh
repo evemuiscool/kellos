@@ -16,7 +16,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 git -C "$src" diff --name-only "$pristine" -- . ':!bootstrap.toml' ':!.rustos-patched' > "$tmp/files"
-git -C "$src" ls-files --others --exclude-standard -- . ':!bootstrap.toml' ':!build' >> "$tmp/files"
+git -C "$src" ls-files --others --exclude-standard -- . ':!bootstrap.toml' ':!build' ':!rustc-ice-*' >> "$tmp/files"
 mkdir "$tmp/base"
 # The pristine versions of the changed files that existed (new files are absent).
 git -C "$src" ls-tree -r --name-only "$pristine" | grep -Fxf "$tmp/files" > "$tmp/existing" || true

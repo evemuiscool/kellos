@@ -20,7 +20,7 @@
  pub(crate) mod teeos;
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/base/rustos.rs
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +use crate::spec::{Cc, LinkerFlavor, Lld, Os, TargetOptions, base};
 +
 +/// rust-os (<https://github.com/evemuiscool/rust-os>): an x86_64 kernel with the Linux
@@ -39,8 +39,9 @@
 +        ..base::linux_musl::opts()
 +    };
 +    // Used only for dynamically linked executables: rustc asks for none in static ones.
++    // (Given for plain `ld`; rustc adds them for its lld twin, rust-lld, too.)
 +    opts.add_pre_link_args(
-+        LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++        LinkerFlavor::Gnu(Cc::No, Lld::No),
 +        &["--dynamic-linker=/lib/ld-musl-x86_64.so.1"],
 +    );
 +    opts
