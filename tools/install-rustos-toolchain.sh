@@ -36,6 +36,13 @@ for comp in "$stage"/unpack/*/*/; do
     [ -d "$comp" ] || continue
     cp -a "$comp". "$stage/rust/"
 done
+# rust-lld (C++) wants libgcc_s.so.1: from the musl cross compiler it was built with.
+lld=$stage/rust/lib/rustlib/$target/bin/rust-lld
+if readelf -d "$lld" 2>/dev/null | grep -q 'libgcc_s.so.1'; then
+    gcc_s=$(cd "$dist/../.." && pwd)/cross/x86_64-linux-musl/lib/libgcc_s.so.1
+    [ -f "$gcc_s" ] || { echo "install-rustos-toolchain: rust-lld needs libgcc_s.so.1 ($gcc_s missing)" >&2; exit 1; }
+    cp -L "$gcc_s" "$stage/rust/lib/rustlib/$target/lib/"
+fi
 rm -rf "$stage/unpack" "$stage/rust/share/doc" "$stage/rust/lib/rustlib/"manifest-* "$stage/rust/lib/rustlib/"*.log 2>/dev/null || true
 cat > "$stage/etc/profile.d/rustos-toolchain.sh" <<'SH'
 # Native Rust toolchain for rust-os (tools/install-rustos-toolchain.sh).

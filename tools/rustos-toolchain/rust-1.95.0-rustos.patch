@@ -211,7 +211,18 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
              cfg.define("CMAKE_SYSTEM_NAME", "Linux");
          } else if target.contains("darwin") {
              // macOS
-@@ -1332,7 +1333,7 @@
+@@ -869,6 +870,10 @@
+         } else {
+             ldflags.push_all("-Wl,-Bsymbolic -static-libstdc++");
+         }
++        // rust-os has no libgcc_s.so.1 either: LLVM's tools (rust-lld) get libgcc too.
++        if target.contains("rustos") {
++            ldflags.push_all("-static-libgcc");
++        }
+     }
+ 
+     cfg.define("CMAKE_SHARED_LINKER_FLAGS", &ldflags.shared);
+@@ -1332,7 +1337,7 @@
          if builder.config.rpath_enabled(target)
              && helpers::use_host_linker(target)
              && builder.config.llvm_link_shared()
@@ -220,7 +231,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          {
              // So we inform LLD where it can find LLVM's libraries by adding an rpath entry to the
              // expected parent `lib` directory.
-@@ -1750,7 +1751,10 @@
+@@ -1750,7 +1755,10 @@
              cpp_cfg.flag("-std=c++11");
          }
  

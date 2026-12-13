@@ -53,7 +53,11 @@ fn triple() -> &'static str {
 }
 
 fn sh(script: &str) -> (i32, String) {
-    let script = format!("{}{}", ENV, script);
+    let path = match toolchain() {
+        Some(Toolchain::Native) => "/disk/rust/bin:/bin:/usr/bin",
+        _ => "/disk/rust-host/bin:/bin:/usr/bin:/disk/usr/bin",
+    };
+    let script = format!("export PATH={} HOME=/root CARGO_HOME=/tmp/cargo-home\n{}", path, script);
     x86_64::instructions::interrupts::without_interrupts(|| {
         *tty::CAPTURE.lock() = Some(Vec::new());
         tty::SCRIPT.lock().extend(script.bytes());
