@@ -9,6 +9,10 @@
 //! /proc/<pid>/{fd/N, exe, cwd, root} are "magic links": following one jumps straight
 //! to the open file / program / directory (even if deleted or unreachable by name);
 //! readlink shows its path.
+//!
+//! /proc/sys holds a few sysctls programs read (kernel/pid_max, overflowuid, ...) and
+//! vm/drop_caches, which drops clean page cache (1), unused dentries and the inodes they
+//! held (2), or both (3), like Linux's.
 use super::file::{DirFile, File, FileOps};
 use super::inode::{InodeMeta, InodeOps, Link};
 use super::mount::{self, Path};
@@ -34,6 +38,31 @@ const STATIC: &[(&str, Gen)] = &[
     ("uptime", uptime), ("usb", usb), ("version", version),
 ];
 
+/// /proc/sys directories: (parent index, name); 0 is /proc/sys itself.
+const SYS_DIRS: &[(usize, &str)] = &[(0, "sys"), (0, "kernel"), (0, "vm")];
+type SysWrite = fn(&[u8]) -> Result<()>;
+/// /proc/sys files: (directory index, name, contents, what a write does).
+const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
+    (1, "ostype", || b"Linux\n".to_vec(), None),
+    (1, "osrelease", || b"0.2.0\n".to_vec(), None),
+    (1, "overflowgid", || b"65534\n".to_vec(), None),
+    (1, "overflowuid", || b"65534\n".to_vec(), None),
+    (1, "pid_max", || b"4194304\n".to_vec(), None),
+    (1, "tainted", || b"0\n".to_vec(), None),
+    (2, "drop_caches", || b"0\n".to_vec(), Some(drop_caches)),
+    (2, "max_map_count", || b"65530\n".to_vec(), None),
+    (2, "overcommit_memory", || b"0\n".to_vec(), None),
+];
+
+fn drop_caches(buf: &[u8]) -> Result<()> {
+    let s = core::str::from_utf8(buf).map_err(|_| EINVAL)?.trim();
+    let v: u32 = s.parse().map_err(|_| EINVAL)?;
+    if !(1..=4).contains(&v) { return Err(EINVAL); }
+    if v & 2 != 0 { while super::dentry::shrink(4096) > 0 {} }
+    if v & 1 != 0 { super::pagecache::drop_clean(); }
+    Ok(())
+}
+
 const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "ns", "root", "smaps", "stat", "statm", "status", "task"];
 
 #[derive(Clone, Copy)]
@@ -57,6 +86,9 @@ enum Node {
     /// /proc/asound and its files (index into `ASOUND`).
     AsoundDir,
     AsoundFile(usize),
+    /// /proc/sys directories and files (indexes into `SYS_DIRS`, `SYS_FILES`).
+    SysDir(usize),
+    SysFile(usize),
 }
 
 /// /proc/asound.
@@ -131,12 +163,16 @@ fn ino_of(n: Node) -> u64 {
         Node::NetFile(i) => 0x800 + i as u64,
         Node::AsoundDir => 9,
         Node::AsoundFile(i) => 0x900 + i as u64,
+        Node::SysDir(i) => 0xa00 + i as u64,
+        Node::SysFile(i) => 0xb00 + i as u64,
     }
 }
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
-        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir | Node::AsoundDir => S_IFDIR | 0o555,
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir | Node::AsoundDir
+        | Node::SysDir(_) => S_IFDIR | 0o555,
+        Node::SysFile(i) => if SYS_FILES[i].3.is_some() { S_IFREG | 0o644 } else { S_IFREG | 0o444 },
         Node::NsDir(_) => S_IFDIR | 0o511,
         Node::SelfLink | Node::Fd(..) | Node::Ns(..) => S_IFLNK | 0o777,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
@@ -174,6 +210,22 @@ impl FileOps for GenFile {
     }
 }
 
+/// A /proc/sys file: generated on open like the others; writable if it has a handler.
+struct SysFile(usize);
+
+impl FileOps for SysFile {
+    fn open(&self, f: &File) -> Result<()> { let g = SYS_FILES[self.0].2; GenFile(Box::new(move || Ok(g()))).open(f) }
+    fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { super::file::SnapshotFile(|| Vec::new()).read(f, buf, pos) }
+    fn write(&self, _f: &File, buf: &[u8], _pos: &mut u64) -> Result<usize> {
+        let w = SYS_FILES[self.0].3.ok_or(EACCES)?;
+        w(buf)?;
+        Ok(buf.len())
+    }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        super::file::SnapshotFile(|| Vec::new()).llseek(f, pos, off, whence)
+    }
+}
+
 /// /proc/<pid>/comm (and task/<tid>/comm): readable, and writable to rename the
 /// thread (glibc's pthread_setname_np), like prctl(PR_SET_NAME): at most 15 bytes.
 struct CommFile(Pid);
@@ -200,6 +252,7 @@ impl InodeOps for ProcOps {
                 if name == "self" { Some(Node::SelfLink) }
                 else if name == "net" { Some(Node::NetDir) }
                 else if name == "asound" { Some(Node::AsoundDir) }
+                else if name == "sys" { Some(Node::SysDir(0)) }
                 else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
                 else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
             }
@@ -222,6 +275,8 @@ impl InodeOps for ProcOps {
             }
             Node::NetDir => crate::net::procnet::FILES.iter().position(|f| *f == name).map(Node::NetFile),
             Node::AsoundDir => ASOUND.iter().position(|f| f.0 == name).map(Node::AsoundFile),
+            Node::SysDir(d) => SYS_DIRS.iter().enumerate().position(|(i, &(p, n))| i != 0 && p == d && n == name).map(Node::SysDir)
+                .or_else(|| SYS_FILES.iter().position(|&(p, n, ..)| p == d && n == name).map(Node::SysFile)),
             Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
             _ => return Err(ENOTDIR),
         };
@@ -238,6 +293,7 @@ impl InodeOps for ProcOps {
                 entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
                 entries.push((900, String::from("net"), ino_of(Node::NetDir), 4));
                 entries.push((901, String::from("asound"), ino_of(Node::AsoundDir), 4));
+                entries.push((902, String::from("sys"), ino_of(Node::SysDir(0)), 4));
                 for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
                 for p in process::procs_info() {
                     if p.pid != 0 && p.pid == p.tgid && (p.state != 'Z' || p.threads > 0) {
@@ -255,6 +311,14 @@ impl InodeOps for ProcOps {
             }
             Node::NetDir => {
                 for (i, n) in crate::net::procnet::FILES.iter().enumerate() { entries.push((2 + i as u64, String::from(*n), ino_of(Node::NetFile(i)), 8)); }
+            }
+            Node::SysDir(d) => {
+                for (i, &(p, n)) in SYS_DIRS.iter().enumerate() {
+                    if i != 0 && p == d { entries.push((2 + i as u64, String::from(n), ino_of(Node::SysDir(i)), 4)); }
+                }
+                for (i, &(p, n, ..)) in SYS_FILES.iter().enumerate() {
+                    if p == d { entries.push((100 + i as u64, String::from(n), ino_of(Node::SysFile(i)), 8)); }
+                }
             }
             Node::AsoundDir => {
                 for (i, n) in ASOUND.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::AsoundFile(i)), 8)); }
@@ -306,6 +370,7 @@ impl InodeOps for ProcOps {
         match self.0 {
             Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::AsoundFile(i) => { let g = ASOUND[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
+            Node::SysFile(i) => Arc::new(SysFile(i)),
             Node::NetFile(i) => Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(crate::net::procnet::FILES[i]))))),
             Node::PidFile(p, i) if PID_FILES[i] == "comm" => Arc::new(CommFile(p)),
             Node::PidFile(p, i) => {
@@ -338,9 +403,10 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
             p.cpu_ticks, p.threads.max(1), p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
         ).into_bytes(),
         "status" => format!(
-            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nKthread:\t{}\n",
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nKthread:\t{}\n",
             p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
-            p.tgid, p.pid, p.ppid, p.vm_kb, p.mem_kb, p.threads.max(1), p.kernel_thread as u8,
+            p.tgid, p.pid, p.ppid, p.ids[0], p.ids[1], p.ids[2], p.ids[3], p.ids[4], p.ids[5], p.ids[6], p.ids[7],
+            p.vm_kb, p.mem_kb, p.threads.max(1), p.kernel_thread as u8,
         ).into_bytes(),
         _ => return Err(ENOENT),
     })

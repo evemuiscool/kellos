@@ -413,14 +413,17 @@ impl AddressSpace {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         DIRTY_MAPPINGS.lock().remove(&self.id());
-        // Off the LRU first (reclaim only touches pages on it), then out of the tree.
-        let frames: Vec<PhysAddr> = self.pages.lock().values().copied().collect();
-        for &pa in &frames { lru_del(page::page(pa)); }
+        // Out of the tree, then each page off the LRU before it is released, so every
+        // page is off the LRU by the time this returns (reclaim follows a page's mapping
+        // pointer only under the LRU lock, and lets go of pages missing from the tree).
+        // No list of the pages is made: this runs when memory is short too (a big
+        // shared mapping going away is what frees it).
         let pages = core::mem::take(&mut *self.pages.lock());
         let ndirty = core::mem::take(&mut *self.dirty.lock()).len();
         DIRTY_PAGES.fetch_sub(ndirty as u64, Ordering::Relaxed);
         for (_, pa) in pages {
             let pg = page::page(pa);
+            lru_del(pg);
             pg.take_dirty();
             pg.clear(PG_PAGECACHE | PG_UPTODATE);
             pg.mapping.store(0, Ordering::Release);
@@ -562,13 +565,31 @@ pub fn reclaim(want: usize) -> usize {
     freed
 }
 
+/// Drop every clean, unused page-cache page (/proc/sys/vm/drop_caches). Returns how
+/// many went.
+pub fn drop_clean() -> usize {
+    let mut total = 0;
+    // In batches (each frees what it found before the next): memory may be short.
+    // Referenced pages get a second chance, so it takes two empty rounds to be done.
+    let mut empty = 0;
+    while empty < 2 {
+        let n = scan_lru(4096);
+        total += n;
+        if n == 0 { empty += 1; }
+    }
+    total
+}
+
 /// One pass over the LRU from the cold end: drop clean, idle pages; give recently
 /// referenced ones a second chance; skip busy ones.
 fn scan_lru(want: usize) -> usize {
     let mut victims: Vec<PhysAddr> = Vec::new();
     {
         let mut l = LRU.lock();
-        let mut budget = l.len * 2;
+        // Look at a bounded number of pages per call (the lock keeps interrupts off):
+        // with the LRU full of busy pages (mlocked shared memory, say) a pass over all of
+        // it frees nothing, and the fault path asks again for every page.
+        let mut budget = (l.len * 2).min((want as u64).saturating_mul(16).saturating_add(512));
         while victims.len() < want && budget > 0 && l.tail != 0 {
             budget -= 1;
             let p = page::pfn_to_page(l.tail).unwrap();

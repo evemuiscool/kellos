@@ -272,7 +272,17 @@ pub struct Process {
     vfork_done: Option<Arc<crate::sync::Completion>>,
     /// The C view of this task (`kc::mm::CTaskStruct`, made on first use; 0 = none).
     pub ctask: usize,
+    /// Capability sets [effective, permitted, inheritable] (capget/capset): kept and
+    /// inherited, not enforced. Everyone starts with all of them.
+    pub caps: [u64; 3],
+    /// personality(2) value (PER_LINUX = 0): stored and inherited, not acted on.
+    pub personality: u32,
+    /// User and group ids (identity only, see `cred`).
+    pub cred: crate::cred::Cred,
 }
+
+/// Every capability Linux defines (CAP_LAST_CAP = 40, CAP_CHECKPOINT_RESTORE).
+pub const CAP_FULL: u64 = (1 << 41) - 1;
 
 impl Drop for Process {
     fn drop(&mut self) { if self.ctask != 0 { crate::kc::mm::release_ctask(self.ctask); } }
@@ -290,6 +300,7 @@ impl Process {
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
+            caps: [CAP_FULL; 3], personality: 0, cred: crate::cred::Cred::ROOT,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
@@ -341,6 +352,8 @@ pub struct ProcInfo {
     pub cpu: usize,
     /// Live threads in its thread group (0 once they have all exited).
     pub threads: usize,
+    /// uid, euid, suid, fsuid, gid, egid, sgid, fsgid.
+    pub ids: [u32; 8],
 }
 
 pub fn proc_info(pid: Pid) -> Option<ProcInfo> { procs_info().into_iter().find(|p| p.pid == pid) }
@@ -357,6 +370,7 @@ pub fn procs_info() -> Vec<ProcInfo> {
             kernel_thread: p.kind != Kind::User,
             cpu: p.cpu,
             threads: s.procs.values().filter(|t| t.tgid == p.tgid && !t.is_dead()).count(),
+            ids: { let c = &p.cred; [c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid] },
         }).collect()
     })
 }
@@ -793,6 +807,20 @@ pub fn wake_up_process(pid: Pid) -> bool {
 /// Does the current task have a signal to act on?
 pub fn signal_pending() -> bool {
     with_current(|p| p.sig.action_needed())
+}
+
+/// Is the current task being killed? (See `SigState::fatal_pending`.)
+pub fn fatal_signal_pending() -> bool {
+    // Before the scheduler exists (boot, tests) nothing can be signalled.
+    if SCHED.lock().is_none() { return false; }
+    let c = current_pid();
+    with_sched(|s| s.procs.get(&c).is_some_and(|p| p.sig.fatal_pending()))
+}
+
+/// The kernel isn't preemptible: a loop that can run for long calls this to let other
+/// tasks have the CPU when the timer or a wakeup asked for it (Linux's cond_resched).
+pub fn cond_resched() {
+    if crate::sync::percpu::need_resched() && !crate::sync::percpu::in_atomic() && sched_running() { schedule(); }
 }
 
 /// Is anything waiting to run? (The idle loop.)
@@ -1238,6 +1266,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
         (p.tgid, p.ppid, sp, fds, fsc, p.pgid, sig, p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(),
          p.umask, p.strace, p.child_wq.clone(), p.exit_signal)
     });
+    let (caps, personality, cred) = with_current(|p| (p.caps, p.personality, p.cred.clone()));
     // On failure the clones above are dropped here, outside the scheduler lock.
     let child_mm = if f & CLONE_VM != 0 { parent_mm.clone() } else { crate::mm::fork_mm(&parent_mm)? };
     drop(parent_mm);
@@ -1269,6 +1298,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     p.gs_base = GsBase::read().as_u64();
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     p.strace = strace;
+    p.caps = caps; p.personality = personality; p.cred = cred;
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
     if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
     let vfork = (f & CLONE_VFORK != 0).then(|| Arc::new(crate::sync::Completion::new()));

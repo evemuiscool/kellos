@@ -128,6 +128,13 @@ impl SigState {
         ((self.pending | g.pending) & !(self.blocked & !UNBLOCKABLE)) != 0 || (g.stopped && !self.parked)
     }
     pub fn action(&self, sig: u8) -> SigAction { self.group.lock().actions[sig as usize - 1] }
+    /// Is this thread going to die: SIGKILL pending, or told to exit (Linux's
+    /// fatal_signal_pending)? Long kernel loops check it so a killed task stops.
+    pub fn fatal_pending(&self) -> bool {
+        if self.zap { return true; }
+        let g = self.group.lock();
+        (self.pending | g.pending) & bit(SIGKILL) != 0 || g.group_exit.is_some()
+    }
 
     /// What execve keeps: ignored signals stay ignored, handlers go back to default.
     pub fn exec_reset(&mut self) {

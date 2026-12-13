@@ -14,6 +14,7 @@ pub mod acpi;
 pub mod allocator;
 pub mod block;
 pub mod boot;
+pub mod cred;
 pub mod dma;
 pub mod drivers;
 pub mod elf;
@@ -263,9 +264,50 @@ pub fn panic_prepare() {
 pub fn test_panic_handler(info: &PanicInfo) -> ! {
     panic_prepare();
     serial_println!("[failed]\n\nError: {} (cpu {})\n", info, sync::percpu::cpu_id());
+    stack_scan();
     panic_to_screen(info);
     exit_qemu(QemuExitCode::Failed);
     hlt_loop();
+}
+
+/// A rough backtrace for panics: the words on the current stack that are return
+/// addresses into kernel text (the bytes before them are a call), innermost first, as
+/// `[bt] 0x...` lines for `addr2line -f -i -C -e <kernel elf>`. Like Linux's
+/// "unreliable" stack dump: stale return addresses show up too. (The kernel has no
+/// frame pointers or unwinder.) Reads only pages the page tables map.
+pub fn stack_scan() {
+    extern "C" { static __ehdr_start: u8; static etext: u8; }
+    let (lo, hi) = unsafe { (&__ehdr_start as *const u8 as u64, &etext as *const u8 as u64) };
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp) };
+    let off = memory::phys_offset();
+    // Is `va` mapped (4-level walk from CR3 through the direct map)?
+    let mapped = |va: u64| -> bool {
+        if off == 0 { return false; }
+        let mut table = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+        for level in (0..4).rev() {
+            let idx = (va >> (12 + 9 * level)) & 0x1ff;
+            let e = unsafe { core::ptr::read_volatile((off + table + idx * 8) as *const u64) };
+            if e & 1 == 0 { return false; }
+            if level > 0 && level < 3 && e & 0x80 != 0 { return true; } // 1 GiB / 2 MiB page
+            table = e & 0x000f_ffff_ffff_f000;
+        }
+        true
+    };
+    let is_call = |ret: u64| -> bool {
+        if ret < lo + 8 || ret > hi || !mapped(ret - 8) { return false; }
+        let b = unsafe { core::slice::from_raw_parts((ret - 8) as *const u8, 8) };
+        b[3] == 0xe8 || [2usize, 3, 4, 6, 7].iter().any(|&k| b[8 - k] == 0xff && (b[9 - k] >> 3) & 7 == 2)
+    };
+    let mut n = 0;
+    let mut a = rsp & !7;
+    let end = rsp.saturating_add(process::KSTACK_SIZE as u64);
+    while a < end && n < 48 {
+        if a & 0xfff == 0 || a == rsp & !7 { if !mapped(a) { break; } }
+        let v = unsafe { core::ptr::read_volatile(a as *const u64) };
+        if v >= lo && v < hi && is_call(v) { serial_println!("[bt] {:#x}", v); n += 1; }
+        a += 8;
+    }
 }
 
 /// Print a panic message on the console even if the panicking code held its locks.

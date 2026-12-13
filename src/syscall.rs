@@ -51,6 +51,11 @@ pub mod nr {
     pub const FCHOWN: u64 = 93;
     pub const LCHOWN: u64 = 94;
     pub const UMASK: u64 = 95;
+    pub const CAPGET: u64 = 125;
+    pub const CAPSET: u64 = 126;
+    pub const PERSONALITY: u64 = 135;
+    pub const SETFSUID: u64 = 122;
+    pub const SETFSGID: u64 = 123;
     pub const GETTIMEOFDAY: u64 = 96;
     pub const GETRLIMIT: u64 = 97;
     pub const GETRUSAGE: u64 = 98;
@@ -317,6 +322,7 @@ pub mod errno {
     pub const ERESTARTNOHAND: i64 = 514;
 }
 use errno::*;
+use crate::cred;
 
 pub type SysResult = Result<u64, i64>;
 
@@ -499,7 +505,15 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::MINCORE => crate::mm::syscalls::sys_mincore(a0, a1, a2),
         nr::MREMAP => crate::mm::syscalls::sys_mremap(a0, a1, a2, a3, a4),
         nr::REBOOT => sys_reboot(a0, a1, a2),
-        nr::SETUID | nr::SETGID | nr::SETREUID | nr::SETREGID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS => Ok(0),
+        nr::SETUID => cred::sys_setid(cred::Which::User, a0),
+        nr::SETGID => cred::sys_setid(cred::Which::Group, a0),
+        nr::SETREUID => cred::sys_setreid(cred::Which::User, a0, a1),
+        nr::SETREGID => cred::sys_setreid(cred::Which::Group, a0, a1),
+        nr::SETRESUID => cred::sys_setresid(cred::Which::User, a0, a1, a2),
+        nr::SETRESGID => cred::sys_setresid(cred::Which::Group, a0, a1, a2),
+        nr::SETFSUID => cred::sys_setfsid(cred::Which::User, a0),
+        nr::SETFSGID => cred::sys_setfsid(cred::Which::Group, a0),
+        nr::SETGROUPS => cred::sys_setgroups(a0, a1),
         nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER => Ok(0),
         nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
         nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
@@ -527,8 +541,12 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         // I/O priorities: there is one I/O class; setting is accepted, getting says "none set".
         nr::IOPRIO_SET | nr::IOPRIO_GET => if a0 > 3 { Err(EINVAL) } else { Ok(0) },
         nr::GETPRIORITY => Ok(20), // nice 0
-        nr::GETRESUID | nr::GETRESGID => { write_user(a0, 0u32)?; write_user(a1, 0u32)?; write_user(a2, 0u32)?; Ok(0) }
-        nr::GETGROUPS => Ok(0),
+        nr::GETRESUID => cred::sys_getresid(cred::Which::User, a0, a1, a2),
+        nr::GETRESGID => cred::sys_getresid(cred::Which::Group, a0, a1, a2),
+        nr::GETGROUPS => cred::sys_getgroups(a0, a1),
+        nr::CAPGET => sys_capget(a0, a1),
+        nr::CAPSET => sys_capset(a0, a1),
+        nr::PERSONALITY => Ok(process::with_current(|p| if a0 as u32 == 0xffff_ffff { p.personality } else { core::mem::replace(&mut p.personality, a0 as u32) }) as u64),
         nr::UMASK => Ok(process::with_current(|p| core::mem::replace(&mut p.umask, a0 as u32 & 0o777)) as u64),
         nr::SETSID => process::with_sched(|s| {
             let tgid = s.procs[&process::current_pid()].tgid;
@@ -636,7 +654,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::GETPGRP => Ok(process::with_current(|p| p.pgid)),
         nr::GETPGID => sys_getpgid(a0),
         nr::SETPGID => sys_setpgid(a0, a1),
-        nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0), // everyone is root
+        nr::GETUID => Ok(process::with_current(|p| p.cred.uid) as u64),
+        nr::GETEUID => Ok(process::with_current(|p| p.cred.euid) as u64),
+        nr::GETGID => Ok(process::with_current(|p| p.cred.gid) as u64),
+        nr::GETEGID => Ok(process::with_current(|p| p.cred.egid) as u64),
         nr::FORK => process::fork(f),
         // A real vfork: the child borrows the parent's memory (and stack) until it execs
         // or exits, and the parent waits. Programs count on writes the child makes
@@ -861,22 +882,32 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
         }
         return Ok(0); // other signals: ignored, as init ignores them
     }
-    let my_pgid = process::with_current(|p| p.pgid);
-    let (matched, _) = match pid {
-        p if p > 0 => process::signal_where(sig, |x| x.pid == p as u64 || x.tgid == p as u64),
-        0 => process::signal_where(sig, |x| x.pgid == my_pgid),
-        -1 => process::signal_where(sig, |x| x.tgid != process::INIT_PID.load(Ordering::Relaxed)),
-        p => process::signal_where(sig, |x| x.pgid == (-p) as u64),
+    let (me, my_pgid, my_sid, cred) = process::with_current(|p| (p.tgid, p.pgid, p.sid, p.cred.clone()));
+    // Unprivileged senders only reach processes of their own uid (SIGCONT: their session).
+    let ok = |x: &process::Process| (sig == SIGCONT_NR && x.sid == my_sid) || cred::may_signal(&cred, &x.cred);
+    let target = |x: &process::Process| match pid {
+        p if p > 0 => x.pid == p as u64 || x.tgid == p as u64,
+        0 => x.pgid == my_pgid,
+        // Everyone but init and the caller.
+        -1 => x.tgid != process::INIT_PID.load(Ordering::Relaxed) && x.tgid != me,
+        p => x.pgid == (-p) as u64,
     };
-    if matched == 0 { Err(ESRCH) } else { Ok(0) }
+    let (allowed, _) = process::signal_where(sig, |x| target(x) && ok(x));
+    if allowed > 0 { return Ok(0); }
+    // Nothing allowed: EPERM if something matched (but 0 for -1, like Linux), else ESRCH.
+    let matched = process::with_sched(|s| s.procs.values().any(|x| x.pid != 0 && x.kind != process::Kind::Idle && !x.is_dead() && target(x)));
+    match (matched, pid) { (false, _) => Err(ESRCH), (true, -1) => Ok(0), (true, _) => Err(EPERM) }
 }
+
+const SIGCONT_NR: u8 = 18;
 
 /// tgkill(tgid, tid, sig) / tkill(tid, sig): a signal for one thread.
 fn sys_tgkill(tgid: Option<u64>, tid: u64, sig: u64) -> SysResult {
     if sig > 64 || tid as i64 <= 0 || tgid.is_some_and(|t| t as i64 <= 0) { return Err(EINVAL); }
     process::with_sched(|s| {
         let p = s.procs.get(&tid).filter(|p| p.is_user() && !p.is_dead() && tgid.is_none_or(|g| p.tgid == g)).ok_or(ESRCH)?;
-        let _ = p;
+        let me = s.procs.get(&process::current_pid()).expect("current task missing");
+        if !(cred::may_signal(&me.cred, &p.cred) || (sig == SIGCONT_NR as u64 && me.sid == p.sid)) { return Err(EPERM); }
         if sig != 0 { s.send_thread_signal(tid, sig as u8); }
         Ok(0)
     })
@@ -1145,3 +1176,62 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: u64) -> SysResult {
 // ---------------- sendmsg / recvmsg / sendfile ----------------
 
 
+
+/// Linux capability header versions (linux/capability.h): v1 has one 32-bit data struct,
+/// v2 and v3 two.
+const CAP_V1: u32 = 0x1998_0330;
+const CAP_V2: u32 = 0x2007_1026;
+const CAP_V3: u32 = 0x2008_0522;
+
+/// The capability header's version: Ok(number of data structs), or EINVAL after writing
+/// the preferred version back (what libcap probes with).
+fn cap_header(hdrp: u64) -> Result<(usize, i32), i64> {
+    let (version, pid): (u32, i32) = read_user(hdrp)?;
+    match version {
+        CAP_V1 => Ok((1, pid)),
+        CAP_V2 | CAP_V3 => Ok((2, pid)),
+        _ => { write_user(hdrp, CAP_V3)?; Err(EINVAL) }
+    }
+}
+
+/// capget(2): this process's (or another's) effective, permitted and inheritable sets.
+/// rust-os keeps them (fork inherits, capset lowers) but does not enforce them.
+fn sys_capget(hdrp: u64, datap: u64) -> SysResult {
+    let (n, pid) = match cap_header(hdrp) {
+        Ok(v) => v,
+        Err(e) if e == EINVAL && datap == 0 => return Ok(0), // a version probe
+        Err(e) => return Err(e),
+    };
+    if pid < 0 { return Err(EINVAL); }
+    let caps = if pid == 0 { process::with_current(|p| p.caps) }
+               else { process::with_sched(|s| s.procs.get(&(pid as process::Pid)).map(|p| p.caps)).ok_or(ESRCH)? };
+    if datap == 0 { return Ok(0); }
+    for i in 0..n {
+        let w = |c: u64| (c >> (32 * i)) as u32;
+        write_user(datap + 12 * i as u64, [w(caps[0]), w(caps[1]), w(caps[2])])?;
+    }
+    Ok(0)
+}
+
+/// capset(2) on the calling process: permitted may only shrink, effective and
+/// inheritable must stay within it.
+fn sys_capset(hdrp: u64, datap: u64) -> SysResult {
+    let (n, pid) = cap_header(hdrp)?;
+    if pid != 0 && pid as process::Pid != process::current_pid() { return Err(EPERM); }
+    let mut new = [0u64; 3];
+    for i in 0..n {
+        let d: [u32; 3] = read_user(datap + 12 * i as u64)?;
+        for k in 0..3 { new[k] |= (d[k] as u64) << (32 * i); }
+    }
+    process::with_current(|p| {
+        let [eff, perm, inh] = new;
+        let old_perm = p.caps[1];
+        if perm & !old_perm != 0 || eff & !perm != 0 { return Err(EPERM); }
+        // Inheritable may only gain bits the old permitted set held (no CAP_SETPCAP model).
+        if inh & !(p.caps[2] | old_perm) != 0 { return Err(EPERM); }
+        // v1 callers only see the low 32 bits: keep the high ones as they were.
+        let keep = if n == 1 { 0xffff_ffff_0000_0000 } else { 0 };
+        p.caps = [(p.caps[0] & keep) | eff, (old_perm & keep) | perm, (p.caps[2] & keep) | inh];
+        Ok(0)
+    })
+}

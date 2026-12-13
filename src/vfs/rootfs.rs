@@ -65,8 +65,10 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     let etc = tmpfs::add_dir(&r, "etc", 0o755);
     let f = |name: &str, data: &'static [u8]| { tmpfs::add_static(&etc, name, 0o644, data); };
     f("motd", motd);
-    f("passwd", if has_bash { b"root:x:0:0:root:/root:/bin/bash\n" } else { b"root:x:0:0:root:/root:/bin/sh\n" });
-    f("group", b"root:x:0:\n");
+    // nobody/nogroup: what programs drop privileges to (Trinity's children look it up).
+    f("passwd", if has_bash { b"root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n" }
+                else { b"root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n" });
+    f("group", b"root:x:0:\nnogroup:x:65534:\n");
     f("hostname", b"rust-os\n");
     f("shells", b"/bin/sh\n/bin/ash\n/bin/bash\n");
     f("profile", b"export PS1='\\w \\$ '\n\

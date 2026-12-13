@@ -110,6 +110,7 @@ fn init_supervisor() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     rust_os::panic_prepare();
     serial_println!("KERNEL PANIC: {}", info);
+    rust_os::stack_scan();
     rust_os::panic_to_screen(info);
     rust_os::logdisk::panic_flush(); // the USB stick's log partition, if there is one
     rust_os::hlt_loop();

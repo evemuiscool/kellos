@@ -175,6 +175,15 @@ fn signal_handlers() {
     assert_eq!(st, exited(0));
 }
 
+/// uids/gids, groups, capabilities and kill permissions (user/c/credtest.c): a child
+/// that drops to nobody can't get root back or signal root's processes.
+#[test_case]
+fn credentials_and_kill_permissions() {
+    let (st, out) = run("/usr/bin/credtest", &["credtest"], "");
+    assert!(out.contains("credtest: ok"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
 #[test_case]
 fn pipe_eof_and_epipe() {
     // Directly through the syscall layer's building blocks.
