@@ -17,8 +17,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
 use rust_os::interrupts::{self, IRQ_NONE};
 use rust_os::pci::{self, Bar};
-use rust_os::{memory, msi};
-use x86_64::PhysAddr;
+use rust_os::msi;
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
@@ -145,10 +144,9 @@ fn nvme_completion_arrives_over_msix() {
     assert!(dev.find_capability(pci::CAP_MSIX).is_some());
 
     let regs = rust_os::vmm::ioremap(addr, 0x2000, rust_os::pat::CacheType::Uncached).unwrap();
-    let alloc = || memory::with(|m| {
-        let f = m.alloc_zeroed_frame().unwrap().start_address().as_u64();
-        (f, m.phys_to_virt(PhysAddr::new(f)).as_u64())
-    });
+    // Bus addresses from the DMA API (I/O addresses when an IOMMU is on), not raw frames.
+    let dma_dev = rust_os::dma::DmaDevice::new("nvme-msix", Some(dev));
+    let alloc = || { let (v, b) = rust_os::dma::dma_alloc_coherent(&dma_dev, 4096, false).unwrap(); (b, v) };
     let (asq_p, asq) = alloc();
     let (acq_p, acq) = alloc();
     let (data_phys, data) = alloc();

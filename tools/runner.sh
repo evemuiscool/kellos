@@ -38,7 +38,8 @@
 # target/test-fat.img, as a third AHCI disk; afterwards tools/fatcheck.sh runs
 # fsck.fat -n on each partition and reads back what the test wrote), sound* (an ICH9 HD
 # Audio controller and QEMU's hda-output codec recording to target/test-sound.wav;
-# afterwards tools/wavcheck.py must find the test's tones in it).
+# afterwards tools/wavcheck.py must find the test's tones in it), iommu* (QEMU's AMD
+# IOMMU, plus an NVMe disk, an xHCI controller with a hub, and HD Audio behind it).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -131,6 +132,14 @@ if $test_mode; then
   esac
   case "$name" in
     pcie_q35*) q+=(-machine q35 -device pcie-root-port,id=rp0,chassis=1,bus=pcie.0) ;;
+    iommu*)
+      # An AMD IOMMU in front of everything, plus a device of each DMA-using driver:
+      # an NVMe disk, an xHCI controller with a hub, and HD Audio (tests/iommu.rs).
+      q+=(-device amd-iommu
+          -drive "file=$ROOT/target/test-nvme.img,if=none,id=nvm0,format=raw"
+          -device nvme,serial=rustos-nvme0,drive=nvm0
+          -device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1
+          -audiodev none,id=snd0 -device ich9-intel-hda,id=hda -device hda-output,audiodev=snd0,bus=hda.0) ;;
     nvme*)
       # A 512-byte-sector scratch disk, a 4 KiB-sector scratch namespace, and a GPT disk
       # (RUSTOS + OTHER partitions, read through a snapshot).

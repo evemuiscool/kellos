@@ -1,4 +1,5 @@
-//! ACPI static tables: RSDP (v1/v2), RSDT/XSDT, MADT, MCFG and HPET.
+//! ACPI static tables: RSDP (v1/v2), RSDT/XSDT, MADT, MCFG and HPET. Other tables are
+//! handed out raw (`table`) to the code that owns them (IVRS: `iommu::ivrs`).
 //!
 //! A small hand-written parser (no AML): every table's checksum is validated before it
 //! is used. Physical addresses are read through the bootloader's physical-memory map;
@@ -259,6 +260,12 @@ pub fn parse(rsdp: Option<u64>) -> Result<Acpi, &'static str> {
         }
     }
     Ok(acpi)
+}
+
+/// The raw bytes of the first table with signature `sig` (header included), e.g. the
+/// IVRS for the IOMMU driver to parse.
+pub fn table(sig: &[u8; 4]) -> Option<&'static [u8]> {
+    get()?.tables.iter().find(|(s, _)| s == sig).and_then(|&(_, addr)| sdt(addr).ok())
 }
 
 /// Parse once and keep the result (see `get`).

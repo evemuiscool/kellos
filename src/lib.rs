@@ -24,6 +24,7 @@ pub mod frame;
 pub mod gdt;
 pub mod hw;
 pub mod interrupts;
+pub mod iommu;
 pub mod kc;
 pub mod klog;
 pub mod logdisk;
@@ -170,6 +171,9 @@ pub fn init_platform(rsdp: Option<u64>) {
     // SMM code also fakes a PS/2 keyboard until then. So: handoff first, then PS/2.
     drivers::usb::handoff_all();
     drivers::input::ps2::init();
+    // DMA remapping before any driver gives a device an address (and after the USB
+    // handoff: until then the firmware's USB DMA is still running).
+    serial_println!("[iommu] {}", iommu::init());
 }
 
 /// The console fell back to VGA text mode: drop it if the FADT says there is no VGA.

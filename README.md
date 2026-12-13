@@ -15,7 +15,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Growable kernel heap ✅
 - vmalloc / ioremap, PAT ✅
 - DMA API (coherent, streaming, scatter-gather) ✅
-- IOMMU ❌
+- IOMMU: AMD-Vi DMA remapping ✅
+- IOMMU: Intel VT-d ❌
+- IOMMU: interrupt remapping ❌
 - Copy-on-write fork ✅
 - Demand paging ✅
 - Swap (partitions and files) ✅
@@ -202,12 +204,13 @@ instead of q35), `RUSTOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `RU
 `RUSTOS_NIC=e1000|igb|none`, `RUSTOS_USB=1` (xHCI + USB keyboard and mouse).
 Build-time: `RUSTOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
 and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts and answers `/dev/nvidiactl` ioctls).
+`RUSTOS_IOMMU=on|pt|off`: AMD IOMMU translating (default), passing every device through, or left off.
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe
 scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk),
 `ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`; also read through evdev),
 `mouse` (the PS/2 mouse and two USB mice, one behind a hub, moved by `tools/qmp-mouse.py`; `mousetest` reads them),
-`igb`, `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
+`igb`, `iommu` (QEMU's AMD IOMMU, with NVMe, xHCI and HD Audio behind it), `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
 filesystems from `tools/mkexttest.sh`, one with a journal to replay), `fat` (FAT12/16/32 partitions from
 `tools/mkfattest.sh`, written to, then checked with `fsck.fat -n` and mtools by `tools/fatcheck.sh`;
 mtools comes from `tools/get-mtools.sh` if it is not installed), `usbstick*` (a USB
