@@ -1,3 +1,38 @@
+--- a/compiler/rustc_codegen_ssa/src/back/link.rs
++++ b/compiler/rustc_codegen_ssa/src/back/link.rs
+@@ -686,7 +686,7 @@
+ ) {
+     info!("preparing {:?} to {:?}", crate_type, out_filename);
+     let (linker_path, flavor) = linker_and_flavor(sess);
+-    let self_contained_components = self_contained_components(sess, crate_type, &linker_path);
++    let self_contained_components = self_contained_components(sess, crate_type, &linker_path, flavor);
+ 
+     // On AIX, we ship all libraries as .a big_af archive
+     // the expected format is lib<name>.a(libname.so) for the actual
+@@ -1783,6 +1783,7 @@
+     sess: &Session,
+     crate_type: CrateType,
+     linker: &Path,
++    flavor: LinkerFlavor,
+ ) -> LinkSelfContainedComponents {
+     // Turn the backwards compatible bool values for `self_contained` into fully inferred
+     // `LinkSelfContainedComponents`.
+@@ -1808,7 +1809,14 @@
+                 // FIXME: Find a better heuristic for "native musl toolchain is available",
+                 // based on host and linker path, for example.
+                 // (https://github.com/rust-lang/rust/pull/71769#issuecomment-626330237).
+-                LinkSelfContainedDefault::InferredForMusl => sess.crt_static(Some(crate_type)),
++                // rust-os has no C compiler driver: when rustc runs the linker itself (its
++                // default, rust-lld), nothing else would supply the startup objects or
++                // libc, so dynamic linking (proc macros, `-crt-static`) is self-contained
++                // too. Through a musl gcc (cross-linking from Linux) it stays as for musl.
++                LinkSelfContainedDefault::InferredForMusl => {
++                    sess.crt_static(Some(crate_type))
++                        || (sess.target.os == Os::RustOs && !flavor.uses_cc())
++                }
+                 LinkSelfContainedDefault::InferredForMingw => {
+                     sess.host == sess.target
+                         && sess.target.abi != Abi::Uwp
 --- a/compiler/rustc_metadata/src/native_libs.rs
 +++ b/compiler/rustc_metadata/src/native_libs.rs
 @@ -70,6 +70,7 @@
@@ -136,7 +171,26 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
                  || target.contains("fuchsia")
                  || target.contains("aix")
                  || target.contains("hexagon"))
-@@ -662,7 +663,7 @@
+@@ -404,6 +405,18 @@
+                     DependencyType::TargetSelfContained,
+                 );
+             }
++            // rust-os links dynamically (proc macros) without a C toolchain, against musl's
++            // libc.so (which musl's dynamic linker recognises as itself).
++            if target.contains("rustos") {
++                copy_and_stamp(
++                    builder,
++                    &libdir_self_contained,
++                    &srcdir,
++                    "libc.so",
++                    &mut target_deps,
++                    DependencyType::TargetSelfContained,
++                );
++            }
+             let crt_path = builder.ensure(llvm::CrtBeginEnd { target });
+             for &obj in &["crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o"] {
+                 let src = crt_path.join(obj);
+@@ -662,7 +675,7 @@
  
          // Help the libc crate compile by assisting it in finding various
          // sysroot native libraries.
