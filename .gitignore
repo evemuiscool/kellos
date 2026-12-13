@@ -1,7 +1,8 @@
 target/
 screen.png
 disk.img
-third_party/
+third_party/*
+!third_party/bootloader/
 user/bin/
 user/rust-hello/target/
 user/prebuilt/

@@ -78,6 +78,7 @@ fi
 serial=stdio
 $test_mode || serial="${RUSTOS_SERIAL:-stdio}"
 mem="${RUSTOS_MEM:-1G}"
+$test_mode || mem="${RUSTOS_MEM:-4G}"  # cargo run: room for Firefox
 fsck_img=""
 if $test_mode; then
   case "$name" in

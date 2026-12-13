@@ -11,3 +11,8 @@ bootloader = "0.11.17"
 bootloader-boot-config = "0.11.17"
 
 [workspace]
+
+# Vendored bootloader 0.11.17 with a larger FAT partition (src/fat.rs), so a ramdisk over
+# ~1 GiB (disk.img with Firefox) fits on the EFI system partition.
+[patch.crates-io]
+bootloader = { path = "../../third_party/bootloader" }
