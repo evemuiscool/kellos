@@ -104,7 +104,7 @@ free=$(( $(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Free blocks/ { print $2 +
 # Files already there get replaced, so their space comes back; count it as needed anyway.
 if [ "$free" -lt $((size + 64 * 1024 * 1024)) ]; then
     e2fsck -fy "$img" >/dev/null || true
-    new=$(( $(stat -c %s "$img") + size + 128 * 1024 * 1024 ))
+    new=$(( $(stat -L -c %s "$img") + size + 128 * 1024 * 1024 ))
     truncate -s $new "$img"
     resize2fs -f "$img" >/dev/null 2>&1
     echo "grew $img to $((new >> 20)) MiB"
