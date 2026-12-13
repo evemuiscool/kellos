@@ -102,7 +102,10 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - CUDA ✅
 - Vulkan ✅
 - Other GPUs (AMD, Intel) ❌
-- Sound ❌
+- Sound: Intel HD Audio playback (analog outputs) ✅
+- ALSA (`/dev/snd`, alsa-lib's `aplay`, `amixer`, `speaker-test`) ✅
+- OSS (`/dev/dsp`, `/dev/mixer`) ✅
+- Sound capture, HDMI/DisplayPort audio, mixing several streams (dmix) ❌
 
 ## Networking
 

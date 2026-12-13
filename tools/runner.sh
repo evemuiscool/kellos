@@ -36,7 +36,9 @@
 # nettools* (a second e1000 on its own user-mode network, and an HTTPS server on the host
 # at 10.0.2.100:443), fat* (a fresh writable copy of the FAT12/16/32 disk,
 # target/test-fat.img, as a third AHCI disk; afterwards tools/fatcheck.sh runs
-# fsck.fat -n on each partition and reads back what the test wrote).
+# fsck.fat -n on each partition and reads back what the test wrote), sound* (an ICH9 HD
+# Audio controller and QEMU's hda-output codec recording to target/test-sound.wav;
+# afterwards tools/wavcheck.py must find the test's tones in it).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -167,6 +169,12 @@ if $test_mode; then
     ext4*) q+=(-drive "file=$ROOT/target/test-ext.img,format=raw,if=ide,index=2,snapshot=on") ;;
     fat*) q+=(-drive "file=$ROOT/target/test-fat.img,format=raw,if=ide,index=2") ;;
     swap*) q+=(-drive "file=$ROOT/target/test-swap.img,format=raw,if=ide,index=2") ;;
+    sound*)
+      # An ICH9 HD Audio controller with QEMU's output codec, recorded to a WAV file
+      # that tools/wavcheck.py checks afterwards for the tones tests/sound.rs plays.
+      rm -f "$ROOT/target/test-sound.wav"
+      q+=(-audiodev "wav,id=snd0,path=$ROOT/target/test-sound.wav" -device ich9-intel-hda,id=hda
+          -device hda-output,audiodev=snd0,bus=hda.0) ;;
     usbstick*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-usbstick.img,if=none,id=stick,format=raw"
@@ -247,6 +255,8 @@ if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
 fi
 if [ "$rc" = 33 ]; then
   case "$name" in
+    sound*) python3 "$ROOT/tools/wavcheck.py" "$ROOT/target/test-sound.wav" 1000:600 1500:600 2500:600 \
+              || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
     fat*) "$ROOT/tools/fatcheck.sh" "$ROOT/target/test-fat.img" || { echo "runner: $name: the FAT partitions are not as the test left them" >&2; exit 1; } ;;
     usbstick*)
       log="$ROOT/target/${name%%-*}.usblog"

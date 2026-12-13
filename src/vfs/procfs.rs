@@ -54,7 +54,16 @@ enum Node {
     /// /proc/net and its files (index into `net::procnet::FILES`).
     NetDir,
     NetFile(usize),
+    /// /proc/asound and its files (index into `ASOUND`).
+    AsoundDir,
+    AsoundFile(usize),
 }
+
+/// /proc/asound.
+const ASOUND: &[(&str, Gen)] = &[
+    ("cards", crate::drivers::sound::proc_cards), ("pcm", crate::drivers::sound::proc_pcm),
+    ("version", crate::drivers::sound::proc_version),
+];
 
 /// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). There is one
 /// namespace of each kind; the numbers are Linux's for the initial namespaces.
@@ -120,19 +129,21 @@ fn ino_of(n: Node) -> u64 {
         Node::Ns(p, i) => p << 16 | (0x8000 + i as u64),
         Node::NetDir => 8,
         Node::NetFile(i) => 0x800 + i as u64,
+        Node::AsoundDir => 9,
+        Node::AsoundFile(i) => 0x900 + i as u64,
     }
 }
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
-        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir => S_IFDIR | 0o555,
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir | Node::AsoundDir => S_IFDIR | 0o555,
         Node::NsDir(_) => S_IFDIR | 0o511,
         Node::SelfLink | Node::Fd(..) | Node::Ns(..) => S_IFLNK | 0o777,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
         Node::PidFile(_, i) if PID_FILES[i] == "comm" => S_IFREG | 0o644,
-        Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) => S_IFREG | 0o444,
+        Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) | Node::AsoundFile(_) => S_IFREG | 0o444,
     };
     let t = match n {
         Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p)
@@ -188,6 +199,7 @@ impl InodeOps for ProcOps {
             Node::Root => {
                 if name == "self" { Some(Node::SelfLink) }
                 else if name == "net" { Some(Node::NetDir) }
+                else if name == "asound" { Some(Node::AsoundDir) }
                 else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
                 else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
             }
@@ -209,6 +221,7 @@ impl InodeOps for ProcOps {
                 NAMESPACES.iter().position(|n| n.0 == name).map(|i| Node::Ns(p, i))
             }
             Node::NetDir => crate::net::procnet::FILES.iter().position(|f| *f == name).map(Node::NetFile),
+            Node::AsoundDir => ASOUND.iter().position(|f| f.0 == name).map(Node::AsoundFile),
             Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
             _ => return Err(ENOTDIR),
         };
@@ -224,6 +237,7 @@ impl InodeOps for ProcOps {
             Node::Root => {
                 entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
                 entries.push((900, String::from("net"), ino_of(Node::NetDir), 4));
+                entries.push((901, String::from("asound"), ino_of(Node::AsoundDir), 4));
                 for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
                 for p in process::procs_info() {
                     if p.pid != 0 && p.pid == p.tgid && (p.state != 'Z' || p.threads > 0) {
@@ -241,6 +255,9 @@ impl InodeOps for ProcOps {
             }
             Node::NetDir => {
                 for (i, n) in crate::net::procnet::FILES.iter().enumerate() { entries.push((2 + i as u64, String::from(*n), ino_of(Node::NetFile(i)), 8)); }
+            }
+            Node::AsoundDir => {
+                for (i, n) in ASOUND.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::AsoundFile(i)), 8)); }
             }
             Node::NsDir(p) => {
                 for (i, n) in NAMESPACES.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::Ns(p, i)), 10)); }
@@ -288,6 +305,7 @@ impl InodeOps for ProcOps {
     fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> {
         match self.0 {
             Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
+            Node::AsoundFile(i) => { let g = ASOUND[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::NetFile(i) => Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(crate::net::procnet::FILES[i]))))),
             Node::PidFile(p, i) if PID_FILES[i] == "comm" => Arc::new(CommFile(p)),
             Node::PidFile(p, i) => {

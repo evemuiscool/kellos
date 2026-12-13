@@ -37,6 +37,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     keyboard::init(); // scancode queue, before any keyboard can deliver
     println!("usb: {}", rust_os::drivers::usb::init());
+    println!("sound: {}", rust_os::drivers::sound::init());
     rust_os::splash::progress(25);
     match rust_os::ext2::init() {
         Ok(desc) => println!("/disk: {}", desc),

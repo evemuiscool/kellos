@@ -5,8 +5,10 @@
 //! - block: disk controllers (ATA PIO/bus-master, AHCI, NVMe)
 //! - net: network cards (e1000, igb); the stack and DHCP are in crate::net
 //! - input: keyboards and mice (PS/2)
+//! - sound: Intel HD Audio, with ALSA and OSS device interfaces
 //! - usb: the xHCI host controller and USB class drivers (HID, mass storage)
 pub mod block;
 pub mod input;
 pub mod net;
+pub mod sound;
 pub mod usb;
