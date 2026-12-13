@@ -1,4 +1,4 @@
-//! Boot splash: a logo and a progress bar on the framebuffer instead of the boot log.
+//! Boot splash: the rust-os wordmark and a progress bar on the framebuffer instead of the boot log.
 //!
 //! While it is up the console keeps its text (and the USB/serial/klog copies get
 //! everything as usual) but does not draw it. It ends, showing the console with the
@@ -72,8 +72,9 @@ pub fn show_logo() {
     if !active() { return; }
     let Some((width, height)) = crate::fbcon::screen_size() else { return };
     let (mw, mh, master) = decode(LOGO_RLE);
-    // About 35% of the screen height, at most 60% of its width, never scaled up.
-    let mut lh = (height * 35 / 100).min(mh);
+    // The wordmark: about 6% of the screen height, at most 60% of its width, never
+    // scaled up.
+    let mut lh = (height * 6 / 100).min(mh);
     let mut lw = (mw * lh / mh).max(1);
     if lw > width * 60 / 100 { lw = width * 60 / 100; lh = (mh * lw / mw).max(1); }
     let logo = scale_down(&master, mw, mh, lw, lh);
