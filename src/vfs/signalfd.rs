@@ -37,15 +37,16 @@ fn take(mask: u64) -> Option<u8> {
         if own != 0 {
             let sig = own.trailing_zeros() as u8 + 1;
             p.sig.pending &= !crate::signal::bit(sig);
-            return Some(sig);
+            return Some((sig, None));
         }
         let mut g = p.sig.group.lock();
         let grp = g.pending & mask;
         if grp == 0 { return None; }
         let sig = grp.trailing_zeros() as u8 + 1;
         g.pending &= !crate::signal::bit(sig);
-        Some(sig)
+        Some((sig, if sig == crate::signal::SIGALRM { crate::signal::alarm_dequeued(&mut g) } else { None }))
     })
+    .map(|(sig, rearm)| { if let Some(at) = rearm { crate::signal::arm_alarm(at); } sig })
 }
 
 fn pending(mask: u64) -> bool { process::with_current(|p| (p.sig.pending | p.sig.group.lock().pending) & mask != 0) }

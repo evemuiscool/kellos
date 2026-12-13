@@ -60,6 +60,10 @@ pub struct SigGroup {
     pub pending: u64,
     /// ITIMER_REAL: (expiry, reload interval) in monotonic ns.
     pub alarm: Option<(u64, u64)>,
+    /// A periodic alarm expired and waits, unarmed, for its SIGALRM to be dequeued
+    /// (alarm_dequeued), like Linux's dequeue_signal: re-arming from the timer softirq
+    /// let a 1 µs interval refire forever and starve the CPU.
+    pub alarm_wait: bool,
     /// Job control: stopped by a stop signal (every thread parks until SIGCONT / SIGKILL).
     pub stopped: bool,
     /// For the parent's wait4: stopped by this signal (WUNTRACED) / continued (WCONTINUED),
@@ -78,7 +82,7 @@ pub type SigGroupRef = alloc::sync::Arc<crate::sync::SpinLock<SigGroup>>;
 impl SigGroup {
     fn new(actions: [SigAction; 64]) -> SigGroupRef {
         alloc::sync::Arc::new(crate::sync::SpinLock::new(SigGroup {
-            actions, pending: 0, alarm: None, stopped: false, stop_report: None, cont_report: false, group_exit: None,
+            actions, pending: 0, alarm: None, alarm_wait: false, stopped: false, stop_report: None, cont_report: false, group_exit: None,
             sfd_wq: crate::sync::WaitQueue::new_arc(),
         }))
     }
@@ -176,7 +180,8 @@ enum Next { Nothing, Kill(u8), Stop(u8), Park, Zap, Handler(u8, SigAction) }
 /// are dropped), a handled one is returned (and removed from pending only if `take`).
 /// Thread-directed signals come first, like Linux.
 fn next_signal(take: bool) -> Next {
-    process::with_sched(|s| {
+    let mut rearm = None;
+    let next = process::with_sched(|s| {
         let cur = process::current_pid();
         let p = s.procs.get_mut(&cur).unwrap();
         if !p.is_user() { return Next::Nothing; }
@@ -196,6 +201,7 @@ fn next_signal(take: bool) -> Next {
             let handled = sig != SIGKILL && a.handler != SIG_DFL && a.handler != SIG_IGN;
             if handled && !take { return Next::Handler(sig, a); }
             if own { p.sig.pending &= !bit(sig); } else { g.pending &= !bit(sig); }
+            if sig == SIGALRM { rearm = alarm_dequeued(&mut g); }
             if handled {
                 if a.flags & SA_RESETHAND != 0 { g.actions[sig as usize - 1] = SigAction::default(); }
                 return Next::Handler(sig, a);
@@ -203,7 +209,9 @@ fn next_signal(take: bool) -> Next {
             if is_stop(sig) && a.handler == SIG_DFL { return Next::Stop(sig); }
             if sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig)) { return Next::Kill(sig); }
         }
-    })
+    });
+    if let Some(at) = rearm { alarm_timer().mod_timer_earlier(at); }
+    next
 }
 
 /// Carry out an exit order or a fatal default action (never returns), or a stop
@@ -494,6 +502,7 @@ pub fn set_alarm(value_us: u64, interval_us: u64) -> (u64, u64) {
     let old = process::with_current(|p| {
         let mut g = p.sig.group.lock();
         let old = g.alarm;
+        g.alarm_wait = false;
         g.alarm = if value_us == 0 { None } else { Some((now.saturating_add(value_us.saturating_mul(1000)), interval_us.saturating_mul(1000))) };
         old
     });
@@ -511,6 +520,21 @@ pub fn get_alarm() -> (u64, u64) {
         None => (0, 0),
     }
 }
+
+/// SIGALRM was dequeued: a periodic alarm waiting for that (`alarm_wait`) moves to its
+/// first period after now. Returns the expiry to arm the alarm timer for.
+pub fn alarm_dequeued(g: &mut SigGroup) -> Option<u64> {
+    if !core::mem::take(&mut g.alarm_wait) { return None; }
+    let (at, iv) = g.alarm?;
+    let now = crate::time::monotonic_ns();
+    let n = 1 + now.saturating_sub(at) / iv;
+    let at = at.saturating_add(n.saturating_mul(iv));
+    g.alarm = Some((at, iv));
+    Some(at)
+}
+
+/// Arm the alarm timer for `at` (signalfd's dequeue path).
+pub fn arm_alarm(at: u64) { alarm_timer().mod_timer_earlier(at); }
 
 /// The alarm timer, and the deadline it is armed for.
 struct AlarmTimer { t: crate::timer::Timer, at: core::sync::atomic::AtomicU64 }
@@ -541,13 +565,18 @@ fn fire_alarms() {
         for p in s.procs.values_mut().filter(|p| p.pid == p.tgid) {
             let mut g = p.sig.group.lock();
             if let Some((at, iv)) = g.alarm {
+                if g.alarm_wait { continue; }
                 if now >= at {
-                    g.alarm = if iv > 0 { Some((now.saturating_add(iv), iv)) } else { None };
+                    // Periodic: re-armed once its SIGALRM is dequeued (alarm_dequeued).
+                    if iv > 0 { g.alarm_wait = true; } else { g.alarm = None; }
                     due.push(p.pid);
+                } else {
+                    next = next.min(at);
                 }
-                if let Some((at, _)) = g.alarm { next = next.min(at); }
             }
         }
+        // An ignored SIGALRM is never dequeued: the periodic alarm then stays stopped, as
+        // on Linux, until setitimer/alarm sets it again.
         for pid in due { s.send_signal(pid, SIGALRM); }
         next
     });

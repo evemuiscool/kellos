@@ -5,8 +5,10 @@
 //! a count; read(8 bytes) returns the count and zeroes it, sleeping while it is 0; poll
 //! is readable while it is non-zero. GLib's and Firefox's event loops use these.
 //!
-//! One kernel timer per timerfd, armed for the next expiry (monotonic ns). A periodic
-//! timer that fell behind counts every missed period at once, as Linux does.
+//! One kernel timer per timerfd, armed for the next expiry (monotonic ns). Like Linux
+//! (timerfd_tmrproc returns HRTIMER_NORESTART), the callback never re-arms a periodic
+//! timer: read and gettime count the periods missed since and arm it again. Re-arming
+//! from the softirq let a 1 ns interval refire forever and starve the CPU.
 use super::eventfd::new_anon_file;
 use super::file::{File, FileOps, PollState, PollWait};
 use super::{FileRef, Result, O_NONBLOCK, O_RDWR};
@@ -35,6 +37,23 @@ struct St {
     next: u64,
     /// Period in ns (0: one-shot).
     interval: u64,
+    /// A periodic timer expired and its kernel timer is not armed: read/gettime catch up.
+    expired: bool,
+}
+
+impl St {
+    /// A periodic timer that expired: count every period due by `now` and move `next` past
+    /// it. Returns whether the kernel timer must be armed again (for `next`).
+    fn forward(&mut self, now: u64) -> bool {
+        if !self.expired { return false; }
+        self.expired = false;
+        if now >= self.next {
+            let n = 1 + (now - self.next) / self.interval;
+            self.ticks = self.ticks.saturating_add(n);
+            self.next = self.next.saturating_add(n.saturating_mul(self.interval));
+        }
+        true
+    }
 }
 
 pub struct TimerFd {
@@ -48,18 +67,21 @@ impl Drop for TimerFd {
     fn drop(&mut self) { if let Some(t) = self.timer.get() { t.del_timer(); } }
 }
 
-/// The timer callback (softirq): count the expiries that are due, re-arm a periodic timer.
+/// The timer callback (softirq): count the expiry. A periodic timer is left unarmed
+/// (`expired`) until read or gettime forwards it.
 fn fire(w: &Weak<TimerFd>) {
     let Some(t) = w.upgrade() else { return };
     let now = monotonic_ns();
     let rearm = {
         let mut s = t.st.lock();
-        if s.next == 0 || now < s.next { if s.next != 0 { Some(s.next) } else { None } }
+        if s.next == 0 || s.expired { None }
+        else if now < s.next { Some(s.next) } // early (settime raced us): wait on
         else if s.interval > 0 {
-            let n = 1 + (now - s.next) / s.interval;
-            s.ticks = s.ticks.saturating_add(n);
-            s.next += n * s.interval;
-            Some(s.next)
+            // Count this period and any missed, then stay unarmed until read/gettime.
+            s.expired = true;
+            s.forward(now);
+            s.expired = true;
+            None
         } else {
             s.ticks = s.ticks.saturating_add(1);
             s.next = 0;
@@ -78,10 +100,21 @@ pub fn tfd(f: &File) -> Result<Arc<TimerFd>> {
 }
 
 impl TimerFd {
+    /// Arm the kernel timer again after St::forward said so (with the lock dropped, like
+    /// fire: the timer base lock is never taken under ours).
+    fn rearm(&self, at: Option<u64>) {
+        if let Some(at) = at { self.timer.get().unwrap().mod_timer(at); }
+    }
+
     fn take(&self) -> Option<u64> {
-        let mut s = self.st.lock();
-        if s.ticks == 0 { return None; }
-        Some(core::mem::take(&mut s.ticks))
+        let (got, at) = {
+            let mut s = self.st.lock();
+            if s.ticks == 0 { return None; }
+            let at = s.forward(monotonic_ns()).then_some(s.next);
+            (core::mem::take(&mut s.ticks), at)
+        };
+        self.rearm(at);
+        Some(got)
     }
 
     /// Arm (value_ns != 0) or disarm. `value_ns` is relative, or with `abs` a time on this
@@ -104,6 +137,7 @@ impl TimerFd {
             s.next = next;
             s.interval = if next == 0 { 0 } else { interval_ns };
             s.ticks = 0;
+            s.expired = false;
             old
         };
         let t = self.timer.get().unwrap();
@@ -114,8 +148,13 @@ impl TimerFd {
     /// (time left, interval) in ns; (0, interval) when disarmed.
     pub fn gettime(&self) -> (u64, u64) {
         let now = monotonic_ns();
-        let s = self.st.lock();
-        (if s.next == 0 { 0 } else { s.next.saturating_sub(now).max(1) }, s.interval)
+        let (r, at) = {
+            let mut s = self.st.lock();
+            let at = s.forward(now).then_some(s.next);
+            ((if s.next == 0 { 0 } else { s.next.saturating_sub(now).max(1) }, s.interval), at)
+        };
+        self.rearm(at);
+        r
     }
 }
 

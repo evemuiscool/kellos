@@ -64,3 +64,8 @@ fn mlockall_populate_is_killable() { expect_ok(&["repro_mlock", "all"]); }
 /// lengths used to overflow and panic; now EINVAL or saturated like Linux.
 #[test_case]
 fn huge_times_and_lengths_do_not_overflow() { expect_ok(&["repro_timeouts"]); }
+
+/// Periodic timerfd / ITIMER_REAL with a tiny interval: re-arming from the timer softirq
+/// refired forever, so the CPU never returned to user mode and SIGKILL had no effect.
+#[test_case]
+fn tiny_periodic_timers_do_not_starve_the_cpu() { expect_ok(&["repro_timerstorm"]); }
