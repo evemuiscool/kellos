@@ -88,6 +88,19 @@ pub(crate) unsafe fn c_unlock(word: *const usize, irq_restore: bool) {
     raw.release();
     percpu::preempt_enable();
     if irq_restore { interrupts::enable(); }
+    softirq_catch_up();
+}
+
+/// Softirqs don't run on interrupt exit while a spinlock is held, and an interrupt
+/// that found one held leaves its softirq pending. Code that keeps taking spinlocks
+/// (reclaim under memory pressure) could then hold CPU 0's timers off for seconds, so
+/// releasing the last lock with interrupts on runs what is pending: the same point an
+/// interrupt could have arrived at and run them.
+#[inline]
+fn softirq_catch_up() {
+    if percpu::softirq_pending_fast() && percpu::preempt_count() == 0 && interrupts::are_enabled() {
+        crate::softirq::run_pending(true);
+    }
 }
 
 macro_rules! spinlock {
@@ -143,6 +156,7 @@ macro_rules! spinlock {
                 self.lock.raw.release();
                 percpu::preempt_enable();
                 if self.irq_was_on { interrupts::enable(); }
+                softirq_catch_up();
             }
         }
         impl<T: Default> Default for $Lock<T> { fn default() -> Self { Self::new(T::default()) } }

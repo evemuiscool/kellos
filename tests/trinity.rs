@@ -1,0 +1,59 @@
+//! Regression tests for kernel bugs found by Trinity (~/rust-os-fuzz/trinity.sh, rows
+//! with target `trinity` in fuzz/bugs/BUGS.md). Each is a minimised C reproducer in
+//! user/c/repro_*.c that prints "<name>: ok" when the kernel behaves.
+#![no_std]
+#![no_main]
+#![feature(custom_test_frameworks)]
+#![test_runner(rust_os::test_runner)]
+#![reexport_test_harness_main = "test_main"]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use rust_os::{entry_point, BootInfo, BOOTLOADER_CONFIG};
+use core::panic::PanicInfo;
+use rust_os::process::{self, exited};
+use rust_os::{vfs, programs, tty};
+
+entry_point!(main, config = &BOOTLOADER_CONFIG);
+
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    rust_os::init();
+    rust_os::init_memory(boot_info);
+    vfs::rootfs::init(programs::PROGRAMS);
+    process::init();
+    rust_os::task::keyboard::init();
+    test_main();
+    rust_os::hlt_loop();
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+
+/// Run /usr/bin/<argv[0]> in the foreground; returns (wait status, output).
+fn run(argv: &[&str]) -> (i32, String) {
+    x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
+    let path = alloc::format!("/usr/bin/{}", argv[0]);
+    let pid = process::spawn_foreground(&path, argv).expect("spawn failed");
+    let st = process::wait_blocking(pid);
+    let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+    (st, String::from_utf8_lossy(&out).into())
+}
+
+fn expect_ok(argv: &[&str]) {
+    let (st, out) = run(argv);
+    let want = alloc::format!("{}: ok", argv[0]);
+    assert!(out.contains(&want), "{}", out);
+    assert_eq!(st, exited(0), "{}", out);
+}
+
+/// mlock / mlockall of a shared anonymous region bigger than RAM: killable (populate
+/// yields and stops on SIGKILL; reclaim doesn't rescan the whole LRU with interrupts off
+/// on every fault once nothing is reclaimable), and the exit that frees it all with no
+/// memory left doesn't need a heap allocation (pt::zap, AddressSpace::drop).
+#[test_case]
+fn mlock_populate_is_killable() { expect_ok(&["repro_mlock"]); }
+
+#[test_case]
+fn mlockall_populate_is_killable() { expect_ok(&["repro_mlock", "all"]); }

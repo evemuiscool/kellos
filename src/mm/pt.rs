@@ -195,8 +195,11 @@ pub fn for_each_entry(_m: &mut Memory, l4: PhysFrame, start: u64, end: u64, mut 
 /// held (the caller tells the page cache, then drops it). Swap entries are cleared and
 /// their slots freed. Returns the pages unmapped (resident ones: swap entries don't count).
 pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<u64>) -> u64 {
-    let mut release: Vec<u64> = Vec::new();
-    let mut tables: Vec<u64> = Vec::new();
+    // Frames and page tables are freed in batches, each after a TLB flush (nothing may
+    // reuse them while a stale TLB entry can still reach them). The batches live on the
+    // stack: this is how memory comes back, so it must not need any (an exiting process
+    // with a few GiB mapped when memory is exhausted).
+    let mut batch = ZapBatch { frames: [0; ZAP_BATCH], nf: 0, tables: [0; ZAP_BATCH], nt: 0 };
     let mut n = 0;
     let mut freed_tables = false;
     let mut va = start;
@@ -207,7 +210,7 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
         let i3 = ((va >> 30) & 511) as usize;
         if l3[i3] & PRESENT == 0 {
             va = ((va >> 30) + 1) << 30;
-            free_l3_if_empty(l4, i4, l3pa, va, end, &mut tables, &mut freed_tables);
+            free_l3_if_empty(m, l4, i4, l3pa, va, end, &mut batch, &mut freed_tables);
             continue;
         }
         let l2pa = l3[i3] & ADDR;
@@ -231,7 +234,9 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
                             page::get_page(PhysAddr::new(pa));
                             dirty.push(pa);
                         }
-                        release.push(pa);
+                        if batch.nf == ZAP_BATCH { batch.flush(m, l4); }
+                        batch.frames[batch.nf] = pa;
+                        batch.nf += 1;
                     }
                 } else if is_swap(*e) {
                     crate::mm::swap::free(*e);
@@ -241,7 +246,7 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
             }
             if l1.iter().all(|&e| e == 0) {
                 l2[i2] = 0;
-                tables.push(l1pa);
+                batch.push_table(m, l4, l1pa);
                 freed_tables = true;
             }
         }
@@ -249,26 +254,49 @@ pub fn zap(m: &mut Memory, l4: PhysFrame, start: u64, end: u64, dirty: &mut Vec<
         if va & ((1 << 30) - 1) == 0 || va >= end {
             if l2.iter().all(|&e| e & PRESENT == 0) {
                 l3[i3] = 0;
-                tables.push(l2pa);
+                batch.push_table(m, l4, l2pa);
                 freed_tables = true;
             }
-            free_l3_if_empty(l4, i4, l3pa, va, end, &mut tables, &mut freed_tables);
+            free_l3_if_empty(m, l4, i4, l3pa, va, end, &mut batch, &mut freed_tables);
         }
     }
     // Freed page tables may still sit in the paging-structure caches: flush everything.
     if freed_tables { crate::tlb::flush_user_all(l4); }
     else if n > 0 { crate::tlb::flush_user(l4, start, (end - start).div_ceil(4096)); }
-    for pa in release { m.release_frame(PhysFrame::containing_address(PhysAddr::new(pa))); }
-    for t in tables { crate::frame::free_frame(PhysAddr::new(t)); }
+    batch.release(m);
     n
 }
 
+const ZAP_BATCH: usize = 256;
+
+/// Frames and page tables `zap` took out, to free once the TLB can't reach them.
+struct ZapBatch { frames: [u64; ZAP_BATCH], nf: usize, tables: [u64; ZAP_BATCH], nt: usize }
+
+impl ZapBatch {
+    fn push_table(&mut self, m: &mut Memory, l4: PhysFrame, pa: u64) {
+        if self.nt == ZAP_BATCH { self.flush(m, l4); }
+        self.tables[self.nt] = pa;
+        self.nt += 1;
+    }
+    /// Full: flush the TLB (page tables may have gone too), then free what is here.
+    fn flush(&mut self, m: &mut Memory, l4: PhysFrame) {
+        crate::tlb::flush_user_all(l4);
+        self.release(m);
+    }
+    fn release(&mut self, m: &mut Memory) {
+        for &pa in &self.frames[..self.nf] { m.release_frame(PhysFrame::containing_address(PhysAddr::new(pa))); }
+        for &t in &self.tables[..self.nt] { crate::frame::free_frame(PhysAddr::new(t)); }
+        self.nf = 0;
+        self.nt = 0;
+    }
+}
+
 /// At the end of a slot (or of the zapped range), unhook its PML3 if nothing is left in it.
-fn free_l3_if_empty(l4: PhysFrame, i4: usize, l3pa: u64, va: u64, end: u64, tables: &mut Vec<u64>, freed: &mut bool) {
+fn free_l3_if_empty(m: &mut Memory, l4: PhysFrame, i4: usize, l3pa: u64, va: u64, end: u64, batch: &mut ZapBatch, freed: &mut bool) {
     if va & ((1 << 39) - 1) != 0 && va < end { return; }
     if table(l3pa).iter().any(|&e| e & PRESENT != 0) { return; }
     l4_table(l4)[i4] = 0;
-    tables.push(l3pa);
+    batch.push_table(m, l4, l3pa);
     *freed = true;
 }
 

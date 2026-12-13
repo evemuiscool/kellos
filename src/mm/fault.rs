@@ -369,16 +369,24 @@ pub fn fault_in(start: u64, end: u64, write: bool) -> Result<(), i64> {
 }
 
 /// Fault in `[start, end)` of `mm` (MAP_POPULATE, mlock, madvise WILLNEED-style).
-/// Stops quietly at the first page that can't be.
-pub fn populate(mm: &Mm, start: u64, end: u64, write: bool) {
+/// Stops quietly at the first page that can't be. The range can be any size: it gives
+/// up the CPU when asked to and stops with EINTR when the task is being killed.
+pub fn populate(mm: &Mm, start: u64, end: u64, write: bool) -> Result<(), i64> {
     let mut page = page_down(start);
+    let mut n = 0u32;
     while page < end {
+        n = n.wrapping_add(1);
+        if n % 16 == 0 {
+            crate::process::cond_resched();
+            if crate::process::fatal_signal_pending() { return Err(crate::syscall::errno::EINTR); }
+        }
         let e = memory::with(|m| pt::get(m, mm.l4, page));
         if e & pt::PRESENT == 0 || (write && e & pt::WRITABLE == 0) {
-            if handle(mm, page, Access { write, ..Default::default() }).is_err() { return; }
+            if handle(mm, page, Access { write, ..Default::default() }).is_err() { return Ok(()); }
         }
         page += PAGE;
     }
+    Ok(())
 }
 
 /// Write `data` at `addr` of `mm` from the kernel (exec's loader: arguments, zeroing

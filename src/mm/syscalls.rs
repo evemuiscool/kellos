@@ -182,7 +182,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -
         let _ = sys_munmap(start, len);
         return Err(e);
     }
-    if populate { fault::populate(&mm, start, end, prot & PROT_WRITE != 0 && shared); }
+    // A killed task returns from mmap with the mapping made; it never sees the result.
+    if populate { let _ = fault::populate(&mm, start, end, prot & PROT_WRITE != 0 && shared); }
     Ok(start)
 }
 
@@ -506,7 +507,7 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u64) -> SysResult {
     let (start, end) = range(start, len + (addr - start))?;
     let mm = mm()?;
     set_locked(&mm, start, end, true)?;
-    if flags & MLOCK_ONFAULT == 0 { fault::populate(&mm, start, end, false); }
+    if flags & MLOCK_ONFAULT == 0 { fault::populate(&mm, start, end, false)?; }
     Ok(0)
 }
 
@@ -530,7 +531,7 @@ pub fn sys_mlockall(flags: u64) -> SysResult {
     let mm = mm()?;
     let ranges: Vec<(u64, u64)> = mm.vm.lock().vmas.values().map(|v| (v.start, v.end)).collect();
     for &(s, e) in &ranges { let _ = set_locked(&mm, s, e, true); }
-    if flags & MCL_ONFAULT == 0 { for (s, e) in ranges { fault::populate(&mm, s, e, false); } }
+    if flags & MCL_ONFAULT == 0 { for (s, e) in ranges { fault::populate(&mm, s, e, false)?; } }
     Ok(0)
 }
 
