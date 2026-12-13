@@ -8,6 +8,8 @@
 #   /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 GTK's image loaders
 #   /usr/share/fonts/truetype/{dejavu,liberation}, /etc/fonts (FONTCONFIG_FILE)
 #   /usr/share/icons/{Adwaita,hicolor}, /usr/share/glib-2.0/schemas, /usr/share/X11/xkb
+#   /usr/share/alsa                          alsa-lib's config (sound: Firefox's cubeb
+#                                            dlopens libasound and plays to "default")
 #   /bin/firefox                             sets the environment and runs it
 #
 # Firefox shows through wlbridge (rust-os-gui), which sets WAYLAND_DISPLAY:
@@ -55,6 +57,8 @@ for l in "${!libs[@]}"; do
     case "$l" in "$ff"/*) continue ;; esac
     cp -L "$l" "$stage/lib/x86_64-linux-gnu/$(basename "$l")"
 done
+# Loaded with dlopen, so ldd doesn't list it: sound goes through alsa-lib.
+cp -L "$libdir/libasound.so.2" "$stage/lib/x86_64-linux-gnu/libasound.so.2"
 rm -rf "$stage$pixbuf"
 mkdir -p "$(dirname "$stage$pixbuf")"
 cp -a "$pixbuf" "$stage$pixbuf"
@@ -69,6 +73,11 @@ done
 mkdir -p "$stage/usr/share/X11"
 rm -rf "$stage/usr/share/X11/xkb"
 cp -aL /usr/share/X11/xkb "$stage/usr/share/X11/"
+# alsa-lib's own config only: not alsa.conf.d, whose drop-ins point "default" at
+# PipeWire/PulseAudio plugins rust-os doesn't have (cubeb then fails to open).
+rm -rf "$stage/usr/share/alsa"
+mkdir -p "$stage/usr/share/alsa"
+cp -aL /usr/share/alsa/alsa.conf /usr/share/alsa/cards /usr/share/alsa/pcm /usr/share/alsa/ctl "$stage/usr/share/alsa/"
 rm -rf "$stage/usr/share/glib-2.0/schemas"
 cp -aL /usr/share/glib-2.0/schemas "$stage/usr/share/glib-2.0/"
 rm -rf "$stage/etc/fonts"
@@ -91,6 +100,11 @@ user_pref("toolkit.telemetry.enabled", false);
 user_pref("app.update.enabled", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+JS
+# Default prefs (apply to existing profiles too, unlike user.js): sound through ALSA.
+cat > "$stage/usr/lib/firefox-esr/defaults/pref/rustos.js" <<'JS'
+// rust-os (tools/install-firefox.sh): no PulseAudio or PipeWire, so cubeb plays to ALSA.
+pref("media.cubeb.backend", "alsa");
 JS
 cat > "$stage/bin/firefox" <<'SH'
 #!/bin/sh

@@ -144,7 +144,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Persistent bash history ✅
 - GUI: own compositor and toolkit ([rust-os-gui](https://github.com/evemuiscool/rust-os-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
-- Firefox (Debian's, via Wayland: rust-os-gui's wlbridge) in QEMU ✅, on bare metal ❌
+- Firefox (Debian's, via Wayland: rust-os-gui's wlbridge) in QEMU ✅, on bare metal ✅
+- Firefox sound (cubeb → ALSA) in QEMU ✅, on bare metal ❌
 - Wayland / X11 ❌
 
 ## Building and running
