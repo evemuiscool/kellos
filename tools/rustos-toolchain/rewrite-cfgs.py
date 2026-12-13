@@ -58,7 +58,32 @@ def rewrite_env(text):
         text = pat.sub(rep, text)
     return text
 
+# Crates that know targets by their full triple: (vendored crate name prefix, file, old, new).
+# Each `old` must be in every version of the crate; `new` must contain "rustos" (that is
+# how a re-run sees the fix is already in).
+TRIPLE_FIXES = [
+    # OpenSSL (cargo's, built from source): configure as Linux, with musl's workarounds.
+    ("openssl-src-", "src/lib.rs", '"x86_64-unknown-linux-musl" => "linux-x86_64",',
+     '"x86_64-unknown-linux-musl" => "linux-x86_64",\n            "x86_64-unknown-rustos" => "linux-x86_64",'),
+    ("openssl-src-", "src/lib.rs", 'if target.contains("musl") {',
+     'if target.contains("musl") || target.contains("rustos") {'),
+]
+
 changed = {}
+for prefix, rel, old, new in TRIPLE_FIXES:
+    vdir = os.path.join(root, "vendor")
+    for crate in sorted(os.listdir(vdir)) if os.path.isdir(vdir) else []:
+        if not crate.startswith(prefix):
+            continue
+        p = os.path.join(vdir, crate, rel)
+        text = open(p, encoding="utf-8").read()
+        if new in text:
+            continue
+        if old not in text:
+            sys.exit(f"rewrite-cfgs: {old!r} not in {p}")
+        open(p, "w", encoding="utf-8").write(text.replace(old, new))
+        changed[p] = True
+
 for d in DIRS:
     top = os.path.join(root, d)
     if not os.path.isdir(top):
