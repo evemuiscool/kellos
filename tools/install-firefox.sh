@@ -100,6 +100,11 @@ user_pref("toolkit.telemetry.enabled", false);
 user_pref("app.update.enabled", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+// Console logging off (a debugging session may have turned it on: user.js values stay
+// in prefs.js). Chrome console messages on stdout slow startup down a lot.
+user_pref("devtools.console.stdout.chrome", false);
+user_pref("browser.dom.window.dump.enabled", false);
+user_pref("browser.urlbar.loglevel", "Warn");
 JS
 # Default prefs (apply to existing profiles too, unlike user.js): sound through ALSA.
 cat > "$stage/usr/lib/firefox-esr/defaults/pref/rustos.js" <<'JS'
@@ -114,7 +119,11 @@ export HOME=${HOME:-/root}
 [ -d "$HOME" ] || HOME=/tmp
 prof=$HOME/.firefox-rustos
 mkdir -p "$prof"
-[ -f "$prof/user.js" ] || cp /usr/share/firefox-rustos/user.js "$prof/user.js"
+# Always the current user.js: its prefs are re-applied at every start.
+cp -f /usr/share/firefox-rustos/user.js "$prof/user.js"
+# Output to a log, not the terminal or console (console writes are slow: serial port).
+# Run with stdout redirected to keep it.
+if [ -t 1 ]; then echo "firefox: output in /tmp/firefox.log"; exec >>/tmp/firefox.log 2>&1; fi
 export MOZ_ENABLE_WAYLAND=1
 export FONTCONFIG_FILE=/disk/etc/fonts/fonts.conf FONTCONFIG_PATH=/disk/etc/fonts
 export GSETTINGS_BACKEND=memory
