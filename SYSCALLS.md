@@ -9,12 +9,17 @@ programs (musl or glibc) run through their own dynamic linker.
 ABI: `syscall` instruction, number in `rax`, args in `rdi rsi rdx r10 r8 r9`,
 result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 
+Every process has an ABI personality, `linux` or `kellos`, chosen at `execve` from
+the program's ELF branding (a `Kellos` note, see [docs/abi.md](docs/abi.md)) and
+shown as `Abi:` in `/proc/<pid>/status`. Unbranded programs are `linux`. Kellos ABI
+version 1 has its own dispatch table but the same numbers and handlers as Linux.
+
 ## Processes
 | # | Name | Notes |
 |---|------|-------|
 | 57, 58 | fork, vfork | fork: copy-on-write (writable pages are shared read-only until either side writes, `Shared:` in /proc/meminfo); vfork: the child runs in the parent's memory and the parent sleeps until it execs or exits |
 | 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. Namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
-| 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Closes `O_CLOEXEC` fds |
+| 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Sets the ABI personality from the program's branding (a Kellos note with an unknown ABI version → `-ENOEXEC`). Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
 | 62 | kill | pid >0, 0, -1, -pgid; `EPERM` unless root or the sender's real/effective uid matches the target's real/saved uid (Linux's rule; `kill(-1)` skips such targets and returns 0) |

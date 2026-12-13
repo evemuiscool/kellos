@@ -6,7 +6,7 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     build_kernel_c(&root);
     let user = root.join("user");
-    for p in ["build.sh", "c", "rust-hello/src", "rust-hello/Cargo.toml"] {
+    for p in ["build.sh", "c", "kellos", "rust-hello/src", "rust-hello/Cargo.toml"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
 

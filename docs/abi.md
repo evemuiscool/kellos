@@ -1,0 +1,59 @@
+# Kellos ABI personalities
+
+Every Kellos process has a system call personality, its ABI:
+
+- **linux**: the Linux x86_64 syscall ABI. Every binary without a Kellos ABI note
+  gets it, so ordinary Linux programs (static or dynamic, musl or glibc) run
+  unmodified, exactly as before personalities existed.
+- **kellos**: the native Kellos ABI, for binaries branded with the note below.
+
+The kernel picks the personality at `execve` from the main executable (the file
+given to `execve`, never its `PT_INTERP` dynamic linker or the libraries it loads),
+and `fork`/`vfork`/`clone` children inherit their parent's. A process's personality
+is shown in `/proc/<pid>/status`:
+
+```
+Abi:	kellos
+```
+
+## The Kellos ABI note
+
+A binary is Kellos-native if one of its `PT_NOTE` segments holds this note, in the
+standard ELF note layout (the same as FreeBSD's `.note.tag` and NetBSD's
+`.note.netbsd.ident`; all fields little-endian):
+
+| Field      | Size    | Value                                     |
+|------------|---------|-------------------------------------------|
+| `n_namesz` | 4       | `7`                                       |
+| `n_descsz` | 4       | `4`                                       |
+| `n_type`   | 4       | `1` (`NT_KELLOS_ABI`)                     |
+| name       | 7 (+1)  | `"Kellos\0"`, padded to a 4-byte boundary |
+| desc       | 4       | ABI version, a `u32`: `1`                 |
+
+The section holding it should be `SHT_NOTE` and allocated (`SHF_ALLOC`), 4-byte
+aligned, e.g. named `.note.kellos.abi`, so the linker puts it in a `PT_NOTE`
+segment. In assembly ([user/kellos/note.S](../user/kellos/note.S)):
+
+```asm
+    .section .note.kellos.abi, "a", @note
+    .balign 4
+    .long 7, 4, 1           /* namesz, descsz, NT_KELLOS_ABI */
+    .asciz "Kellos"
+    .balign 4
+    .long 1                 /* ABI version */
+```
+
+Rules:
+
+- Notes in a `PT_NOTE` segment with `p_align` 8 are padded to 8 bytes; others to 4.
+- Other notes (GNU build ID, ABI tag, properties) may share the segment and are ignored.
+- A Kellos note with an ABI version the kernel does not support makes `execve`
+  fail with `ENOEXEC`: such a program is never run with the wrong system calls.
+- `readelf -n` shows the note (as owner `Kellos`).
+
+## ABI versions
+
+- **1**: system call numbers, arguments and semantics are those of Linux x86_64.
+  The kernel dispatches Kellos processes through their own syscall table, which for
+  version 1 maps every number to the same handler as Linux's. Later versions may
+  renumber or add calls; Linux binaries are not affected.

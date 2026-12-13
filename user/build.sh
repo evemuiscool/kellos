@@ -29,6 +29,11 @@ for src in c/*.c; do
     gcc "${CFLAGS[@]}" "${extra[@]}" c/crt.c "$src" -o "bin/$name"
 done
 
+# Kellos-native (ELF-branded, docs/abi.md) builds: the same source plus the ABI note.
+gcc "${CFLAGS[@]}" c/crt.c kellos/note.S c/abitest.c -o bin/kabitest
+# ... and one branded for an ABI version the kernel doesn't know (execve must refuse it).
+gcc "${CFLAGS[@]}" -DKELLOS_ABI_VERSION=99 c/crt.c kellos/note.S c/abitest.c -o bin/kabitest-v99
+
 # Rust program: built for the bare-metal target, linked non-PIE at the user base.
 ( cd rust-hello &&
   RUSTFLAGS="-C relocation-model=static -C link-arg=--image-base=$BASE" \

@@ -38,6 +38,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 ## System calls and processes
 
 - Linux x86_64 syscall ABI (see [SYSCALLS.md](SYSCALLS.md)) ✅
+- Kellos native ABI personality (ELF-branded binaries, see [docs/abi.md](docs/abi.md)) ✅
 - fork / vfork / execve / wait4 / exit ✅
 - POSIX signals with handlers ✅
 - Job control (Ctrl+Z, `fg`, `bg`) ✅

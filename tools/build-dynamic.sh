@@ -7,6 +7,7 @@
 #     usr/lib/plugin.so         test library loaded with dlopen by dltest
 #     usr/bin/dynhello, dltest  PIE programs using the above
 #     usr/bin/threadtest        POSIX threads test (user/threads/threadtest.c)
+#     usr/bin/dynabi, kdynabi   ABI personality test, unbranded and Kellos-branded
 # Downloads musl into third_party/ on first run (shared with tools/build-busybox.sh).
 set -euo pipefail
 MUSL=musl-1.2.5
@@ -39,5 +40,9 @@ d=$root/user/dyn
 "${cc[@]}" -fPIE -pie "$d/dynhello.c" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/dynhello"
 "${cc[@]}" -fPIE -pie -rdynamic "$d/dltest.c" -o "$out/usr/bin/dltest"
 "${cc[@]}" -fPIE -pie -pthread "$root/user/threads/threadtest.c" -o "$out/usr/bin/threadtest"
+# The same program twice: as Linux, and branded Kellos-native (docs/abi.md) by linking
+# the ABI note into the main executable only.
+"${cc[@]}" -fPIE -pie "$d/dynabi.c" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/dynabi"
+"${cc[@]}" -fPIE -pie "$d/dynabi.c" "$root/user/kellos/note.S" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/kdynabi"
 strip "$out"/usr/bin/* "$out"/usr/lib/*
 find "$out" -type f | sort | sed "s|$out||"
