@@ -94,6 +94,10 @@ fn init_supervisor() -> ! {
             process::wait_any_child_event(1000);
             process::reap_orphans(pid);
             if let Some(st) = process::try_reap(pid) {
+                if rust_os::power::shutting_down() {
+                    // Shutting down (power.rs): reap, don't restart.
+                    loop { process::wait_any_child_event(1000); process::reap_orphans(0); }
+                }
                 println!("[init: {} exited (status {:#x}), restarting]", shell, st);
                 break;
             }

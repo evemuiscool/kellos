@@ -920,6 +920,16 @@ pub fn signal_where(sig: u8, pred: impl Fn(&Process) -> bool) -> (usize, usize) 
     })
 }
 
+/// Live user processes (thread groups), zombies not counted: shutdown waits for 0.
+pub fn user_process_count() -> usize {
+    with_sched(|s| {
+        let mut g: Vec<Pid> = s.procs.values().filter(|p| p.is_user() && !p.is_dead()).map(|p| p.tgid).collect();
+        g.sort_unstable();
+        g.dedup();
+        g.len()
+    })
+}
+
 pub fn kill(pid: Pid, sig: u8) -> bool { signal_where(sig, |p| p.pid == pid).0 > 0 }
 
 /// Send `sig` to thread `tid` alone (SIGPIPE, like Linux's send_sig to the writer).

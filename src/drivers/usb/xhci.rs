@@ -287,6 +287,8 @@ pub struct Xhci {
     scratch: (u64, BusAddr),
     devices: Vec<UsbDev>,
     pub irq: String,
+    /// An interrupt is routed (MSI-X, MSI or INTx): waits may sleep.
+    has_irq: bool,
     /// Root ports with a connect/disconnect to look at (bit n-1 = port n).
     pub port_events: u64,
     /// Mass-storage devices ready to become block devices (slot ids): usb/mod.rs takes
@@ -344,7 +346,7 @@ impl Xhci {
             max_slots: (hcs1 & 0xFF).min(32) as u8, max_ports: (hcs1 >> 24) as u8, port_major: Vec::new(),
             dev: DmaDevice::new("xhci", Some(pdev)).with_mask_bits(if hcc1 & 1 != 0 { 64 } else { 32 }),
             dcbaa: (0, 0), cmd: Ring { virt: 0, bus: 0, enq: 0, cycle: true }, evt: (0, 0), evt_deq: 0, evt_cycle: true,
-            scratch: (0, 0), devices: Vec::new(), irq: String::new(), port_events: 0, new_disks: Vec::new(),
+            scratch: (0, 0), devices: Vec::new(), irq: String::new(), has_irq: false, port_events: 0, new_disks: Vec::new(),
         };
         // Which ports are USB 2 and which USB 3 (Supported Protocol capabilities).
         x.port_major = alloc::vec![0; x.max_ports as usize];
@@ -398,9 +400,10 @@ impl Xhci {
         wr(x.rt + ERDP + 4, (x.evt.1 >> 32) as u32);
         wr(x.rt + ERSTBA, erst.1 as u32);
         wr(x.rt + ERSTBA + 4, (erst.1 >> 32) as u32);
-        wr(x.rt + IMOD, 4000); // at most one interrupt per ms (250 ns units)
+        wr(x.rt + IMOD, 1000); // at most one interrupt per 250 us (250 ns units)
         // 4. Interrupts, then run.
         x.irq = super::setup_irq(&pdev);
+        x.has_irq = !x.irq.starts_with("no interrupt");
         wr(x.rt + IMAN, 1 << 1 | 1); // IE, clear IP
         x.op_w(USBSTS, STS_EINT);
         x.op_w(USBCMD, CMD_RS | CMD_INTE);
@@ -493,9 +496,20 @@ impl Xhci {
     }
 
     /// Wait for an event matching `want`, dispatching others meanwhile.
+    ///
+    /// Spins for the first ~100 us (most completions are that quick), then sleeps until
+    /// the next xHCI interrupt (`usb::EVENT_WQ`), so a slow stick doesn't keep a CPU busy
+    /// for the length of a transfer. It keeps spinning where it can't sleep: before the
+    /// scheduler runs, with interrupts off or in atomic context (the panic log), or when
+    /// the controller has no interrupt.
     fn wait_event(&mut self, ms: u64, want: impl Fn(&Event) -> bool) -> Option<Event> {
+        use crate::drivers::usb::{EVENT_WQ, IRQ_SEQ};
         let end = crate::time::tsc_deadline_ms(ms);
+        let spin_until = crate::time::tsc_deadline_us(100);
+        let can_sleep = self.has_irq && crate::process::sched_running() && !crate::sync::percpu::in_atomic()
+            && x86_64::instructions::interrupts::are_enabled();
         loop {
+            let seq = IRQ_SEQ.load(Ordering::Acquire);
             while let Some(t) = self.next_event() {
                 let e = Event::parse(t);
                 self.ack_events();
@@ -503,7 +517,12 @@ impl Xhci {
                 self.dispatch(e);
             }
             if crate::time::tsc_passed(end) { return None; }
-            crate::sync::cpu_relax();
+            if can_sleep && crate::time::tsc_passed(spin_until) {
+                // At most 2 ms per sleep: an interrupt lost to moderation can't stall us.
+                EVENT_WQ.wait_event_timeout(|| IRQ_SEQ.load(Ordering::Acquire) != seq, 2_000_000);
+            } else {
+                crate::sync::cpu_relax();
+            }
         }
     }
 

@@ -16,7 +16,7 @@
 //! the driver: a 64 KiB transfer keeps it for a few milliseconds.
 use super::*;
 use crate::block::{BlockDriver, DiskKind, SECTOR};
-use crate::sync::SpinLockNoIrq;
+use crate::sync::mutex::Mutex;
 use alloc::sync::Arc;
 
 /// Bounce buffer size: the most one TRB can move.
@@ -369,7 +369,7 @@ impl Xhci {
 /// A USB disk as the block layer sees it ("usb0", ...). Every call takes the
 /// controller lock for the whole transfer.
 pub struct UsbDisk {
-    pub ctrl: Arc<SpinLockNoIrq<Xhci>>,
+    pub ctrl: Arc<Mutex<Xhci>>,
     pub slot: u8,
     pub name: String,
     pub sectors: u64,

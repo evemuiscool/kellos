@@ -25,7 +25,7 @@
 //! Flags: 1 = the kernel panicked, 2 = the slot filled up (text cut), 4 = some text
 //! was lost (more than the 128 KiB log ring arrived within one flush).
 use crate::block::{self, BlockDevice, SECTOR};
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -56,7 +56,8 @@ struct State {
     tail: Vec<u8>,
 }
 
-static STATE: SpinLock<Option<State>> = SpinLock::new(None);
+/// A sleeping lock: held across the USB writes, which sleep waiting for the stick.
+static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn le64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
 fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
@@ -71,7 +72,7 @@ pub fn find() -> Option<Arc<BlockDevice>> {
 /// Claim a slot on `dev` for this boot and start writing the log there. Returns a
 /// description for the boot log.
 pub fn start_on(dev: Arc<BlockDevice>) -> Result<String, &'static str> {
-    if x86_64::instructions::interrupts::without_interrupts(|| STATE.lock().is_some()) { return Err("already logging"); }
+    if STATE.lock().is_some() { return Err("already logging"); }
     let total = dev.sectors();
     if total < 1 + SLOTS * 64 { return Err("log partition too small (need 257 KiB)"); }
     let per = (total - 1) / SLOTS;
@@ -96,7 +97,7 @@ pub fn start_on(dev: Arc<BlockDevice>) -> Result<String, &'static str> {
     dev.sync();
     let desc = alloc::format!("{}, boot #{} in slot {} of {} ({} KiB each){}", dev.name(), boot, boot % SLOTS, SLOTS,
         per * SECTOR as u64 / 1024, if ours { "" } else { ", formatted" });
-    x86_64::instructions::interrupts::without_interrupts(|| *STATE.lock() = Some(st));
+    *STATE.lock() = Some(st);
     flush();
     Ok(desc)
 }
@@ -132,7 +133,7 @@ pub fn flush() {
 /// write needs and write the rest of the log, panic message included.
 pub fn panic_flush() {
     unsafe {
-        if STATE.is_locked() { STATE.force_unlock(); }
+        if STATE.is_locked() { STATE.unlock_raw(); }
         crate::drivers::usb::force_unlock();
     }
     let mut g = STATE.lock();
@@ -143,9 +144,7 @@ pub fn panic_flush() {
 
 /// Where this boot's log is going: (partition, boot number, text bytes written).
 pub fn status() -> Option<(String, u64, u64)> {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        STATE.lock().as_ref().map(|s| (s.dev.name(), s.boot, s.written))
-    })
+    STATE.lock().as_ref().map(|s| (s.dev.name(), s.boot, s.written))
 }
 
 impl State {

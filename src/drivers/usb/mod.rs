@@ -16,11 +16,17 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use crate::sync::{SpinLock, SpinLockNoIrq};
+use crate::sync::SpinLock;
+use crate::sync::mutex::Mutex;
 
 /// xHCI controllers found by `handoff_all`: (PCI function, mapped MMIO base).
 static FOUND: SpinLock<Vec<(Device, u64)>> = SpinLock::new(Vec::new());
-static CONTROLLERS: SpinLock<Vec<Arc<SpinLockNoIrq<xhci::Xhci>>>> = SpinLock::new(Vec::new());
+static CONTROLLERS: SpinLock<Vec<Arc<Mutex<xhci::Xhci>>>> = SpinLock::new(Vec::new());
+
+/// Bumped by every xHCI interrupt; `EVENT_WQ` is woken with it. A task waiting for a
+/// transfer under a controller lock sleeps on these instead of spinning.
+pub(crate) static IRQ_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) static EVENT_WQ: crate::sync::waitqueue::WaitQueue = crate::sync::waitqueue::WaitQueue::new();
 
 fn is_xhci(d: &Device) -> bool { d.read(0x08) >> 8 == 0x0C_03_30 }
 
@@ -76,6 +82,8 @@ fn irq_handler() -> u8 {
             core::ptr::write_volatile(sts as *mut u32, 1 << 3); // EINT: RW1C
         }
     }
+    IRQ_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+    EVENT_WQ.wake_all();
     event_work().queue();
     crate::interrupts::IRQ_NONE
 }
@@ -101,7 +109,7 @@ fn service() {
 
 /// Mass-storage devices the controller brought up become block devices. Outside the
 /// controller lock: registering reads the partition table through it.
-fn register_disks(c: &Arc<SpinLockNoIrq<xhci::Xhci>>) {
+fn register_disks(c: &Arc<Mutex<xhci::Xhci>>) {
     static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     let slots = core::mem::take(&mut c.lock().new_disks);
     for slot in slots {
@@ -123,7 +131,7 @@ pub fn hold_a_controller_lock_for_tests() {
 pub unsafe fn force_unlock() {
     unsafe {
         if CONTROLLERS.is_locked() { CONTROLLERS.force_unlock(); }
-        for c in CONTROLLERS.lock().iter() { if c.is_locked() { c.force_unlock(); } }
+        for c in CONTROLLERS.lock().iter() { if c.is_locked() { c.unlock_raw(); } }
     }
 }
 
@@ -141,9 +149,10 @@ pub fn init() -> String {
         for (i, (d, base)) in found.into_iter().enumerate() {
             match xhci::Xhci::init(d, i, base) {
                 Ok(x) => {
-                    let c = Arc::new(SpinLockNoIrq::new(x));
+                    let c = Arc::new(Mutex::new(x));
                     x86_64::instructions::interrupts::without_interrupts(|| CONTROLLERS.lock().push(c.clone()));
-                    ACK_REGS.lock().push(c.lock().ack_regs());
+                    let regs = c.lock().ack_regs();
+                    ACK_REGS.lock().push(regs);
                     c.lock().scan_ports();
                     register_disks(&c);
                 }

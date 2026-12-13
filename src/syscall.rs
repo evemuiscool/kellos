@@ -848,6 +848,19 @@ fn sys_wait4(pid: i64, wstatus: u64, options: u64, rusage: u64) -> SysResult {
 fn sys_kill(pid: i64, sig: u64) -> SysResult {
     if sig > 64 { return Err(EINVAL); }
     let sig = sig as u8;
+    // Init is the kernel (pid 0 runs it), but programs know it as pid 1: BusyBox
+    // poweroff/reboot/halt ask it to shut down with SIGUSR2/SIGTERM/SIGUSR1, like
+    // BusyBox init. Only when no user process actually has pid 1.
+    if pid == 1 && !process::with_sched(|s| s.procs.get(&1).is_some_and(|p| p.is_user() && !p.is_dead())) {
+        use crate::power::{request, Action};
+        match sig {
+            15 => request(Action::Restart),
+            10 => request(Action::Halt),
+            12 => request(Action::PowerOff),
+            _ => {}
+        }
+        return Ok(0); // other signals: ignored, as init ignores them
+    }
     let my_pgid = process::with_current(|p| p.pgid);
     let (matched, _) = match pid {
         p if p > 0 => process::signal_where(sig, |x| x.pid == p as u64 || x.tgid == p as u64),
@@ -925,8 +938,9 @@ fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
 
 // ---------------- misc ----------------
 
-/// reboot(2): write everything back and unmount (a clean shutdown), then restart,
-/// power off (under QEMU: exit through the isa-debug-exit port) or halt.
+/// reboot(2): write everything back and unmount, then restart, power off or halt
+/// (power.rs), at once, like Linux: no processes are asked to exit. The orderly way is
+/// `poweroff`/`reboot` without -f, which signal init (`sys_kill`).
 fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
     const MAGIC1: u64 = 0xfee1_dead;
     const RESTART: u64 = 0x0123_4567;
@@ -942,18 +956,11 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
         RESTART | HALT | POWER_OFF => {}
         _ => return Err(EINVAL),
     }
-    serial_println!("[reboot] syncing and unmounting filesystems");
-    crate::vfs::mount::shutdown();
-    match cmd as u32 as u64 {
-        RESTART => unsafe {
-            // The keyboard controller's reset line.
-            x86_64::instructions::port::Port::<u8>::new(0x64).write(0xfe);
-        },
-        POWER_OFF => crate::exit_qemu(crate::QemuExitCode::Success),
-        _ => {}
-    }
-    serial_println!("[reboot] system halted");
-    loop { x86_64::instructions::interrupts::disable(); x86_64::instructions::hlt(); }
+    crate::power::finish(match cmd as u32 as u64 {
+        RESTART => crate::power::Action::Restart,
+        POWER_OFF => crate::power::Action::PowerOff,
+        _ => crate::power::Action::Halt,
+    })
 }
 
 fn sys_uname(buf: u64) -> SysResult {

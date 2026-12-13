@@ -54,6 +54,8 @@
 //!    inside `Bdev::modify`/reads of one block, never two at once)
 //! 10. `ahci::AhciDisk::mem`, `nvme::Controller::st` (Mutex): held across a command,
 //!    including the sleep waiting for its completion
+//! 10a. `logdisk::STATE` (Mutex: across the log write) -> `usb` per-controller `Xhci`
+//!    (Mutex: across a transfer, sleeping on `usb::EVENT_WQ` for its completion)
 //!
 //! Spinlocks, process/softirq context only (`SpinLockNoIrq`), in order:
 //! 11. `net::NET` (the whole network stack)
@@ -67,7 +69,7 @@
 //!     `SuperBlock::icache`, `Inode::meta`, `Inode::private`, `File::private`,
 //!     `ext2::E2Node::{raw, ext_cache}`, tmpfs directory maps, `vfs::mount::{MOUNTS, TYPES,
 //!     DEFERRED}`, `chrdev::DRIVERS`, `bdev::BDEVS`, `devfs::{ROOT, BLOCK_NODES}`,
-//!     `ext2::{DISK, KEEP}`, `pipe` buffers, `usb` per-controller `Xhci`
+//!     `ext2::{DISK, KEEP}`, `pipe` buffers
 //!
 //! IRQ-saving spinlocks (`SpinLock`), in order:
 //! 15. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one):
@@ -82,7 +84,7 @@
 //!     `process::FsRef` (`Process::fs`). No file or dentry is dropped under them.
 //! 17. `tty` buffers (`SCRIPT`, `INPUT`, `READY`, `LINE`, `TERMIOS`, `CAPTURE`; never two at once
 //!    except `TERMIOS` -> others in `set_termios`), `keyboard::{DECODER, RAW, QUEUE}` (the
-//!    xHCI event work holds its `Xhci` (14) while feeding `RAW`)
+//!    xHCI event work holds its `Xhci` (10a) while feeding `RAW`)
 //! 18. `vga::WRITER` -> `fbcon::FB`
 //! 19. `serial::SERIAL1` -> `klog::RING`
 //! 20. `memory::MEMORY` -> `mm::swap::AREAS` (slot counts: zap and fork free and copy

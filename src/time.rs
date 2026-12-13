@@ -182,6 +182,12 @@ pub fn tsc_deadline_ms(ms: u64) -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(ms.saturating_mul(hz / 1000))
 }
 
+/// TSC value `us` microseconds from now.
+pub fn tsc_deadline_us(us: u64) -> u64 {
+    let hz = match TSC_HZ.load(Ordering::Relaxed) { 0 => 3_000_000_000, h => h };
+    unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(us.saturating_mul(hz / 1_000_000))
+}
+
 /// Has the TSC passed `deadline` (from `tsc_deadline_ms`)?
 pub fn tsc_passed(deadline: u64) -> bool { (unsafe { core::arch::x86_64::_rdtsc() }) >= deadline }
 

@@ -8,7 +8,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 ## Kernel
 
 - UEFI boot, legacy BIOS fallback ✅
-- Boot splash (logo + progress bar; Esc shows the log) ✅
+- Boot splash (wordmark + progress bar; Esc shows the log) ✅
 - Higher-half kernel ✅
 - Paging, per-process address spaces ✅
 - Buddy frame allocator ✅
@@ -32,6 +32,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - glibc programs from Debian ✅
 - `#!` scripts ✅
 - C drivers in the kernel (Linux-style API, see [csrc/README.md](csrc/README.md)) ✅
+- Shutdown and restart (`poweroff`, `reboot`; ACPI S5, reset register) ✅
+- Suspend (S3) ❌
 
 ## System calls and processes
 
@@ -74,7 +76,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 ## Devices
 
 - Framebuffer console (VT100/ANSI) ✅
-- Serial port ✅
+- Serial port (buffered, interrupt-driven) ✅
 - PS/2 keyboard and mouse ✅
 - USB: xHCI ✅
 - USB keyboards and mice ✅

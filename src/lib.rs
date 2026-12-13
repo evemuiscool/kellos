@@ -45,6 +45,7 @@ pub mod page;
 pub mod pat;
 pub mod pci;
 pub mod pipe;
+pub mod power;
 pub mod pty;
 pub mod process;
 pub mod ramdisk;
@@ -171,6 +172,7 @@ pub fn init_platform(rsdp: Option<u64>) {
     // SMM code also fakes a PS/2 keyboard until then. So: handoff first, then PS/2.
     drivers::usb::handoff_all();
     drivers::input::ps2::init();
+    serial::init_irq();
     // DMA remapping before any driver gives a device an address (and after the USB
     // handoff: until then the firmware's USB DMA is still running).
     serial_println!("[iommu] {}", iommu::init());
@@ -225,6 +227,7 @@ pub enum QemuExitCode { Success = 0x10, Failed = 0x11 }
 
 pub fn exit_qemu(code: QemuExitCode) {
     use x86_64::instructions::port::Port;
+    serial::flush(); // buffered output first
     unsafe { Port::new(0xf4).write(code as u32) };
 }
 
@@ -254,6 +257,7 @@ pub fn panic_prepare() {
         if serial::SERIAL1.is_locked() { serial::SERIAL1.force_unlock(); }
         klog::force_unlock();
     }
+    serial::panic_mode();
 }
 
 pub fn test_panic_handler(info: &PanicInfo) -> ! {

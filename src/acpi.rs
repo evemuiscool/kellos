@@ -268,6 +268,10 @@ pub fn table(sig: &[u8; 4]) -> Option<&'static [u8]> {
     get()?.tables.iter().find(|(s, _)| s == sig).and_then(|&(_, addr)| sdt(addr).ok())
 }
 
+/// The table at physical address `addr` (header included), if its checksum is right:
+/// the DSDT, which the FADT points to rather than the root table.
+pub fn table_at(addr: u64) -> Option<&'static [u8]> { sdt(addr).ok() }
+
 /// Parse once and keep the result (see `get`).
 pub fn init(rsdp: Option<u64>) -> Result<&'static Acpi, &'static str> {
     if let Some(a) = ACPI.get() { return Ok(a); }
