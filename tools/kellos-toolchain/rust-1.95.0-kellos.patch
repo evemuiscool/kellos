@@ -43,20 +43,10 @@
          || sess.target.os == Os::Fuchsia
          || sess.target.is_like_aix
          || sess.target.is_like_darwin && !sess.sanitizers().is_empty()
---- a/compiler/rustc_target/src/spec/base/mod.rs
-+++ b/compiler/rustc_target/src/spec/base/mod.rs
-@@ -29,6 +29,7 @@
- pub(crate) mod nto_qnx;
- pub(crate) mod openbsd;
- pub(crate) mod redox;
-+pub(crate) mod kellos;
- pub(crate) mod solaris;
- pub(crate) mod solid;
- pub(crate) mod teeos;
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/base/kellos.rs
-@@ -0,0 +1,25 @@
-+use crate::spec::{Cc, LinkerFlavor, Lld, Os, TargetOptions, base};
+@@ -0,0 +1,40 @@
++use crate::spec::{Cc, LinkOutputKind, LinkerFlavor, Lld, Os, TargetOptions, base};
 +
 +/// Kellos: an x86_64 kernel written in Rust with the Linux
 +/// system call ABI and musl as its C library. Its own OS as far as Rust and LLVM are
@@ -79,8 +69,33 @@
 +        LinkerFlavor::Gnu(Cc::No, Lld::No),
 +        &["--dynamic-linker=/lib/ld-musl-x86_64.so.1"],
 +    );
++    // Brand every executable as a native Kellos program: kellos-abi-note.o (assembled
++    // by bootstrap from library/rtstartup/kellos-abi-note.S into the target's libdir)
++    // holds the ELF note from which the kernel picks the Kellos system call ABI rather
++    // than Linux's. Linked whether or not the link is self-contained; shared libraries
++    // and proc macros are not executables and do not get it.
++    for kind in [
++        LinkOutputKind::DynamicNoPicExe,
++        LinkOutputKind::DynamicPicExe,
++        LinkOutputKind::StaticNoPicExe,
++        LinkOutputKind::StaticPicExe,
++    ] {
++        for objects in [&mut opts.pre_link_objects, &mut opts.pre_link_objects_self_contained] {
++            objects.entry(kind).or_default().push("kellos-abi-note.o".into());
++        }
++    }
 +    opts
 +}
+--- a/compiler/rustc_target/src/spec/base/mod.rs
++++ b/compiler/rustc_target/src/spec/base/mod.rs
+@@ -29,6 +29,7 @@
+ pub(crate) mod nto_qnx;
+ pub(crate) mod openbsd;
+ pub(crate) mod redox;
++pub(crate) mod kellos;
+ pub(crate) mod solaris;
+ pub(crate) mod solid;
+ pub(crate) mod teeos;
 --- a/compiler/rustc_target/src/spec/mod.rs
 +++ b/compiler/rustc_target/src/spec/mod.rs
 @@ -1571,6 +1571,8 @@
@@ -131,6 +146,31 @@
 +        options: base,
 +    }
 +}
+--- /dev/null
++++ b/library/rtstartup/kellos-abi-note.S
+@@ -0,0 +1,22 @@
++/* The Kellos ABI note, linked into every executable built for a Kellos target
++ * (the target spec lists kellos-abi-note.o among its pre-link objects).
++ *
++ * The Kellos kernel runs a program whose main executable carries this note with its
++ * native system call personality, and any other program as a Linux binary. It is a
++ * standard ELF note (like NetBSD's .note.netbsd.ident):
++ *
++ *   Elf64_Nhdr { n_namesz = 7, n_descsz = 4, n_type = NT_KELLOS_ABI (1) }
++ *   name "Kellos\0" (padded to 8), desc: u32 ABI version (1)
++ *
++ * The section is allocated and SHT_NOTE, so linkers keep it (also under
++ * --gc-sections) and put it in a PT_NOTE segment. */
++    .section .note.kellos.abi, "a", @note
++    .balign 4
++    .long 7                     /* n_namesz: "Kellos\0" */
++    .long 4                     /* n_descsz */
++    .long 1                     /* n_type: NT_KELLOS_ABI */
++    .asciz "Kellos"
++    .balign 4
++    .long 1                     /* desc: ABI version */
++    .balign 4
++    .section .note.GNU-stack, "", @progbits
 --- a/library/std/src/sys/env_consts.rs
 +++ b/library/std/src/sys/env_consts.rs
 @@ -180,13 +180,25 @@
@@ -199,6 +239,44 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
              && let Some(p) = builder.musl_libdir(target)
          {
              let root = format!("native={}", p.to_str().unwrap());
+@@ -913,6 +926,9 @@
+     fn run(self, builder: &Builder<'_>) -> Vec<(PathBuf, DependencyType)> {
+         let for_compiler = self.compiler;
+         let target = self.target;
++        if target.contains("kellos") {
++            return kellos_abi_note(builder, for_compiler, target);
++        }
+         // Even though no longer necessary on x86_64, they are kept for now to
+         // avoid potential issues in downstream crates.
+         if !target.is_windows_gnu() {
+@@ -954,6 +970,27 @@
+     }
+ }
+ 
++/// Assembles `kellos-abi-note.o`, the ELF note that brands an executable as a native
++/// Kellos program, into the target's sysroot libdir. The Kellos target specs list it
++/// among their pre-link objects for executables, so rustc links it into every one,
++/// whether or not the link is self-contained.
++fn kellos_abi_note(
++    builder: &Builder<'_>,
++    for_compiler: Compiler,
++    target: TargetSelection,
++) -> Vec<(PathBuf, DependencyType)> {
++    let src_file = builder.src.join("library/rtstartup/kellos-abi-note.S");
++    let dst_dir = builder.native_dir(target).join("rtstartup");
++    let dst_file = dst_dir.join("kellos-abi-note.o");
++    t!(fs::create_dir_all(&dst_dir));
++    if !up_to_date(&src_file, &dst_file) {
++        command(builder.cc(target)).arg("-c").arg("-o").arg(&dst_file).arg(&src_file).run(builder);
++    }
++    let obj = builder.sysroot_target_libdir(for_compiler, target).join("kellos-abi-note.o");
++    builder.copy_link(&dst_file, &obj, FileType::NativeLibrary);
++    vec![(obj, DependencyType::Target)]
++}
++
+ fn cp_rustc_component_to_ci_sysroot(builder: &Builder<'_>, sysroot: &Path, contents: Vec<String>) {
+     let ci_rustc_dir = builder.config.ci_rustc_dir();
+ 
 --- a/src/bootstrap/src/core/build_steps/llvm.rs
 +++ b/src/bootstrap/src/core/build_steps/llvm.rs
 @@ -683,7 +683,8 @@

@@ -51,6 +51,31 @@ Rules:
   fail with `ENOEXEC`: such a program is never run with the wrong system calls.
 - `readelf -n` shows the note (as owner `Kellos`).
 
+## Rust: the `x86_64-unknown-kellos` toolchain brands automatically
+
+Every executable linked for the `x86_64-unknown-kellos` Rust target carries the note,
+with nothing to add to the program or its build: the target ships `kellos-abi-note.o`
+(the note above, assembled by Rust's bootstrap from `library/rtstartup/kellos-abi-note.S`)
+in `lib/rustlib/x86_64-unknown-kellos/lib/`, and the target spec lists it among the
+pre-link objects of every executable kind (static or dynamic, PIE or not, with
+self-contained linking or through a C compiler driver). Shared libraries, `cdylib`s and
+proc macros do not get it: only the main executable decides a process's ABI.
+
+So Rust programs built with the native toolchain (on Kellos, or with it as a cross
+compiler on Linux) run as Kellos programs, and so do the toolchain's own `rustc`,
+`cargo`, `rustdoc` and `rustfmt`. Programs built for `x86_64-unknown-linux-musl` or
+`-gnu` stay Linux binaries. The change lives in
+[tools/kellos-toolchain/rust-1.95.0-kellos.patch](../tools/kellos-toolchain/rust-1.95.0-kellos.patch)
+(`compiler/rustc_target/src/spec/base/kellos.rs`, `src/bootstrap/.../compile.rs`).
+
+```
+$ readelf -n hello
+Displaying notes found in: .note.kellos.abi
+  Owner                Data size        Description
+  Kellos               0x00000004       NT_VERSION (version)
+   description data: 01 00 00 00
+```
+
 ## ABI versions
 
 - **1**: system call numbers, arguments and semantics are those of Linux x86_64.

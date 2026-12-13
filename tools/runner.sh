@@ -102,7 +102,7 @@ if $test_mode; then
       mem=${KELLOS_MEM:-3G}
       rust_img="$ROOT/target/test-rust.img"
       dist="${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}"
-      native=$(ls "$dist"/rustc-*-x86_64-unknown-kellos.tar.xz 2>/dev/null | head -1)
+      native=$(ls "$dist"/rustc-*-x86_64-unknown-kellos.tar.xz 2>/dev/null | head -1 || true)
       if [ -n "$native" ]; then installer="$ROOT/tools/install-kellos-toolchain.sh"; else installer="$ROOT/tools/install-rust.sh"; fi
       if [ ! -f "$rust_img" ] || [ "$installer" -nt "$rust_img" ] || { [ -n "$native" ] && [ "$native" -nt "$rust_img" ]; } \
          || [ "$(cat "$rust_img.installer" 2>/dev/null)" != "$installer" ]; then

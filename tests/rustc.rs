@@ -52,6 +52,19 @@ fn triple() -> &'static str {
     if toolchain() == Some(Toolchain::Native) { "x86_64-unknown-kellos" } else { "x86_64-unknown-linux-gnu" }
 }
 
+/// The ABI personality (/proc/<pid>/status `Abi:`, docs/abi.md) of programs the
+/// toolchain builds, and of the toolchain itself: the native one brands its executables
+/// as Kellos programs; the host's Linux toolchain makes (and is) Linux binaries.
+fn abi() -> &'static str {
+    if toolchain() == Some(Toolchain::Native) { "kellos" } else { "linux" }
+}
+
+/// Rust source of `fn abi_of(pid: &str) -> String`: the `Abi:` line of /proc/<pid>/status.
+const ABI_OF: &str = r#"fn abi_of(pid: &str) -> String {
+    let s = std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap();
+    s.lines().find_map(|l| l.strip_prefix("Abi:")).map(|a| a.trim().to_string()).unwrap_or_default()
+}"#;
+
 fn sh(script: &str) -> (i32, String) {
     let path = match toolchain() {
         Some(Toolchain::Native) => "/disk/rust/bin:/bin:/usr/bin",
@@ -85,17 +98,26 @@ fn rustc_version() {
 #[test_case]
 fn rustc_hello() {
     if !have_rust() { return; }
-    let (st, out) = sh(r#"mkdir -p /tmp/h && cd /tmp/h && cat > hello.rs <<'RS'
-fn main() {
+    let (st, out) = sh(&format!(r#"mkdir -p /tmp/h && cd /tmp/h && cat > hello.rs <<'RS'
+{}
+fn main() {{
     let v: Vec<u64> = (1..=10).map(|x| x * x).collect();
-    println!("hello from rustc on {}: {}", std::env::consts::OS, v.iter().sum::<u64>());
-}
+    println!("hello from rustc on {{}}: {{}}", std::env::consts::OS, v.iter().sum::<u64>());
+    println!("hello abi={{}}", abi_of("self"));
+}}
 RS
 rustc hello.rs && ./hello
+{}
 exit $?
-"#);
+"#, ABI_OF, if toolchain() == Some(Toolchain::Native) {
+        // Dynamically linked (musl's dynamic linker): branded too.
+        "rustc -C target-feature=-crt-static -o hello-dyn hello.rs && ./hello-dyn | sed s/hello/dyn/"
+    } else { "" }));
     let os = if toolchain() == Some(Toolchain::Native) { "kellos" } else { "linux" };
-    expect(&out, &[&format!("hello from rustc on {}: 385", os)]);
+    expect(&out, &[&format!("hello from rustc on {}: 385", os), &format!("hello abi={}", abi())]);
+    if toolchain() == Some(Toolchain::Native) {
+        expect(&out, &["dyn from rustc on kellos: 385", "dyn abi=kellos"]);
+    }
     assert_eq!(st, exited(0), "{}", out);
 }
 
@@ -134,7 +156,7 @@ exit $?
 #[test_case]
 fn rustc_cargo_project() {
     if !have_rust() { return; }
-    let (st, out) = sh(r#"set -e
+    let (st, out) = sh(&format!(r#"set -e
 rm -rf /tmp/ws && mkdir -p /tmp/ws/app/src /tmp/ws/mac/src && cd /tmp/ws
 cat > Cargo.toml <<'T'
 [workspace]
@@ -151,8 +173,12 @@ proc-macro = true
 T
 cat > mac/src/lib.rs <<'RS'
 use proc_macro::TokenStream;
+{abi_of}
 #[proc_macro]
-pub fn answer(_: TokenStream) -> TokenStream { "6 * 7".parse().unwrap() }
+pub fn answer(_: TokenStream) -> TokenStream {{ "6 * 7".parse().unwrap() }}
+/// The ABI of the process the macro runs in: rustc's.
+#[proc_macro]
+pub fn rustc_abi(_: TokenStream) -> TokenStream {{ format!("{{:?}}", abi_of("self")).parse().unwrap() }}
 RS
 cat > app/Cargo.toml <<'T'
 [package]
@@ -160,23 +186,39 @@ name = "app"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-mac = { path = "../mac" }
+mac = {{ path = "../mac" }}
 T
 cat > app/build.rs <<'RS'
-fn main() { println!("cargo:rustc-env=BUILT_BY=build-script-{}", std::env::var("TARGET").unwrap()); }
+{abi_of}
+fn main() {{
+    println!("cargo:rustc-env=BUILT_BY=build-script-{{}}", std::env::var("TARGET").unwrap());
+    // The build script's own ABI, and that of its parent, cargo.
+    println!("cargo:rustc-env=BUILD_ABI={{}}", abi_of("self"));
+    println!("cargo:rustc-env=CARGO_ABI={{}}", abi_of(&std::os::unix::process::parent_id().to_string()));
+}}
 RS
 cat > app/src/main.rs <<'RS'
-fn add(a: i32, b: i32) -> i32 { a + b }
-fn main() { println!("cargo app: answer={} {}", mac::answer!(), env!("BUILT_BY")); }
-#[test] fn adds() { assert_eq!(add(2, 2), 4); }
+{abi_of}
+fn add(a: i32, b: i32) -> i32 {{ a + b }}
+fn main() {{
+    println!("cargo app: answer={{}} {{}}", mac::answer!(), env!("BUILT_BY"));
+    println!("abis: app={{}} rustc={{}} build-script={{}} cargo={{}}", abi_of("self"), mac::rustc_abi!(), env!("BUILD_ABI"), env!("CARGO_ABI"));
+}}
+#[test] fn adds() {{ assert_eq!(add(2, 2), 4); }}
 RS
 cargo build --offline 2>&1
 cargo run --offline -q 2>&1
 cargo test --offline -q 2>&1
 echo cargo-done
 exit 0
-"#);
-    expect(&out, &[&format!("cargo app: answer=42 build-script-{}", triple()), "test result: ok. 1 passed", "cargo-done"]);
+"#, abi_of = ABI_OF));
+    let a = abi();
+    expect(&out, &[
+        &format!("cargo app: answer=42 build-script-{}", triple()),
+        &format!("abis: app={a} rustc={a} build-script={a} cargo={a}"),
+        "test result: ok. 1 passed",
+        "cargo-done",
+    ]);
     assert_eq!(st, exited(0), "{}", out);
 }
 
