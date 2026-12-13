@@ -39,6 +39,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 - Linux x86_64 syscall ABI (see [SYSCALLS.md](SYSCALLS.md)) ✅
 - Kellos native ABI personality (ELF-branded binaries, see [docs/abi.md](docs/abi.md)) ✅
+- Kellos libc (musl-based, branded crt, /lib/ld-kellos-x86_64.so.1) ✅
 - fork / vfork / execve / wait4 / exit ✅
 - POSIX signals with handlers ✅
 - Job control (Ctrl+Z, `fg`, `bg`) ✅
@@ -169,7 +170,7 @@ automatically; no `bootimage` needed.
 tools/build-busybox.sh      # BusyBox (static musl), embedded in the kernel
 tools/build-bash.sh         # GNU bash, embedded in the kernel
 tools/build-python.sh       # CPython + zlib, ncurses, SQLite
-tools/build-dynamic.sh      # musl libc.so (dynamic linker) + test libraries/programs, embedded
+tools/build-dynamic.sh      # musl + Kellos libc.so (dynamic linkers) + test libraries/programs, embedded
 tools/install-glibc.sh [img] [/usr/bin/prog...]   # host glibc (+ those programs) on disk.img
 tools/install-python.sh     # put Python on disk.img
 tools/build-kellos-toolchain.sh DIR   # native rustc/cargo for x86_64-unknown-kellos (~60 GB, hours)

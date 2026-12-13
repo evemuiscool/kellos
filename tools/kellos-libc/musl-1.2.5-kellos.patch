@@ -1,0 +1,337 @@
+diff --git a/Makefile b/Makefile
+index e8cc443..85b126b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -66,14 +66,16 @@ EMPTY_LIBS = $(EMPTY_LIB_NAMES:%=lib/lib%.a)
+ CRT_LIBS = $(addprefix lib/,$(notdir $(CRT_OBJS)))
+ STATIC_LIBS = lib/libc.a
+ SHARED_LIBS = lib/libc.so
+-TOOL_LIBS = lib/musl-gcc.specs
++# Kellos: the gcc wrapper is kellos-gcc (with kellos-gcc.specs), not musl-gcc.
++TOOL_LIBS = lib/kellos-gcc.specs
+ ALL_LIBS = $(CRT_LIBS) $(STATIC_LIBS) $(SHARED_LIBS) $(EMPTY_LIBS) $(TOOL_LIBS)
+-ALL_TOOLS = obj/musl-gcc
++ALL_TOOLS = obj/kellos-gcc
+ 
+ WRAPCC_GCC = gcc
+ WRAPCC_CLANG = clang
+ 
+-LDSO_PATHNAME = $(syslibdir)/ld-musl-$(ARCH)$(SUBARCH).so.1
++# Kellos: the Kellos libc's dynamic linker, beside (not instead of) musl's.
++LDSO_PATHNAME = $(syslibdir)/ld-kellos-$(ARCH)$(SUBARCH).so.1
+ 
+ -include config.mak
+ -include $(srcdir)/arch/$(ARCH)/arch.mak
+@@ -143,7 +145,8 @@ endif
+ obj/%.o: $(srcdir)/%.s
+ 	$(AS_CMD)
+ 
+-obj/%.o: $(srcdir)/%.S
++# Kellos: .S files may include the generated <bits/syscall.h>.
++obj/%.o: $(srcdir)/%.S $(GENH)
+ 	$(CC_CMD)
+ 
+ obj/%.o: $(srcdir)/%.c $(GENH) $(IMPH)
+@@ -152,7 +155,7 @@ obj/%.o: $(srcdir)/%.c $(GENH) $(IMPH)
+ obj/%.lo: $(srcdir)/%.s
+ 	$(AS_CMD)
+ 
+-obj/%.lo: $(srcdir)/%.S
++obj/%.lo: $(srcdir)/%.S $(GENH)
+ 	$(CC_CMD)
+ 
+ obj/%.lo: $(srcdir)/%.c $(GENH) $(IMPH)
+@@ -177,11 +180,11 @@ lib/%.o: obj/crt/$(ARCH)/%.o
+ lib/%.o: obj/crt/%.o
+ 	cp $< $@
+ 
+-lib/musl-gcc.specs: $(srcdir)/tools/musl-gcc.specs.sh config.mak
++lib/kellos-gcc.specs: $(srcdir)/tools/musl-gcc.specs.sh config.mak
+ 	sh $< "$(includedir)" "$(libdir)" "$(LDSO_PATHNAME)" > $@
+ 
+-obj/musl-gcc: config.mak
+-	printf '#!/bin/sh\nexec "$${REALGCC:-$(WRAPCC_GCC)}" "$$@" -specs "%s/musl-gcc.specs"\n' "$(libdir)" > $@
++obj/kellos-gcc: config.mak
++	printf '#!/bin/sh\nexec "$${REALGCC:-$(WRAPCC_GCC)}" "$$@" -specs "%s/kellos-gcc.specs"\n' "$(libdir)" > $@
+ 	chmod +x $@
+ 
+ obj/%-clang: $(srcdir)/tools/%-clang.in config.mak
+diff --git a/arch/x86_64/syscall_arch.h b/arch/x86_64/syscall_arch.h
+index 92d5c17..24424e6 100644
+--- a/arch/x86_64/syscall_arch.h
++++ b/arch/x86_64/syscall_arch.h
+@@ -1,3 +1,19 @@
++/* Kellos libc system call layer.
++ *
++ * Kellos system calls are made as on Linux x86_64 (the syscall instruction, number
++ * in rax, arguments in rdi, rsi, rdx, r10, r8, r9, result or -errno in rax), with
++ * the Kellos ABI's numbers: <bits/syscall.h> (__NR_* and SYS_*) is generated from
++ * the Kellos kernel's syscall table (src/abi/kellos.tbl in the Kellos tree, by
++ * tools/kellos-libc/gen-syscalls.py), and every system call this library makes,
++ * C or assembly, takes its number from it. In Kellos ABI version 1 the numbers are
++ * Linux's; a later ABI version that renumbers or adds calls changes the table, and
++ * this library follows by being rebuilt. Programs using it must run with the Kellos
++ * personality, which is why its start files carry the Kellos ABI note
++ * (src/internal/kellos_abi.h). */
++#ifndef __KELLOS_SYSCALL_ABI
++#error "<bits/syscall.h> is not the Kellos one: generate arch/x86_64/bits/syscall.h.in with tools/kellos-libc/gen-syscalls.py"
++#endif
++
+ #define __SYSCALL_LL_E(x) (x)
+ #define __SYSCALL_LL_O(x) (x)
+ 
+diff --git a/configure b/configure
+index bc9fbe4..0794105 100755
+--- a/configure
++++ b/configure
+@@ -302,8 +302,8 @@ fi
+ fi
+ 
+ if test "$gcc_wrapper" = yes ; then
+-tools="$tools obj/musl-gcc"
+-tool_libs="$tool_libs lib/musl-gcc.specs"
++tools="$tools obj/kellos-gcc"
++tool_libs="$tool_libs lib/kellos-gcc.specs"
+ fi
+ if test "$clang_wrapper" = yes ; then
+ tools="$tools obj/musl-clang obj/ld.musl-clang"
+diff --git a/crt/crt1.c b/crt/crt1.c
+index 8fe8ab5..696103c 100644
+--- a/crt/crt1.c
++++ b/crt/crt1.c
+@@ -1,5 +1,6 @@
+ #include <features.h>
+ #include "libc.h"
++#include "kellos_abi.h"	/* Kellos: brand the program (also Scrt1.o) */
+ 
+ #define START "_start"
+ 
+diff --git a/crt/rcrt1.c b/crt/rcrt1.c
+index 901dff6..deec7cb 100644
+--- a/crt/rcrt1.c
++++ b/crt/rcrt1.c
+@@ -1,6 +1,7 @@
+ #define START "_start"
+ #define _dlstart_c _start_c
+ #include "../ldso/dlstart.c"
++#include "kellos_abi.h"	/* Kellos: brand the program */
+ 
+ int main();
+ weak void _init();
+diff --git a/ldso/dynlink.c b/ldso/dynlink.c
+index 324aa85..0108a18 100644
+--- a/ldso/dynlink.c
++++ b/ldso/dynlink.c
+@@ -21,6 +21,7 @@
+ #include <sys/membarrier.h>
+ #include "pthread_impl.h"
+ #include "fork_impl.h"
++#include "kellos_abi.h"	/* Kellos: libc.so is the dynamic linker, a program too */
+ #include "dynlink.h"
+ 
+ static size_t ldso_page_size;
+@@ -1140,9 +1141,9 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
+ 					prefix_len = 0;
+ 				}
+ 				char etc_ldso_path[prefix_len + 1
+-					+ sizeof "/etc/ld-musl-" LDSO_ARCH ".path"];
++					+ sizeof "/etc/ld-kellos-" LDSO_ARCH ".path"];
+ 				snprintf(etc_ldso_path, sizeof etc_ldso_path,
+-					"%.*s/etc/ld-musl-" LDSO_ARCH ".path",
++					"%.*s/etc/ld-kellos-" LDSO_ARCH ".path",
+ 					(int)prefix_len, prefix);
+ 				fd = open(etc_ldso_path, O_RDONLY|O_CLOEXEC);
+ 				if (fd>=0) {
+@@ -1890,7 +1891,7 @@ void __dls3(size_t *sp, size_t *auxv)
+ 		}
+ 		argv[-1] = (void *)(argc - (argv-argv_orig));
+ 		if (!argv[0]) {
+-			dprintf(2, "musl libc (" LDSO_ARCH ")\n"
++			dprintf(2, "Kellos libc, based on musl (" LDSO_ARCH ")\n"
+ 				"Version %s\n"
+ 				"Dynamic Program Loader\n"
+ 				"Usage: %s [options] [--] pathname%s\n",
+diff --git a/src/internal/kellos_abi.h b/src/internal/kellos_abi.h
+new file mode 100644
+index 0000000..e9fe7c4
+--- /dev/null
++++ b/src/internal/kellos_abi.h
+@@ -0,0 +1,34 @@
++/* Kellos libc: the Kellos ABI note (see docs/abi.md in the Kellos tree).
++ *
++ * The Kellos kernel gives a process the native Kellos system call personality when
++ * its main executable carries this ELF note in a PT_NOTE segment; programs without
++ * it run as Linux programs. This C library makes Kellos system calls, so everything
++ * that can be the main executable of a process using it carries the note: the start
++ * files (crt1.o, Scrt1.o, rcrt1.o: every program linked against this libc), and
++ * libc.so itself, which is the dynamic linker and can be run as a command.
++ *
++ *   Elf64_Nhdr { n_namesz = 7, n_descsz = 4, n_type = NT_KELLOS_ABI (1) }
++ *   name "Kellos\0" (padded to 8), desc: u32 ABI version
++ *
++ * The section is SHF_ALLOC + SHT_NOTE (so the linker puts it in a PT_NOTE segment),
++ * SHF_GNU_RETAIN (so --gc-sections keeps it although nothing refers to it; needs
++ * binutils >= 2.36 or lld >= 13), and in a COMDAT group named kellos.abi.note: when
++ * other objects that carry the same group are linked into a program too (the Rust
++ * toolchain's kellos-abi-note.o), the linker keeps a single note. */
++#ifndef KELLOS_ABI_H
++#define KELLOS_ABI_H
++
++#define KELLOS_ABI_VERSION 1
++
++__asm__(
++	".pushsection .note.kellos.abi,\"aGR\",@note,kellos.abi.note,comdat\n"
++	".balign 4\n"
++	".long 7\n"		/* n_namesz: "Kellos\0" */
++	".long 4\n"		/* n_descsz */
++	".long 1\n"		/* n_type: NT_KELLOS_ABI */
++	".asciz \"Kellos\"\n"
++	".balign 4\n"
++	".long 1\n"		/* desc: KELLOS_ABI_VERSION */
++	".popsection\n");
++
++#endif
+diff --git a/src/process/x86_64/vfork.S b/src/process/x86_64/vfork.S
+new file mode 100644
+index 0000000..b6b63fd
+--- /dev/null
++++ b/src/process/x86_64/vfork.S
+@@ -0,0 +1,13 @@
++/* Kellos: system call numbers from <bits/syscall.h> (generated from the Kellos
++ * syscall table), not hard-coded Linux ones. */
++#include <bits/syscall.h>
++.global vfork
++.type vfork,@function
++vfork:
++	pop %rdx
++	mov $__NR_vfork,%eax
++	syscall
++	push %rdx
++	mov %rax,%rdi
++	.hidden __syscall_ret
++	jmp __syscall_ret
+diff --git a/src/process/x86_64/vfork.s b/src/process/x86_64/vfork.s
+deleted file mode 100644
+index 9114439..0000000
+--- a/src/process/x86_64/vfork.s
++++ /dev/null
+@@ -1,10 +0,0 @@
+-.global vfork
+-.type vfork,@function
+-vfork:
+-	pop %rdx
+-	mov $58,%eax
+-	syscall
+-	push %rdx
+-	mov %rax,%rdi
+-	.hidden __syscall_ret
+-	jmp __syscall_ret
+diff --git a/src/signal/x86_64/restore.S b/src/signal/x86_64/restore.S
+new file mode 100644
+index 0000000..c26cf38
+--- /dev/null
++++ b/src/signal/x86_64/restore.S
+@@ -0,0 +1,11 @@
++/* Kellos: system call numbers from <bits/syscall.h> (generated from the Kellos
++ * syscall table), not hard-coded Linux ones. */
++#include <bits/syscall.h>
++	nop
++.global __restore_rt
++.hidden __restore_rt
++.type __restore_rt,@function
++__restore_rt:
++	mov $__NR_rt_sigreturn, %rax
++	syscall
++.size __restore_rt,.-__restore_rt
+diff --git a/src/signal/x86_64/restore.s b/src/signal/x86_64/restore.s
+deleted file mode 100644
+index 27d6cf3..0000000
+--- a/src/signal/x86_64/restore.s
++++ /dev/null
+@@ -1,8 +0,0 @@
+-	nop
+-.global __restore_rt
+-.hidden __restore_rt
+-.type __restore_rt,@function
+-__restore_rt:
+-	mov $15, %rax
+-	syscall
+-.size __restore_rt,.-__restore_rt
+diff --git a/src/thread/x86_64/__set_thread_area.s b/src/thread/x86_64/__set_thread_area.S
+similarity index 62%
+rename from src/thread/x86_64/__set_thread_area.s
+rename to src/thread/x86_64/__set_thread_area.S
+index 7347ff4..a7ffc54 100644
+--- a/src/thread/x86_64/__set_thread_area.s
++++ b/src/thread/x86_64/__set_thread_area.S
+@@ -1,4 +1,7 @@
+ /* Copyright 2011-2012 Nicholas J. Kain, licensed under standard MIT license */
++/* Kellos: system call numbers from <bits/syscall.h> (generated from the Kellos
++ * syscall table), not hard-coded Linux ones. */
++#include <bits/syscall.h>
+ .text
+ .global __set_thread_area
+ .hidden __set_thread_area
+@@ -6,6 +9,6 @@
+ __set_thread_area:
+ 	mov %rdi,%rsi           /* shift for syscall */
+ 	movl $0x1002,%edi       /* SET_FS register */
+-	movl $158,%eax          /* set fs segment to */
++	movl $__NR_arch_prctl,%eax /* set fs segment to */
+ 	syscall                 /* arch_prctl(SET_FS, arg)*/
+ 	ret
+diff --git a/src/thread/x86_64/__unmapself.s b/src/thread/x86_64/__unmapself.S
+similarity index 58%
+rename from src/thread/x86_64/__unmapself.s
+rename to src/thread/x86_64/__unmapself.S
+index e2689e6..f7290a0 100644
+--- a/src/thread/x86_64/__unmapself.s
++++ b/src/thread/x86_64/__unmapself.S
+@@ -1,10 +1,13 @@
+ /* Copyright 2011-2012 Nicholas J. Kain, licensed under standard MIT license */
++/* Kellos: system call numbers from <bits/syscall.h> (generated from the Kellos
++ * syscall table), not hard-coded Linux ones. */
++#include <bits/syscall.h>
+ .text
+ .global __unmapself
+ .type   __unmapself,@function
+ __unmapself:
+-	movl $11,%eax   /* SYS_munmap */
++	movl $__NR_munmap,%eax
+ 	syscall         /* munmap(arg2,arg3) */
+ 	xor %rdi,%rdi   /* exit() args: always return success */
+-	movl $60,%eax   /* SYS_exit */
++	movl $__NR_exit,%eax
+ 	syscall         /* exit(0) */
+diff --git a/src/thread/x86_64/clone.s b/src/thread/x86_64/clone.S
+similarity index 61%
+rename from src/thread/x86_64/clone.s
+rename to src/thread/x86_64/clone.S
+index 6e47bc0..b303990 100644
+--- a/src/thread/x86_64/clone.s
++++ b/src/thread/x86_64/clone.S
+@@ -1,10 +1,12 @@
++/* Kellos: system call numbers from <bits/syscall.h> (generated from the Kellos
++ * syscall table), not hard-coded Linux ones. */
++#include <bits/syscall.h>
+ .text
+ .global __clone
+ .hidden __clone
+ .type   __clone,@function
+ __clone:
+-	xor %eax,%eax
+-	mov $56,%al
++	mov $__NR_clone,%eax
+ 	mov %rdi,%r11
+ 	mov %rdx,%rdi
+ 	mov %r8,%rdx
+@@ -21,8 +23,7 @@ __clone:
+ 	pop %rdi
+ 	call *%r9
+ 	mov %eax,%edi
+-	xor %eax,%eax
+-	mov $60,%al
++	mov $__NR_exit,%eax
+ 	syscall
+ 	hlt
+ 1:	ret

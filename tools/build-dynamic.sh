@@ -8,6 +8,10 @@
 #     usr/bin/dynhello, dltest  PIE programs using the above
 #     usr/bin/threadtest        POSIX threads test (user/threads/threadtest.c)
 #     usr/bin/dynabi, kdynabi   ABI personality test, unbranded and Kellos-branded
+#     lib/ld-kellos-x86_64.so.1 the Kellos libc's libc.so (tools/build-kellos-libc.sh):
+#                               dynamic linker + C library of Kellos-native C programs
+#     usr/lib/kplugin.so        test library built against it, loaded by kclibtest
+#     usr/bin/kclibtest, kclibtest-static   user/kellos/kclibtest.c built with kellos-gcc
 # Downloads musl into third_party/ on first run (shared with tools/build-busybox.sh).
 set -euo pipefail
 MUSL=musl-1.2.5
@@ -44,5 +48,17 @@ d=$root/user/dyn
 # the ABI note into the main executable only.
 "${cc[@]}" -fPIE -pie "$d/dynabi.c" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/dynabi"
 "${cc[@]}" -fPIE -pie "$d/dynabi.c" "$root/user/kellos/note.S" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/kdynabi"
+
+# The Kellos C library (musl fork) and programs built against it: Kellos-native without
+# anything added, since its start files carry the Kellos ABI note. ld-musl stays: Linux
+# musl programs (BusyBox, bash, the ones above) still use it.
+bash "$root/tools/build-kellos-libc.sh"
+kl=$tp/kellos-libc
+cp "$kl/lib/libc.so" "$out/lib/ld-kellos-x86_64.so.1"
+strip --strip-unneeded "$out/lib/ld-kellos-x86_64.so.1"
+kcc=("$kl/bin/kellos-gcc" -O2 -Wall -Wextra -g0)
+"${kcc[@]}" -fPIC -shared "$root/user/kellos/kplugin.c" -o "$out/usr/lib/kplugin.so"
+"${kcc[@]}" -fPIE -pie -pthread "$root/user/kellos/kclibtest.c" -o "$out/usr/bin/kclibtest"
+"${kcc[@]}" -static -pthread -DKCLIB_STATIC "$root/user/kellos/kclibtest.c" -o "$out/usr/bin/kclibtest-static"
 strip "$out"/usr/bin/* "$out"/usr/lib/*
 find "$out" -type f | sort | sed "s|$out||"

@@ -76,6 +76,55 @@ Displaying notes found in: .note.kellos.abi
    description data: 01 00 00 00
 ```
 
+## The syscall table: `src/abi/kellos.tbl`
+
+Kellos system call numbers are defined in one place, [src/abi/kellos.tbl](../src/abi/kellos.tbl),
+one line per call: `<kellos number> <name> <handler>`, where `<handler>` is the Linux
+number of the kernel handler that implements it. Both sides are generated from it:
+
+- the kernel's Kellos dispatch table (`abi::kellos::TABLE`, by `build.rs`); numbers not
+  in the file are `ENOSYS` for Kellos processes;
+- the Kellos C library's `<bits/syscall.h>` (`__NR_*`, `SYS_*`), by
+  [tools/kellos-libc/gen-syscalls.py](../tools/kellos-libc/gen-syscalls.py), which also
+  checks that every call musl knows is in the table.
+
+## The Kellos C library
+
+Kellos-native C programs use the Kellos libc: musl 1.2.5 plus
+[tools/kellos-libc/musl-1.2.5-kellos.patch](../tools/kellos-libc/musl-1.2.5-kellos.patch),
+built by [tools/build-kellos-libc.sh](../tools/build-kellos-libc.sh) (into
+`third_party/kellos-libc`; `tools/build-dynamic.sh` runs it and puts its `libc.so` in the
+kernel image as `/lib/ld-kellos-x86_64.so.1`). Its differences from musl:
+
+| What | Kellos libc | musl |
+|------|-------------|------|
+| Start files `crt1.o`, `Scrt1.o`, `rcrt1.o` | carry the Kellos ABI note | no note |
+| `libc.so` (the dynamic linker) | carries the note too (it is a program when run as a command) | no note |
+| System call numbers | from `src/abi/kellos.tbl`, in C and in the assembly that had literal numbers (`clone`, `vfork`, `__restore_rt`, `__unmapself`, `__set_thread_area`) | Linux's |
+| Dynamic linker | `/lib/ld-kellos-x86_64.so.1` | `/lib/ld-musl-x86_64.so.1` |
+| Library path file | `/etc/ld-kellos-x86_64.path` | `/etc/ld-musl-x86_64.path` |
+| gcc wrapper | `kellos-gcc` | `musl-gcc` |
+
+So a program linked against it is a Kellos program with nothing added to it:
+
+```
+$ third_party/kellos-libc/bin/kellos-gcc -o hello hello.c
+$ readelf -n hello | grep -A1 Kellos
+  Kellos               0x00000004	NT_VERSION (version)	   description data: 01 00 00 00
+$ readelf -l hello | grep interpreter
+      [Requesting program interpreter: /lib/ld-kellos-x86_64.so.1]
+```
+
+The library makes Kellos system calls, so it is meant to run only in Kellos processes;
+the note in its start files and in `libc.so` sees to that. musl's own dynamic linker
+stays, and the programs that use it (BusyBox, bash, any Linux musl program) and glibc
+programs are Linux programs as before.
+
+The note in the start files is in a COMDAT group (`kellos.abi.note`) and has
+`SHF_GNU_RETAIN`: `--gc-sections` keeps it, and other objects carrying the same group
+(the Rust toolchain's `kellos-abi-note.o`) do not add a second copy. A duplicate note
+would be harmless anyway: the kernel uses the first Kellos note it finds.
+
 ## ABI versions
 
 - **1**: system call numbers, arguments and semantics are those of Linux x86_64.
