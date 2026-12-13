@@ -17,11 +17,11 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 | 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
-| 62 | kill | pid >0, 0, -1, -pgid |
+| 62 | kill | pid >0, 0, -1, -pgid; `EPERM` unless root or the sender's real/effective uid matches the target's real/saved uid (Linux's rule; `kill(-1)` skips such targets and returns 0) |
 | 13 | rt_sigaction | handlers run on a Linux `rt_sigframe`; `SA_RESTORER` required (libc sets it) |
-| 14 | rt_sigprocmask | stub → 0 |
+| 14 | rt_sigprocmask | per-thread mask; `SIG_BLOCK`/`UNBLOCK`/`SETMASK`; SIGKILL/SIGSTOP can't be blocked |
 | 39, 186, 218 | getpid, gettid, set_tid_address | getpid = thread group id, gettid = thread id. At thread exit the `set_tid_address` word is zeroed and futex-woken (pthread_join) |
-| 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; no PI futexes (`-ENOSYS`) |
+| 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; PI futexes (`LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI`, `UNLOCK_PI`): the ownership protocol, no priority boosting |
 | 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
 | 203 | sched_setaffinity | accepted, not enforced |
 | 187 | readahead | a hint: accepted (pages are read when used) |
@@ -212,8 +212,11 @@ browse with `debugfs -R 'ls -l /' disk.img`.
 - **I/O multiplexing**: `poll`, `ppoll`, `select`, `pselect6` over ttys, pipes, eventfds, sockets, files.
 - **Also**: `sendmsg`, `recvmsg`, `sysinfo`, `umask`, `getrlimit`/`prlimit64`, `getrusage`, `times`, `gettimeofday`, `time`,
   `clock_nanosleep`, `clock_getres`, `sched_getaffinity`, `setsid`/`getsid`, `getgroups`,
-  `getresuid`/`getresgid`. `setuid` and friends succeed without effect: everything runs
-  as root. `execve` runs `#!` scripts.
+  `getresuid`/`getresgid`. Credentials (src/cred.rs): `setuid`, `setgid`, `setreuid`,
+  `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups` with Linux's
+  rules (euid 0 may set anything, others only swap between real/effective/saved), kept
+  across fork and execve; they are checked by `kill`, not yet by file access. `capget`/`capset`
+  (per process, kept across fork; bits can be dropped, not gained), `personality`. `execve` runs `#!` scripts.
 
 ## BusyBox
 

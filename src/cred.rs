@@ -3,8 +3,8 @@
 //! a privileged process, euid 0, may set anything; others only swap between their real,
 //! effective and saved ids). Inherited by fork and kept across execve.
 //!
-//! Identity only: file permissions, kill() and the rest are not checked against these
-//! (everything may do everything, as before). It exists so programs that drop
+//! kill() checks them (`may_signal`); file permissions are not checked against them
+//! yet (every process may access every file). It exists so programs that drop
 //! privileges (Trinity's children, daemons, `su`) see the ids they set.
 
 use crate::process;

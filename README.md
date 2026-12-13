@@ -53,12 +53,16 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Anonymous mmap, private and shared ✅
 - File-backed mmap, private and shared ✅
 - mprotect, mremap, madvise, mincore, msync, mlock ✅
-- Users and permissions (everyone is root) ❌
+- Users, groups, set*id credentials ✅
+- Capabilities (capget/capset), personality ✅
+- kill() permission checks ✅
+- File permission checks (everyone may access everything) ❌
 
 ## Filesystems
 
 - In-memory root filesystem (tmpfs) ✅
 - `/proc` ✅
+- `/proc/sys` (incl. `vm/drop_caches`) ✅
 - `/dev` ✅
 - ext2 read/write ✅
 - ext3 / ext4 read-only (journal replayed in memory) ✅
