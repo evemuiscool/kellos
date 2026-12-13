@@ -147,8 +147,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Python `sqlite3`, `curses`, `zlib`, `threading` ✅
 - Python `ctypes`, `ssl` ❌
 - pip ❌
-- Native Rust toolchain: rustc, cargo (proc macros, build scripts), linking via gcc/ld ✅
-- C compiler (gcc) ✅
+- Rust toolchain (host's rustc + cargo, proc macros, build scripts; gcc/ld) ✅
+- Native Rust toolchain (`x86_64-unknown-rustos` target, rustc built for rust-os) ❌
 - Persistent bash history ✅
 - GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
@@ -170,7 +170,9 @@ tools/build-python.sh       # CPython + zlib, ncurses, SQLite
 tools/build-dynamic.sh      # musl libc.so (dynamic linker) + test libraries/programs, embedded
 tools/install-glibc.sh [img] [/usr/bin/prog...]   # host glibc (+ those programs) on disk.img
 tools/install-python.sh     # put Python on disk.img
-tools/install-rust.sh [img] # host rustup stable toolchain + gcc/ld on disk.img (~650 MB)
+tools/build-rustos-toolchain.sh DIR   # native rustc/cargo for x86_64-unknown-rustos (~60 GB, hours)
+tools/install-rustos-toolchain.sh [img]   # put it on disk.img (/disk/rust)
+tools/install-rust.sh [img] # host's rustup toolchain + gcc/ld on disk.img instead (~650 MB)
 tools/install-firefox.sh [img]   # host Firefox ESR + GTK files on disk.img (rebuilds it, ~1.1 GB)
 tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
