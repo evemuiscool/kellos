@@ -1,16 +1,16 @@
-# Rust's bootstrap configuration for the x86_64-unknown-rustos toolchain
-# (tools/build-rustos-toolchain.sh fills in @WORK@ and @JOBS@).
+# Rust's bootstrap configuration for the x86_64-unknown-kellos toolchain
+# (tools/build-kellos-toolchain.sh fills in @WORK@ and @JOBS@).
 #
 # Builds on Linux (x86_64-unknown-linux-gnu) a rustc, cargo and rust-lld that run on
-# rust-os and compile for it. LLVM (with rust-os in its Triple) is built twice: for the
+# Kellos and compile for it. LLVM (with Kellos in its Triple) is built twice: for the
 # build machine (stage 1 compiler) and, cross-compiled with the musl GCC from
-# musl-cross-make, for rust-os.
+# musl-cross-make, for Kellos.
 change-id = "ignore"
 
 [build]
 build = "x86_64-unknown-linux-gnu"
-host = ["x86_64-unknown-rustos"]
-target = ["x86_64-unknown-rustos"]
+host = ["x86_64-unknown-kellos"]
+target = ["x86_64-unknown-kellos"]
 extended = true
 tools = ["cargo", "rustdoc", "rustfmt", "src"]
 vendor = true
@@ -49,7 +49,7 @@ compression-profile = "fast"
 cc = "gcc"
 cxx = "g++"
 
-[target.x86_64-unknown-rustos]
+[target.x86_64-unknown-kellos]
 cc = "@WORK@/cross/bin/x86_64-linux-musl-gcc"
 cxx = "@WORK@/cross/bin/x86_64-linux-musl-g++"
 ar = "@WORK@/cross/bin/x86_64-linux-musl-ar"

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Install the HOST's Linux Rust toolchain onto an ext2 image (default disk.img): a
-# fallback for the native rust-os toolchain (tools/build-rustos-toolchain.sh, then
-# tools/install-rustos-toolchain.sh). It copies rustup's toolchain (rustc, cargo,
+# fallback for the native Kellos toolchain (tools/build-kellos-toolchain.sh, then
+# tools/install-kellos-toolchain.sh). It copies rustup's toolchain (rustc, cargo,
 # rustdoc, rustfmt, the x86_64-unknown-linux-gnu std, rust-lld) and, because that rustc
 # links through `cc`, the host's GCC driver, binutils (ld, as) and glibc's development
 # files. These are all glibc programs, so the image gets glibc too (tools/install-glibc.sh).
-# In rust-os:
+# In Kellos:
 #
 #   /disk/rust-host/bin/{rustc,cargo,rustdoc,rustfmt}   the toolchain
 #   /disk/usr/bin/{gcc,cc,ld,as}                    linker driver and binutils

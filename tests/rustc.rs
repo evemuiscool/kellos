@@ -1,13 +1,13 @@
-//! Rust on rust-os: rustc and cargo compiling, linking and running programs, all inside
-//! rust-os. The data disk is target/test-rust.img, which the runner builds and attaches
-//! instead of the usual test disk: the native toolchain (target x86_64-unknown-rustos,
-//! from tools/build-rustos-toolchain.sh + tools/install-rustos-toolchain.sh) at
+//! Rust on Kellos: rustc and cargo compiling, linking and running programs, all inside
+//! Kellos. The data disk is target/test-rust.img, which the runner builds and attaches
+//! instead of the usual test disk: the native toolchain (target x86_64-unknown-kellos,
+//! from tools/build-kellos-toolchain.sh + tools/install-kellos-toolchain.sh) at
 //! /disk/rust when it has been built, otherwise the host's Linux toolchain with gcc/ld
 //! (tools/install-rust.sh) at /disk/rust-host.
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
-#![test_runner(rust_os::test_runner)]
+#![test_runner(kellos::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 extern crate alloc;
@@ -16,24 +16,24 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use rust_os::process::{self, exited};
-use rust_os::{entry_point, ext2, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
+use kellos::process::{self, exited};
+use kellos::{entry_point, ext2, programs, serial_println, tty, vfs, BootInfo, BOOTLOADER_CONFIG};
 
 entry_point!(main, config = &BOOTLOADER_CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
-    rust_os::init();
-    rust_os::init_memory(boot_info);
+    kellos::init();
+    kellos::init_memory(boot_info);
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
     ext2::init().expect("test disk did not mount");
     process::init();
-    rust_os::task::keyboard::init();
+    kellos::task::keyboard::init();
     test_main();
-    rust_os::hlt_loop();
+    kellos::hlt_loop();
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! { rust_os::test_panic_handler(info) }
+fn panic(info: &PanicInfo) -> ! { kellos::test_panic_handler(info) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Toolchain { Native, Host }
@@ -42,14 +42,14 @@ fn toolchain() -> Option<Toolchain> {
     let has = |dir: &str| ext2::with(|fs| fs.walk(&[String::from(dir), String::from("bin"), String::from("rustc")]).map(|_| ())).is_ok();
     if has("rust") { return Some(Toolchain::Native); }
     if has("rust-host") { return Some(Toolchain::Host); }
-    serial_println!("(skipped: no toolchain on the disk; see tools/install-rustos-toolchain.sh or tools/install-rust.sh)");
+    serial_println!("(skipped: no toolchain on the disk; see tools/install-kellos-toolchain.sh or tools/install-rust.sh)");
     None
 }
 
 fn have_rust() -> bool { toolchain().is_some() }
 
 fn triple() -> &'static str {
-    if toolchain() == Some(Toolchain::Native) { "x86_64-unknown-rustos" } else { "x86_64-unknown-linux-gnu" }
+    if toolchain() == Some(Toolchain::Native) { "x86_64-unknown-kellos" } else { "x86_64-unknown-linux-gnu" }
 }
 
 fn sh(script: &str) -> (i32, String) {
@@ -94,7 +94,7 @@ RS
 rustc hello.rs && ./hello
 exit $?
 "#);
-    let os = if toolchain() == Some(Toolchain::Native) { "rustos" } else { "linux" };
+    let os = if toolchain() == Some(Toolchain::Native) { "kellos" } else { "linux" };
     expect(&out, &[&format!("hello from rustc on {}: 385", os)]);
     assert_eq!(st, exited(0), "{}", out);
 }

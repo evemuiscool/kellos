@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Give target_os = "rustos" everything target_os = "linux" gets, in a Rust source tree.
+"""Give target_os = "kellos" everything target_os = "linux" gets, in a Rust source tree.
 
     python3 rewrite-cfgs.py <rustc-src-dir>
 
-rust-os has the Linux system call ABI and musl, so std, the libc crate, and every crate
+Kellos has the Linux system call ABI and musl, so std, the libc crate, and every crate
 rustc and cargo depend on can use their Linux code for it. Rather than port each one by
 hand, every cfg predicate `target_os = "linux"` in .rs files and Cargo.toml becomes
-`any(target_os = "linux", target_os = "rustos")` (which also turns `not(target_os =
+`any(target_os = "linux", target_os = "kellos")` (which also turns `not(target_os =
 "linux")` into its exact counterpart), and build scripts that compare
 CARGO_CFG_TARGET_OS with "linux" are handled by rewrite_build_scripts below. Vendored
 crates get their .cargo-checksum.json updated, so cargo still verifies them.
@@ -22,7 +22,7 @@ DIRS = ["library", "compiler", "src/tools/cargo", "src/tools/rustc-perf", "src/b
         "src/tools/llvm-bitcode-linker", "src/tools/rustc-perf-wrapper"]
 
 LINUX = re.compile(r'(?<![\w"])target_os\s*=\s*"linux"')
-DONE = 'any(target_os = "linux", target_os = "rustos")'
+DONE = 'any(target_os = "linux", target_os = "kellos")'
 # Build scripts: `target_os == "linux"`, `os == "linux"` after reading CARGO_CFG_TARGET_OS.
 # These are fixed per file (see BUILD_SCRIPT_FIXES), since the shapes vary.
 
@@ -30,7 +30,7 @@ def rewrite(text):
     out, i = [], 0
     for m in LINUX.finditer(text):
         # Already rewritten (the "linux" half of our own any(...)).
-        if text[max(0, m.start() - 4):m.start()] == "any(" and text[m.end():m.end() + 25].startswith(', target_os = "rustos")'):
+        if text[max(0, m.start() - 4):m.start()] == "any(" and text[m.end():m.end() + 25].startswith(', target_os = "kellos")'):
             continue
         out.append(text[i:m.start()])
         out.append(DONE)
@@ -39,18 +39,18 @@ def rewrite(text):
     return "".join(out)
 
 # Build scripts read the target OS from CARGO_CFG_TARGET_OS and compare strings in all
-# sorts of ways; mapping "rustos" to "linux" where it is read covers them all.
+# sorts of ways; mapping "kellos" to "linux" where it is read covers them all.
 ENV_READS = [
-    (re.compile(r'((?:std::)?(?:env::)?var\(\s*"CARGO_CFG_TARGET_OS"\s*\))(?!\.map\(\|s\| if s == "rustos")'),
-     r'\1.map(|s| if s == "rustos" { String::from("linux") } else { s })'),
-    (re.compile(r'((?:std::)?env::var_os\(\s*"CARGO_CFG_TARGET_OS"\s*\))(?!\.map\(\|s\| if s == "rustos")'),
-     r'\1.map(|s| if s == "rustos" { std::ffi::OsString::from("linux") } else { s })'),
+    (re.compile(r'((?:std::)?(?:env::)?var\(\s*"CARGO_CFG_TARGET_OS"\s*\))(?!\.map\(\|s\| if s == "kellos")'),
+     r'\1.map(|s| if s == "kellos" { String::from("linux") } else { s })'),
+    (re.compile(r'((?:std::)?env::var_os\(\s*"CARGO_CFG_TARGET_OS"\s*\))(?!\.map\(\|s\| if s == "kellos")'),
+     r'\1.map(|s| if s == "kellos" { std::ffi::OsString::from("linux") } else { s })'),
     # cc: `let os = cargo_env("CARGO_CFG_TARGET_OS", ...)?;`  cmake: `let os = getenv_unwrap(...);`
     (re.compile(r'(let os = (?:cargo_env\("CARGO_CFG_TARGET_OS", ft\.map\(\|t\| t\.os\)\)\?|getenv_unwrap\("CARGO_CFG_TARGET_OS"\));)(?!\s*let os = if)'),
-     r'\1 let os = if &*os == "rustos" { "linux".into() } else { os };'),
+     r'\1 let os = if &*os == "kellos" { "linux".into() } else { os };'),
     # cargo's build-rs crate: `to_string(var_or_panic("CARGO_CFG_TARGET_OS"))`
     (re.compile(r'to_string\(var_or_panic\("CARGO_CFG_TARGET_OS"\)\)(?!\.replace)'),
-     r'to_string(var_or_panic("CARGO_CFG_TARGET_OS")).replace("rustos", "linux")'),
+     r'to_string(var_or_panic("CARGO_CFG_TARGET_OS")).replace("kellos", "linux")'),
 ]
 
 def rewrite_env(text):
@@ -59,14 +59,14 @@ def rewrite_env(text):
     return text
 
 # Crates that know targets by their full triple: (vendored crate name prefix, file, old, new).
-# Each `old` must be in every version of the crate; `new` must contain "rustos" (that is
+# Each `old` must be in every version of the crate; `new` must contain "kellos" (that is
 # how a re-run sees the fix is already in).
 TRIPLE_FIXES = [
     # OpenSSL (cargo's, built from source): configure as Linux, with musl's workarounds.
     ("openssl-src-", "src/lib.rs", '"x86_64-unknown-linux-musl" => "linux-x86_64",',
-     '"x86_64-unknown-linux-musl" => "linux-x86_64",\n            "x86_64-unknown-rustos" => "linux-x86_64",'),
+     '"x86_64-unknown-linux-musl" => "linux-x86_64",\n            "x86_64-unknown-kellos" => "linux-x86_64",'),
     ("openssl-src-", "src/lib.rs", 'if target.contains("musl") {',
-     'if target.contains("musl") || target.contains("rustos") {'),
+     'if target.contains("musl") || target.contains("kellos") {'),
 ]
 
 changed = {}

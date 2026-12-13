@@ -41,7 +41,7 @@
 # afterwards tools/wavcheck.py must find the test's tones in it), iommu* (QEMU's AMD
 # IOMMU, plus an NVMe disk, an xHCI controller with a hub, and HD Audio behind it),
 # rustc* (3 GiB of RAM and, instead of the test disk, target/test-rust.img with a Rust
-# toolchain: the native one from tools/install-rustos-toolchain.sh if it has been built,
+# toolchain: the native one from tools/install-kellos-toolchain.sh if it has been built,
 # else the host's from tools/install-rust.sh; made when missing, used as a snapshot).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -96,14 +96,14 @@ if $test_mode; then
       cp "$ROOT/target/test-fat-pristine.img" "$ROOT/target/test-fat.img" ;;
     rustc*)
       # A Rust toolchain disk instead of the test disk, and room for rustc
-      # (tests/rustc.rs): the native x86_64-unknown-rustos toolchain when it has been
-      # built (tools/build-rustos-toolchain.sh), else the host's (tools/install-rust.sh).
+      # (tests/rustc.rs): the native x86_64-unknown-kellos toolchain when it has been
+      # built (tools/build-kellos-toolchain.sh), else the host's (tools/install-rust.sh).
       # Rebuilt when the installer or the toolchain changes.
-      mem=${RUSTOS_MEM:-3G}
+      mem=${KELLOS_MEM:-3G}
       rust_img="$ROOT/target/test-rust.img"
-      dist="${RUSTOS_TOOLCHAIN_DIST:-/media/joel/Joel/rustos-toolchain/build/dist}"
-      native=$(ls "$dist"/rustc-*-x86_64-unknown-rustos.tar.xz 2>/dev/null | head -1)
-      if [ -n "$native" ]; then installer="$ROOT/tools/install-rustos-toolchain.sh"; else installer="$ROOT/tools/install-rust.sh"; fi
+      dist="${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}"
+      native=$(ls "$dist"/rustc-*-x86_64-unknown-kellos.tar.xz 2>/dev/null | head -1)
+      if [ -n "$native" ]; then installer="$ROOT/tools/install-kellos-toolchain.sh"; else installer="$ROOT/tools/install-rust.sh"; fi
       if [ ! -f "$rust_img" ] || [ "$installer" -nt "$rust_img" ] || { [ -n "$native" ] && [ "$native" -nt "$rust_img" ]; } \
          || [ "$(cat "$rust_img.installer" 2>/dev/null)" != "$installer" ]; then
         rm -f "$rust_img"

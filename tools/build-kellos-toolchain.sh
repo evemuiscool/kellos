@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# Build the native Rust toolchain for rust-os: rustc, cargo, rustfmt and rust-lld that
-# run ON rust-os and compile FOR it, target x86_64-unknown-rustos (target_os = "rustos",
-# musl ABI, linked by rust-lld with no C toolchain needed on rust-os).
+# Build the native Rust toolchain for Kellos: rustc, cargo, rustfmt and rust-lld that
+# run ON Kellos and compile FOR it, target x86_64-unknown-kellos (target_os = "kellos",
+# musl ABI, linked by rust-lld with no C toolchain needed on Kellos).
 #
-#   tools/build-rustos-toolchain.sh <work-dir> [jobs]      (needs ~60 GB in <work-dir>)
+#   tools/build-kellos-toolchain.sh <work-dir> [jobs]      (needs ~60 GB in <work-dir>)
 #
 # Steps (each skipped when already done, so it can be re-run after a failure):
 #   1. Rust 1.95.0 source tarball (checked against its published SHA-256)
-#   2. a musl GCC cross compiler (musl-cross-make): C/C++ compiler for LLVM on rust-os
+#   2. a musl GCC cross compiler (musl-cross-make): C/C++ compiler for LLVM on Kellos
 #   3. CMake (Kitware's release binary; LLVM needs it)
-#   4. tools/rustos-toolchain/rewrite-cfgs.py: target_os = "rustos" gets the Linux code
+#   4. tools/kellos-toolchain/rewrite-cfgs.py: target_os = "kellos" gets the Linux code
 #      in std, libc and every vendored crate
-#   5. tools/rustos-toolchain/rust-1.95.0-rustos.patch (on top of that; regenerate it with
-#      make-patch.sh): the x86_64-unknown-rustos target, `rustos` as an OS in LLVM's
+#   5. tools/kellos-toolchain/rust-1.95.0-kellos.patch (on top of that; regenerate it with
+#      make-patch.sh): the x86_64-unknown-kellos target, `kellos` as an OS in LLVM's
 #      Triple, std::env::consts::OS, bootstrap support
 #   6. x.py dist: LLVM + stage 1 rustc for this machine, then LLVM, rustc, cargo, rustfmt,
-#      rust-lld cross-compiled for rust-os, and std for rust-os
+#      rust-lld cross-compiled for Kellos, and std for Kellos
 #
-# The result is <work-dir>/build/dist/{rustc,rust-std,cargo,rustfmt}-*-x86_64-unknown-rustos.tar.xz;
-# tools/install-rustos-toolchain.sh puts them on a disk image.
+# The result is <work-dir>/build/dist/{rustc,rust-std,cargo,rustfmt}-*-x86_64-unknown-kellos.tar.xz;
+# tools/install-kellos-toolchain.sh puts them on a disk image.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=$(mkdir -p "$1" && cd "$1" && pwd)
@@ -38,7 +38,7 @@ if [ ! -d "$src" ]; then
     tar xf "rustc-$RUST_VER-src.tar.xz"
 fi
 
-# 2. musl cross compiler (x86_64-linux-musl-gcc/g++, musl 1.2.5 like rust-os's own)
+# 2. musl cross compiler (x86_64-linux-musl-gcc/g++, musl 1.2.5 like Kellos's own)
 if [ ! -x "$W/cross/bin/x86_64-linux-musl-g++" ]; then
     [ -d musl-cross-make ] || git clone -q https://github.com/richfelker/musl-cross-make.git
     cat > musl-cross-make/config.mak <<EOF
@@ -62,14 +62,14 @@ if [ ! -x "$W/cmake/bin/cmake" ]; then
 fi
 
 # 4 + 5. Patch the source (once)
-if [ ! -f "$src/.rustos-patched" ]; then
-    python3 -I "$here/rustos-toolchain/rewrite-cfgs.py" "$src"
-    patch -d "$src" -p1 --forward < "$here/rustos-toolchain/rust-$RUST_VER-rustos.patch"
-    touch "$src/.rustos-patched"
+if [ ! -f "$src/.kellos-patched" ]; then
+    python3 -I "$here/kellos-toolchain/rewrite-cfgs.py" "$src"
+    patch -d "$src" -p1 --forward < "$here/kellos-toolchain/rust-$RUST_VER-kellos.patch"
+    touch "$src/.kellos-patched"
 fi
-sed "s|@WORK@|$W|g; s|@JOBS@|$jobs|g" "$here/rustos-toolchain/bootstrap.toml.in" > "$src/bootstrap.toml"
+sed "s|@WORK@|$W|g; s|@JOBS@|$jobs|g" "$here/kellos-toolchain/bootstrap.toml.in" > "$src/bootstrap.toml"
 
 # 6. Build
 cd "$src"
 PATH=$W/cmake/bin:$PATH run python3 x.py dist rustc rust-std cargo rustfmt
-ls -la "$W"/build/dist/*rustos*
+ls -la "$W"/build/dist/*kellos*

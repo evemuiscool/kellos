@@ -22,13 +22,13 @@
                  // based on host and linker path, for example.
                  // (https://github.com/rust-lang/rust/pull/71769#issuecomment-626330237).
 -                LinkSelfContainedDefault::InferredForMusl => sess.crt_static(Some(crate_type)),
-+                // rust-os has no C compiler driver: when rustc runs the linker itself (its
++                // Kellos has no C compiler driver: when rustc runs the linker itself (its
 +                // default, rust-lld), nothing else would supply the startup objects or
 +                // libc, so dynamic linking (proc macros, `-crt-static`) is self-contained
 +                // too. Through a musl gcc (cross-linking from Linux) it stays as for musl.
 +                LinkSelfContainedDefault::InferredForMusl => {
 +                    sess.crt_static(Some(crate_type))
-+                        || (sess.target.os == Os::RustOs && !flavor.uses_cc())
++                        || (sess.target.os == Os::Kellos && !flavor.uses_cc())
 +                }
                  LinkSelfContainedDefault::InferredForMingw => {
                      sess.host == sess.target
@@ -39,7 +39,7 @@
      // defined, as the search path instead of appending the default search paths.
      if sess.target.abi == Abi::Fortanix
          || sess.target.os == Os::Linux
-+        || sess.target.os == Os::RustOs
++        || sess.target.os == Os::Kellos
          || sess.target.os == Os::Fuchsia
          || sess.target.is_like_aix
          || sess.target.is_like_darwin && !sess.sanitizers().is_empty()
@@ -49,26 +49,26 @@
  pub(crate) mod nto_qnx;
  pub(crate) mod openbsd;
  pub(crate) mod redox;
-+pub(crate) mod rustos;
++pub(crate) mod kellos;
  pub(crate) mod solaris;
  pub(crate) mod solid;
  pub(crate) mod teeos;
 --- /dev/null
-+++ b/compiler/rustc_target/src/spec/base/rustos.rs
++++ b/compiler/rustc_target/src/spec/base/kellos.rs
 @@ -0,0 +1,25 @@
 +use crate::spec::{Cc, LinkerFlavor, Lld, Os, TargetOptions, base};
 +
-+/// rust-os (<https://github.com/evemuiscool/rust-os>): an x86_64 kernel with the Linux
++/// Kellos: an x86_64 kernel written in Rust with the Linux
 +/// system call ABI and musl as its C library. Its own OS as far as Rust and LLVM are
-+/// concerned (`target_os = "rustos"`), with musl's userland ABI (`target_env = "musl"`).
++/// concerned (`target_os = "kellos"`), with musl's userland ABI (`target_env = "musl"`).
 +///
 +/// Programs link with rust-lld directly against the self-contained musl startup files
-+/// and `libc.a` that ship with the target, so rust-os needs no C toolchain: static
++/// and `libc.a` that ship with the target, so Kellos needs no C toolchain: static
 +/// position-independent executables by default, and `-C target-feature=-crt-static`
 +/// for programs using musl's dynamic linker, `/lib/ld-musl-x86_64.so.1`.
 +pub(crate) fn opts() -> TargetOptions {
 +    let mut opts = TargetOptions {
-+        os: Os::RustOs,
++        os: Os::Kellos,
 +        linker: Some("rust-lld".into()),
 +        linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +        ..base::linux_musl::opts()
@@ -87,7 +87,7 @@
      ("aarch64-unknown-managarm-mlibc", aarch64_unknown_managarm_mlibc),
      ("riscv64gc-unknown-managarm-mlibc", riscv64gc_unknown_managarm_mlibc),
  
-+    ("x86_64-unknown-rustos", x86_64_unknown_rustos),
++    ("x86_64-unknown-kellos", x86_64_unknown_kellos),
 +
      ("i386-apple-ios", i386_apple_ios),
      ("x86_64-apple-ios", x86_64_apple_ios),
@@ -96,17 +96,17 @@
          Psx = "psx",
          Qurt = "qurt",
          Redox = "redox",
-+        RustOs = "rustos",
++        Kellos = "kellos",
          Rtems = "rtems",
          Solaris = "solaris",
          SolidAsp3 = "solid_asp3",
 --- /dev/null
-+++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_rustos.rs
++++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_kellos.rs
 @@ -0,0 +1,28 @@
 +use crate::spec::{Arch, Cc, LinkerFlavor, Lld, StackProbeType, Target, TargetMetadata, base};
 +
 +pub(crate) fn target() -> Target {
-+    let mut base = base::rustos::opts();
++    let mut base = base::kellos::opts();
 +    base.cpu = "x86-64".into();
 +    base.plt_by_default = false;
 +    base.max_atomic_width = Some(64);
@@ -117,9 +117,9 @@
 +    base.crt_static_default = true;
 +
 +    Target {
-+        llvm_target: "x86_64-unknown-rustos-musl".into(),
++        llvm_target: "x86_64-unknown-kellos-musl".into(),
 +        metadata: TargetMetadata {
-+            description: Some("64-bit rust-os (musl)".into()),
++            description: Some("64-bit Kellos (musl)".into()),
 +            tier: Some(3),
 +            host_tools: Some(true),
 +            std: Some(true),
@@ -137,9 +137,9 @@
      pub const EXE_EXTENSION: &str = "";
  }
  
--#[cfg(any(target_os = "linux", target_os = "rustos"))]
-+// (Written so that rewrite-cfgs.py, which gives rustos the linux code, leaves it alone.)
-+#[cfg(all(any(target_os = "linux", target_os = "rustos"), not(target_os = "rustos")))]
+-#[cfg(any(target_os = "linux", target_os = "kellos"))]
++// (Written so that rewrite-cfgs.py, which gives kellos the linux code, leaves it alone.)
++#[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_os = "kellos")))]
  pub mod os {
      pub const FAMILY: &str = "unix";
      pub const OS: &str = "linux";
@@ -150,10 +150,10 @@
 +    pub const EXE_EXTENSION: &str = "";
 +}
 +
-+#[cfg(target_os = "rustos")]
++#[cfg(target_os = "kellos")]
 +pub mod os {
 +    pub const FAMILY: &str = "unix";
-+    pub const OS: &str = "rustos";
++    pub const OS: &str = "kellos";
 +    pub const DLL_PREFIX: &str = "lib";
 +    pub const DLL_SUFFIX: &str = ".so";
 +    pub const DLL_EXTENSION: &str = "so";
@@ -167,7 +167,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
      if target == "x86_64-fortanix-unknown-sgx"
          || builder.config.llvm_libunwind(target) == LlvmLibunwind::InTree
              && (target.contains("linux")
-+                || target.contains("rustos")
++                || target.contains("kellos")
                  || target.contains("fuchsia")
                  || target.contains("aix")
                  || target.contains("hexagon"))
@@ -175,9 +175,9 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
                      DependencyType::TargetSelfContained,
                  );
              }
-+            // rust-os links dynamically (proc macros) without a C toolchain, against musl's
++            // Kellos links dynamically (proc macros) without a C toolchain, against musl's
 +            // libc.so (which musl's dynamic linker recognises as itself).
-+            if target.contains("rustos") {
++            if target.contains("kellos") {
 +                copy_and_stamp(
 +                    builder,
 +                    &libdir_self_contained,
@@ -195,7 +195,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          // Help the libc crate compile by assisting it in finding various
          // sysroot native libraries.
 -        if target.contains("musl")
-+        if (target.contains("musl") || target.contains("rustos"))
++        if (target.contains("musl") || target.contains("kellos"))
              && let Some(p) = builder.musl_libdir(target)
          {
              let root = format!("native={}", p.to_str().unwrap());
@@ -206,8 +206,8 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          } else if target.contains("solaris") || target.contains("illumos") {
              cfg.define("CMAKE_SYSTEM_NAME", "SunOS");
 -        } else if target.contains("linux") {
-+        } else if target.contains("linux") || target.contains("rustos") {
-+            // rust-os runs Linux binaries (musl): LLVM builds for it as for Linux.
++        } else if target.contains("linux") || target.contains("kellos") {
++            // Kellos runs Linux binaries (musl): LLVM builds for it as for Linux.
              cfg.define("CMAKE_SYSTEM_NAME", "Linux");
          } else if target.contains("darwin") {
              // macOS
@@ -215,8 +215,8 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          } else {
              ldflags.push_all("-Wl,-Bsymbolic -static-libstdc++");
          }
-+        // rust-os has no libgcc_s.so.1 either: LLVM's tools (rust-lld) get libgcc too.
-+        if target.contains("rustos") {
++        // Kellos has no libgcc_s.so.1 either: LLVM's tools (rust-lld) get libgcc too.
++        if target.contains("kellos") {
 +            ldflags.push_all("-static-libgcc");
 +        }
      }
@@ -227,7 +227,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
              && helpers::use_host_linker(target)
              && builder.config.llvm_link_shared()
 -            && target.contains("linux")
-+            && (target.contains("linux") || target.contains("rustos"))
++            && (target.contains("linux") || target.contains("kellos"))
          {
              // So we inform LLD where it can find LLVM's libraries by adding an rpath entry to the
              // expected parent `lib` directory.
@@ -238,7 +238,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 -        if self.target.contains("x86_64-fortanix-unknown-sgx") || self.target.contains("musl") {
 +        if self.target.contains("x86_64-fortanix-unknown-sgx")
 +            || self.target.contains("musl")
-+            || self.target.contains("rustos")
++            || self.target.contains("kellos")
 +        {
              // use the same GCC C compiler command to compile C++ code so we do not need to setup the
              // C++ compiler env variables on the builders.
@@ -250,7 +250,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
  
      pub fn needs_crt_begin_end(&self) -> bool {
 -        self.contains("musl") && !self.contains("unikraft")
-+        (self.contains("musl") || self.contains("rustos")) && !self.contains("unikraft")
++        (self.contains("musl") || self.contains("kellos")) && !self.contains("unikraft")
      }
  
      /// Path to the file defining the custom target, if any.
@@ -260,7 +260,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
  /// when the newly-bumped stage 0 compiler now knows about the formerly-missing targets.
  const STAGE0_MISSING_TARGETS: &[&str] = &[
      // just a dummy comment so the list doesn't get onelined
-+    "x86_64-unknown-rustos",
++    "x86_64-unknown-kellos",
      "x86_64-unknown-linux-gnuasan",
      "thumbv7a-none-eabi",
      "thumbv7a-none-eabihf",
@@ -280,7 +280,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
                  cfg.static_crt(true);
              }
 -            if target.contains("musl") {
-+            if target.contains("musl") || target.contains("rustos") {
++            if target.contains("musl") || target.contains("kellos") {
                  cfg.static_flag(true);
              }
          }
@@ -291,8 +291,8 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
      Vulkan, // Vulkan SPIR-V
      CheriotRTOS,
 -    LastOSType = CheriotRTOS
-+    RustOS,    // rust-os (https://github.com/evemuiscool/rust-os)
-+    LastOSType = RustOS
++    Kellos,    // Kellos (x86_64, Linux system call ABI, musl)
++    LastOSType = Kellos
    };
    enum EnvironmentType {
      UnknownEnvironment,
@@ -300,8 +300,8 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
  
    bool isOSManagarm() const { return getOS() == Triple::Managarm; }
  
-+  /// Tests whether the OS is rust-os.
-+  bool isOSRustOS() const { return getOS() == Triple::RustOS; }
++  /// Tests whether the OS is Kellos.
++  bool isOSKellos() const { return getOS() == Triple::Kellos; }
 +
    bool isShaderStageEnvironment() const {
      EnvironmentType Env = getEnvironment();
@@ -313,7 +313,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
    // Posix removed support from bcmp() in 2001, but the glibc and several
    // implementations of the libc still have it.
 -  if (TT.isOSLinux())
-+  if (TT.isOSLinux() || TT.isOSRustOS())
++  if (TT.isOSLinux() || TT.isOSKellos())
      return TT.isGNUEnvironment() || TT.isMusl();
    // Both NetBSD and OpenBSD are planning to remove the function. Windows does
    // not have it.
@@ -323,8 +323,8 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
    case MacOSX: return "macosx";
    case Managarm:
      return "managarm";
-+  case RustOS:
-+    return "rustos";
++  case Kellos:
++    return "kellos";
    case Mesa3D: return "mesa3d";
    case NVCL: return "nvcl";
    case NetBSD: return "netbsd";
@@ -332,7 +332,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
        .StartsWith("lv2", Triple::Lv2)
        .StartsWith("macos", Triple::MacOSX)
        .StartsWith("managarm", Triple::Managarm)
-+      .StartsWith("rustos", Triple::RustOS)
++      .StartsWith("kellos", Triple::Kellos)
        .StartsWith("netbsd", Triple::NetBSD)
        .StartsWith("openbsd", Triple::OpenBSD)
        .StartsWith("solaris", Triple::Solaris)
