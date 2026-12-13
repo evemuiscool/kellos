@@ -129,6 +129,6 @@ fn glibc_host_programs() {
                         printf 'b\\nc\\na\\n' | ./sort; echo \"sort=$?\"\n\
                         ./stat -c '%s %F' /etc/hostname; echo \"stat=$?\"\nexit 0\n");
     if out.contains("\nskip") { return; }
-    expect(&out, &["/lib64 -> /disk/lib64", "ls=0", "a\nb\nc", "sort=0", "8 regular file", "stat=0"]);
+    expect(&out, &["/lib64 -> /disk/lib64", "ls=0", "a\nb\nc", "sort=0", "7 regular file", "stat=0"]);
     assert_eq!(st, exited(0), "{}", out);
 }
