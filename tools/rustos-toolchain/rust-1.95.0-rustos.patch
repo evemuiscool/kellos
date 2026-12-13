@@ -1,0 +1,272 @@
+--- a/compiler/rustc_metadata/src/native_libs.rs
++++ b/compiler/rustc_metadata/src/native_libs.rs
+@@ -70,6 +70,7 @@
+     // defined, as the search path instead of appending the default search paths.
+     if sess.target.abi == Abi::Fortanix
+         || sess.target.os == Os::Linux
++        || sess.target.os == Os::RustOs
+         || sess.target.os == Os::Fuchsia
+         || sess.target.is_like_aix
+         || sess.target.is_like_darwin && !sess.sanitizers().is_empty()
+--- a/compiler/rustc_target/src/spec/base/mod.rs
++++ b/compiler/rustc_target/src/spec/base/mod.rs
+@@ -29,6 +29,7 @@
+ pub(crate) mod nto_qnx;
+ pub(crate) mod openbsd;
+ pub(crate) mod redox;
++pub(crate) mod rustos;
+ pub(crate) mod solaris;
+ pub(crate) mod solid;
+ pub(crate) mod teeos;
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/base/rustos.rs
+@@ -0,0 +1,24 @@
++use crate::spec::{Cc, LinkerFlavor, Lld, Os, TargetOptions, base};
++
++/// rust-os (<https://github.com/evemuiscool/rust-os>): an x86_64 kernel with the Linux
++/// system call ABI and musl as its C library. Its own OS as far as Rust and LLVM are
++/// concerned (`target_os = "rustos"`), with musl's userland ABI (`target_env = "musl"`).
++///
++/// Programs link with rust-lld directly against the self-contained musl startup files
++/// and `libc.a` that ship with the target, so rust-os needs no C toolchain: static
++/// position-independent executables by default, and `-C target-feature=-crt-static`
++/// for programs using musl's dynamic linker, `/lib/ld-musl-x86_64.so.1`.
++pub(crate) fn opts() -> TargetOptions {
++    let mut opts = TargetOptions {
++        os: Os::RustOs,
++        linker: Some("rust-lld".into()),
++        linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++        ..base::linux_musl::opts()
++    };
++    // Used only for dynamically linked executables: rustc asks for none in static ones.
++    opts.add_pre_link_args(
++        LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++        &["--dynamic-linker=/lib/ld-musl-x86_64.so.1"],
++    );
++    opts
++}
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1571,6 +1571,8 @@
+     ("aarch64-unknown-managarm-mlibc", aarch64_unknown_managarm_mlibc),
+     ("riscv64gc-unknown-managarm-mlibc", riscv64gc_unknown_managarm_mlibc),
+ 
++    ("x86_64-unknown-rustos", x86_64_unknown_rustos),
++
+     ("i386-apple-ios", i386_apple_ios),
+     ("x86_64-apple-ios", x86_64_apple_ios),
+     ("aarch64-apple-ios", aarch64_apple_ios),
+@@ -1992,6 +1994,7 @@
+         Psx = "psx",
+         Qurt = "qurt",
+         Redox = "redox",
++        RustOs = "rustos",
+         Rtems = "rtems",
+         Solaris = "solaris",
+         SolidAsp3 = "solid_asp3",
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_rustos.rs
+@@ -0,0 +1,28 @@
++use crate::spec::{Arch, Cc, LinkerFlavor, Lld, StackProbeType, Target, TargetMetadata, base};
++
++pub(crate) fn target() -> Target {
++    let mut base = base::rustos::opts();
++    base.cpu = "x86-64".into();
++    base.plt_by_default = false;
++    base.max_atomic_width = Some(64);
++    // When cross-linking with a C compiler driver (x86_64-linux-musl-gcc).
++    base.add_pre_link_args(LinkerFlavor::Gnu(Cc::Yes, Lld::No), &["-m64"]);
++    base.stack_probes = StackProbeType::Inline;
++    base.static_position_independent_executables = true;
++    base.crt_static_default = true;
++
++    Target {
++        llvm_target: "x86_64-unknown-rustos-musl".into(),
++        metadata: TargetMetadata {
++            description: Some("64-bit rust-os (musl)".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout:
++            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128".into(),
++        arch: Arch::X86_64,
++        options: base,
++    }
++}
+--- a/library/std/src/sys/env_consts.rs
++++ b/library/std/src/sys/env_consts.rs
+@@ -180,13 +180,25 @@
+     pub const EXE_EXTENSION: &str = "";
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "rustos"))]
++// (Written so that rewrite-cfgs.py, which gives rustos the linux code, leaves it alone.)
++#[cfg(all(any(target_os = "linux", target_os = "rustos"), not(target_os = "rustos")))]
+ pub mod os {
+     pub const FAMILY: &str = "unix";
+     pub const OS: &str = "linux";
+     pub const DLL_PREFIX: &str = "lib";
+     pub const DLL_SUFFIX: &str = ".so";
+     pub const DLL_EXTENSION: &str = "so";
++    pub const EXE_SUFFIX: &str = "";
++    pub const EXE_EXTENSION: &str = "";
++}
++
++#[cfg(target_os = "rustos")]
++pub mod os {
++    pub const FAMILY: &str = "unix";
++    pub const OS: &str = "rustos";
++    pub const DLL_PREFIX: &str = "lib";
++    pub const DLL_SUFFIX: &str = ".so";
++    pub const DLL_EXTENSION: &str = "so";
+     pub const EXE_SUFFIX: &str = "";
+     pub const EXE_EXTENSION: &str = "";
+ }
+Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc differ
+--- a/src/bootstrap/src/core/build_steps/compile.rs
++++ b/src/bootstrap/src/core/build_steps/compile.rs
+@@ -359,6 +359,7 @@
+     if target == "x86_64-fortanix-unknown-sgx"
+         || builder.config.llvm_libunwind(target) == LlvmLibunwind::InTree
+             && (target.contains("linux")
++                || target.contains("rustos")
+                 || target.contains("fuchsia")
+                 || target.contains("aix")
+                 || target.contains("hexagon"))
+@@ -662,7 +663,7 @@
+ 
+         // Help the libc crate compile by assisting it in finding various
+         // sysroot native libraries.
+-        if target.contains("musl")
++        if (target.contains("musl") || target.contains("rustos"))
+             && let Some(p) = builder.musl_libdir(target)
+         {
+             let root = format!("native={}", p.to_str().unwrap());
+--- a/src/bootstrap/src/core/build_steps/llvm.rs
++++ b/src/bootstrap/src/core/build_steps/llvm.rs
+@@ -683,7 +683,8 @@
+             cfg.define("CMAKE_SYSTEM_NAME", "Haiku");
+         } else if target.contains("solaris") || target.contains("illumos") {
+             cfg.define("CMAKE_SYSTEM_NAME", "SunOS");
+-        } else if target.contains("linux") {
++        } else if target.contains("linux") || target.contains("rustos") {
++            // rust-os runs Linux binaries (musl): LLVM builds for it as for Linux.
+             cfg.define("CMAKE_SYSTEM_NAME", "Linux");
+         } else if target.contains("darwin") {
+             // macOS
+@@ -1332,7 +1333,7 @@
+         if builder.config.rpath_enabled(target)
+             && helpers::use_host_linker(target)
+             && builder.config.llvm_link_shared()
+-            && target.contains("linux")
++            && (target.contains("linux") || target.contains("rustos"))
+         {
+             // So we inform LLD where it can find LLVM's libraries by adding an rpath entry to the
+             // expected parent `lib` directory.
+@@ -1750,7 +1751,10 @@
+             cpp_cfg.flag("-std=c++11");
+         }
+ 
+-        if self.target.contains("x86_64-fortanix-unknown-sgx") || self.target.contains("musl") {
++        if self.target.contains("x86_64-fortanix-unknown-sgx")
++            || self.target.contains("musl")
++            || self.target.contains("rustos")
++        {
+             // use the same GCC C compiler command to compile C++ code so we do not need to setup the
+             // C++ compiler env variables on the builders.
+             // Don't set this for clang++, as clang++ is able to compile this without libc++.
+--- a/src/bootstrap/src/core/config/target_selection.rs
++++ b/src/bootstrap/src/core/config/target_selection.rs
+@@ -97,7 +97,7 @@
+     }
+ 
+     pub fn needs_crt_begin_end(&self) -> bool {
+-        self.contains("musl") && !self.contains("unikraft")
++        (self.contains("musl") || self.contains("rustos")) && !self.contains("unikraft")
+     }
+ 
+     /// Path to the file defining the custom target, if any.
+--- a/src/bootstrap/src/core/sanity.rs
++++ b/src/bootstrap/src/core/sanity.rs
+@@ -37,6 +37,7 @@
+ /// when the newly-bumped stage 0 compiler now knows about the formerly-missing targets.
+ const STAGE0_MISSING_TARGETS: &[&str] = &[
+     // just a dummy comment so the list doesn't get onelined
++    "x86_64-unknown-rustos",
+     "x86_64-unknown-linux-gnuasan",
+     "thumbv7a-none-eabi",
+     "thumbv7a-none-eabihf",
+@@ -375,7 +376,7 @@
+         }
+ 
+         // Make sure musl-root is valid.
+-        if target.contains("musl") && !target.contains("unikraft") {
++        if target.needs_crt_begin_end() {
+             match build.musl_libdir(*target) {
+                 Some(libdir) => {
+                     if fs::metadata(libdir.join("libc.a")).is_err() {
+--- a/src/bootstrap/src/utils/cc_detect.rs
++++ b/src/bootstrap/src/utils/cc_detect.rs
+@@ -48,7 +48,7 @@
+             if target.is_msvc() {
+                 cfg.static_crt(true);
+             }
+-            if target.contains("musl") {
++            if target.contains("musl") || target.contains("rustos") {
+                 cfg.static_flag(true);
+             }
+         }
+--- a/src/llvm-project/llvm/include/llvm/TargetParser/Triple.h
++++ b/src/llvm-project/llvm/include/llvm/TargetParser/Triple.h
+@@ -252,7 +252,8 @@
+     Serenity,
+     Vulkan, // Vulkan SPIR-V
+     CheriotRTOS,
+-    LastOSType = CheriotRTOS
++    RustOS,    // rust-os (https://github.com/evemuiscool/rust-os)
++    LastOSType = RustOS
+   };
+   enum EnvironmentType {
+     UnknownEnvironment,
+@@ -892,6 +893,9 @@
+ 
+   bool isOSManagarm() const { return getOS() == Triple::Managarm; }
+ 
++  /// Tests whether the OS is rust-os.
++  bool isOSRustOS() const { return getOS() == Triple::RustOS; }
++
+   bool isShaderStageEnvironment() const {
+     EnvironmentType Env = getEnvironment();
+     return Env == Triple::Pixel || Env == Triple::Vertex ||
+--- a/src/llvm-project/llvm/lib/Analysis/TargetLibraryInfo.cpp
++++ b/src/llvm-project/llvm/lib/Analysis/TargetLibraryInfo.cpp
+@@ -56,7 +56,7 @@
+ static bool hasBcmp(const Triple &TT) {
+   // Posix removed support from bcmp() in 2001, but the glibc and several
+   // implementations of the libc still have it.
+-  if (TT.isOSLinux())
++  if (TT.isOSLinux() || TT.isOSRustOS())
+     return TT.isGNUEnvironment() || TT.isMusl();
+   // Both NetBSD and OpenBSD are planning to remove the function. Windows does
+   // not have it.
+--- a/src/llvm-project/llvm/lib/TargetParser/Triple.cpp
++++ b/src/llvm-project/llvm/lib/TargetParser/Triple.cpp
+@@ -314,6 +314,8 @@
+   case MacOSX: return "macosx";
+   case Managarm:
+     return "managarm";
++  case RustOS:
++    return "rustos";
+   case Mesa3D: return "mesa3d";
+   case NVCL: return "nvcl";
+   case NetBSD: return "netbsd";
+@@ -718,6 +720,7 @@
+       .StartsWith("lv2", Triple::Lv2)
+       .StartsWith("macos", Triple::MacOSX)
+       .StartsWith("managarm", Triple::Managarm)
++      .StartsWith("rustos", Triple::RustOS)
+       .StartsWith("netbsd", Triple::NetBSD)
+       .StartsWith("openbsd", Triple::OpenBSD)
+       .StartsWith("solaris", Triple::Solaris)

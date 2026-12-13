@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Give target_os = "rustos" everything target_os = "linux" gets, in a Rust source tree.
+
+    python3 rewrite-cfgs.py <rustc-src-dir>
+
+rust-os has the Linux system call ABI and musl, so std, the libc crate, and every crate
+rustc and cargo depend on can use their Linux code for it. Rather than port each one by
+hand, every cfg predicate `target_os = "linux"` in .rs files and Cargo.toml becomes
+`any(target_os = "linux", target_os = "rustos")` (which also turns `not(target_os =
+"linux")` into its exact counterpart), and build scripts that compare
+CARGO_CFG_TARGET_OS with "linux" are handled by rewrite_build_scripts below. Vendored
+crates get their .cargo-checksum.json updated, so cargo still verifies them.
+
+Idempotent: text already rewritten is left alone.
+"""
+import hashlib, json, os, re, sys
+
+root = os.path.abspath(sys.argv[1])
+DIRS = ["library", "compiler", "src/tools/cargo", "src/tools/rustc-perf", "src/bootstrap", "vendor",
+        "src/tools/rust-installer", "src/tools/remote-test-server", "src/tools/rustfmt", "src/tools/rust-analyzer",
+        "src/tools/clippy", "src/tools/miri", "src/librustdoc", "src/tools/rustdoc", "src/tools/lld-wrapper",
+        "src/tools/llvm-bitcode-linker", "src/tools/rustc-perf-wrapper"]
+
+LINUX = re.compile(r'(?<![\w"])target_os\s*=\s*"linux"')
+DONE = 'any(target_os = "linux", target_os = "rustos")'
+# Build scripts: `target_os == "linux"`, `os == "linux"` after reading CARGO_CFG_TARGET_OS.
+# These are fixed per file (see BUILD_SCRIPT_FIXES), since the shapes vary.
+
+def rewrite(text):
+    out, i = [], 0
+    for m in LINUX.finditer(text):
+        # Already rewritten (the "linux" half of our own any(...)).
+        if text[max(0, m.start() - 4):m.start()] == "any(" and text[m.end():m.end() + 25].startswith(', target_os = "rustos")'):
+            continue
+        out.append(text[i:m.start()])
+        out.append(DONE)
+        i = m.end()
+    out.append(text[i:])
+    return "".join(out)
+
+# Build scripts read the target OS from CARGO_CFG_TARGET_OS and compare strings in all
+# sorts of ways; mapping "rustos" to "linux" where it is read covers them all.
+ENV_READS = [
+    (re.compile(r'((?:std::)?(?:env::)?var\(\s*"CARGO_CFG_TARGET_OS"\s*\))(?!\.map\(\|s\| if s == "rustos")'),
+     r'\1.map(|s| if s == "rustos" { String::from("linux") } else { s })'),
+    (re.compile(r'((?:std::)?env::var_os\(\s*"CARGO_CFG_TARGET_OS"\s*\))(?!\.map\(\|s\| if s == "rustos")'),
+     r'\1.map(|s| if s == "rustos" { std::ffi::OsString::from("linux") } else { s })'),
+    # cc: `let os = cargo_env("CARGO_CFG_TARGET_OS", ...)?;`  cmake: `let os = getenv_unwrap(...);`
+    (re.compile(r'(let os = (?:cargo_env\("CARGO_CFG_TARGET_OS", ft\.map\(\|t\| t\.os\)\)\?|getenv_unwrap\("CARGO_CFG_TARGET_OS"\));)(?!\s*let os = if)'),
+     r'\1 let os = if &*os == "rustos" { "linux".into() } else { os };'),
+    # cargo's build-rs crate: `to_string(var_or_panic("CARGO_CFG_TARGET_OS"))`
+    (re.compile(r'to_string\(var_or_panic\("CARGO_CFG_TARGET_OS"\)\)(?!\.replace)'),
+     r'to_string(var_or_panic("CARGO_CFG_TARGET_OS")).replace("rustos", "linux")'),
+]
+
+def rewrite_env(text):
+    for pat, rep in ENV_READS:
+        text = pat.sub(rep, text)
+    return text
+
+changed = {}
+for d in DIRS:
+    top = os.path.join(root, d)
+    if not os.path.isdir(top):
+        continue
+    for dirpath, dirnames, filenames in os.walk(top):
+        # Skip VCS data and build output (bootstrap's build/ at the top), not source dirs
+        # that happen to be called target/ or build/ (cc's src/target, openssl-sys's build/).
+        dirnames[:] = [x for x in dirnames if x != ".git" and not (dirpath == root and x in ("build", "target"))]
+        for f in filenames:
+            if not (f.endswith(".rs") or f == "Cargo.toml"):
+                continue
+            p = os.path.join(dirpath, f)
+            try:
+                text = open(p, encoding="utf-8").read()
+            except (UnicodeDecodeError, OSError):
+                continue
+            if 'target_os' not in text and 'CARGO_CFG_TARGET_OS' not in text:
+                continue
+            new = rewrite(text)
+            if f.endswith(".rs") and "/tests/" not in p:
+                new = rewrite_env(new)
+            if new != text:
+                open(p, "w", encoding="utf-8").write(new)
+                changed[p] = True
+
+# Vendored crates: refresh the checksums of the files we changed.
+vendor = os.path.join(root, "vendor")
+crates = {}
+for p in changed:
+    if p.startswith(vendor + os.sep):
+        crate = p[len(vendor) + 1:].split(os.sep)[0]
+        crates.setdefault(crate, []).append(p)
+for crate, files in crates.items():
+    ck = os.path.join(vendor, crate, ".cargo-checksum.json")
+    if not os.path.exists(ck):
+        continue
+    j = json.load(open(ck))
+    for p in files:
+        rel = os.path.relpath(p, os.path.join(vendor, crate)).replace(os.sep, "/")
+        if rel in j.get("files", {}):
+            j["files"][rel] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    json.dump(j, open(ck, "w"))
+
+print(f"rewrite-cfgs: {len(changed)} files changed ({len(crates)} vendored crates)")
