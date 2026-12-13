@@ -491,10 +491,45 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         // On success there is no return to log.
         serial_println!("[strace] {} {}: execve({:?})", process::current_pid(), process::with_current(|p| p.name.clone()), path.as_deref().unwrap_or(""));
     }
-    let r: SysResult = (|| -> SysResult {
-        if let Some(r) = crate::vfs::syscalls::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
-        if let Some(r) = crate::vfs::epoll::dispatch(f.rax, [a0, a1, a2, a3, a4, a5]) { return r; }
-        Ok(match f.rax {
+    // The process's personality picks the syscall table (abi.rs). Linux, the common
+    // case, costs one per-CPU load and a branch.
+    let r: SysResult = match crate::abi::current() {
+        crate::abi::Abi::Linux => linux_syscall(f, nr_in),
+        crate::abi::Abi::Kellos => kellos_syscall(f, nr_in),
+    };
+    let ret = match r {
+        Ok(v) => v,
+        Err(e) => (-e) as u64,
+    };
+    if traced && (trace_level >= 2 || path.is_some() || strace::wanted(nr_in, ret)) {
+        let name = process::with_current(|p| p.name.clone());
+        let r = if (ret as i64) < 0 && (ret as i64) > -4096 { alloc::format!("-{}", -(ret as i64)) } else { alloc::format!("{:#x}", ret) };
+        match &path {
+            Some(p) => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}) {:?} = {}", process::current_pid(), name, nr_in, a0, a1, a2, p, r),
+            None => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}, {:#x}) = {}{}", process::current_pid(), name, nr_in, a0, a1, a2, a3, r,
+                                    if nr_in == nr::IOCTL { strace::nv_uvm(a1, a2).unwrap_or_else(|| strace::nv_rm(a1, a2)) } else { alloc::string::String::new() }),
+        }
+    }
+    // A safe point (no locks held): bottom halves raised during the call run now.
+    if crate::sync::percpu::softirq_pending_fast() { crate::softirq::run_pending(false); }
+    signal::deliver(f, ret)
+}
+
+/// The Kellos syscall table: Kellos number -> handler (`abi::kellos`), then the
+/// shared handlers. Numbers without a handler are ENOSYS.
+fn kellos_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
+    match crate::abi::kellos::handler(n) {
+        Some(h) => linux_syscall(f, h),
+        None => Err(ENOSYS),
+    }
+}
+
+/// The Linux x86_64 syscall table: syscall `n` with the arguments in `f`.
+fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
+    let (a0, a1, a2, a3, a4, a5) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    if let Some(r) = crate::vfs::syscalls::dispatch(n, [a0, a1, a2, a3, a4, a5]) { return r; }
+    if let Some(r) = crate::vfs::epoll::dispatch(n, [a0, a1, a2, a3, a4, a5]) { return r; }
+    Ok(match n {
         nr::MADVISE => crate::mm::syscalls::sys_madvise(a0, a1, a2),
         nr::MLOCK => crate::mm::syscalls::sys_mlock(a0, a1, 0),
         nr::MLOCK2 => crate::mm::syscalls::sys_mlock(a0, a1, a2),
@@ -525,7 +560,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         // SCHED_OTHER, SCHED_BATCH, SCHED_IDLE: 0; SCHED_FIFO, SCHED_RR: 1..=99.
         nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => match a0 {
             0 | 3 | 5 => Ok(0),
-            1 | 2 => Ok(if f.rax == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 }),
+            1 | 2 => Ok(if n == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 }),
             _ => Err(EINVAL),
         },
         nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
@@ -593,7 +628,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
         nr::SENDMSG | nr::RECVMSG | nr::CONNECT | nr::SENDTO | nr::RECVFROM | nr::BIND | nr::LISTEN
         | nr::ACCEPT | nr::ACCEPT4 | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME | nr::GETPEERNAME
         | nr::SHUTDOWN | nr::SENDMMSG | nr::RECVMMSG => match unix::of(a0)? {
-            Some((file, s)) => match f.rax {
+            Some((file, s)) => match n {
                 nr::SENDMSG => unix::sys_sendmsg(&file, &s, a1, a2),
                 nr::RECVMSG => unix::sys_recvmsg(&file, &s, a1, a2),
                 nr::CONNECT => unix::sys_connect(&file, &s, a1, a2),
@@ -610,7 +645,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
                 nr::SENDMMSG | nr::RECVMMSG => Err(EOPNOTSUPP),
                 _ => unix::sys_shutdown(&s, a1),
             },
-            None => match f.rax {
+            None => match n {
                 nr::SENDMSG => net::sys_sendmsg(a0, a1, a2),
                 nr::RECVMSG => net::sys_recvmsg(a0, a1, a2),
                 nr::SENDMMSG => net::sys_sendmmsg(a0, a1, a2, a3),
@@ -692,23 +727,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
             }
             Err(ENOSYS)
         }
-    }?) })();
-    let ret = match r {
-        Ok(v) => v,
-        Err(e) => (-e) as u64,
-    };
-    if traced && (trace_level >= 2 || path.is_some() || strace::wanted(nr_in, ret)) {
-        let name = process::with_current(|p| p.name.clone());
-        let r = if (ret as i64) < 0 && (ret as i64) > -4096 { alloc::format!("-{}", -(ret as i64)) } else { alloc::format!("{:#x}", ret) };
-        match &path {
-            Some(p) => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}) {:?} = {}", process::current_pid(), name, nr_in, a0, a1, a2, p, r),
-            None => serial_println!("[strace] {} {}: {}({:#x}, {:#x}, {:#x}, {:#x}) = {}{}", process::current_pid(), name, nr_in, a0, a1, a2, a3, r,
-                                    if nr_in == nr::IOCTL { strace::nv_uvm(a1, a2).unwrap_or_else(|| strace::nv_rm(a1, a2)) } else { alloc::string::String::new() }),
-        }
-    }
-    // A safe point (no locks held): bottom halves raised during the call run now.
-    if crate::sync::percpu::softirq_pending_fast() { crate::softirq::run_pending(false); }
-    signal::deliver(f, ret)
+    }?)
 }
 
 // ---------------- user memory access ----------------

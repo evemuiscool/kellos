@@ -403,10 +403,10 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
             p.cpu_ticks, p.threads.max(1), p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
         ).into_bytes(),
         "status" => format!(
-            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nKthread:\t{}\n",
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nKthread:\t{}\nAbi:\t{}\n",
             p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
             p.tgid, p.pid, p.ppid, p.ids[0], p.ids[1], p.ids[2], p.ids[3], p.ids[4], p.ids[5], p.ids[6], p.ids[7],
-            p.vm_kb, p.mem_kb, p.threads.max(1), p.kernel_thread as u8,
+            p.vm_kb, p.mem_kb, p.threads.max(1), p.kernel_thread as u8, p.abi.name(),
         ).into_bytes(),
         _ => return Err(ENOENT),
     })

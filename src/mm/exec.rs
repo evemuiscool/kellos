@@ -11,7 +11,9 @@ use super::*;
 use crate::elf::{self, PF_W, PF_X};
 use crate::vfs::File;
 
-pub struct Loaded { pub mm: MmRef, pub entry: u64, pub rsp: u64 }
+/// A loaded program; `abi` is its personality, from the main executable's branding
+/// (never the interpreter's: see `crate::abi`).
+pub struct Loaded { pub mm: MmRef, pub entry: u64, pub rsp: u64, pub abi: crate::abi::Abi }
 
 /// Why exec failed: the errno execve returns, and a message for the kernel log.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +42,7 @@ struct Image { elf: elf::Elf, bias: u64, end: u64 }
 pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Result<Loaded, ExecError> {
     let mm = Mm::new().map_err(|_| "out of memory")?;
     let e = read_headers(file)?;
+    let abi = crate::abi::brand(&e, |off, buf| read_full(file, buf, off))?;
     let interp_path = match e.interp() {
         Some(h) => {
             if h.filesz < 2 || h.filesz > 4096 { return Err("bad PT_INTERP".into()); }
@@ -84,7 +87,7 @@ pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Res
     }
     let entry = match &interp { Some(i) => i.elf.entry + i.bias, None => main.elf.entry + main.bias };
     let rsp = build_stack(&mm, &main, interp.as_ref(), path, argv, envp)?;
-    Ok(Loaded { mm, entry, rsp })
+    Ok(Loaded { mm, entry, rsp, abi })
 }
 
 /// Read and check the ELF header and program headers of `file`.

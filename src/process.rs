@@ -277,6 +277,9 @@ pub struct Process {
     pub caps: [u64; 3],
     /// personality(2) value (PER_LINUX = 0): stored and inherited, not acted on.
     pub personality: u32,
+    /// System call personality (Linux or Kellos, see `abi`): set by execve from the
+    /// program's ELF branding, inherited by fork and clone.
+    pub abi: crate::abi::Abi,
     /// User and group ids (identity only, see `cred`).
     pub cred: crate::cred::Cred,
 }
@@ -300,7 +303,7 @@ impl Process {
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
-            caps: [CAP_FULL; 3], personality: 0, cred: crate::cred::Cred::ROOT,
+            caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, cred: crate::cred::Cred::ROOT,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
@@ -354,6 +357,7 @@ pub struct ProcInfo {
     pub threads: usize,
     /// uid, euid, suid, fsuid, gid, egid, sgid, fsgid.
     pub ids: [u32; 8],
+    pub abi: crate::abi::Abi,
 }
 
 pub fn proc_info(pid: Pid) -> Option<ProcInfo> { procs_info().into_iter().find(|p| p.pid == pid) }
@@ -371,6 +375,7 @@ pub fn procs_info() -> Vec<ProcInfo> {
             cpu: p.cpu,
             threads: s.procs.values().filter(|t| t.tgid == p.tgid && !t.is_dead()).count(),
             ids: { let c = &p.cred; [c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid] },
+            abi: p.abi,
         }).collect()
     })
 }
@@ -706,6 +711,7 @@ pub fn schedule() {
             let load = n.kernel_rsp;
             cpu.prev.store(prev, Ordering::Relaxed);
             cpu.current.store(next, Ordering::Relaxed);
+            cpu.abi.store(n.abi as u8, Ordering::Relaxed);
             Some((save, load))
         }
     };
@@ -1182,6 +1188,7 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
         p.kernel_rsp = kernel_rsp;
         p.kstack = Some(kstack);
         p.space = Some(loaded.mm);
+        p.abi = loaded.abi;
         p.fds = new_fd_table(vec![stdio.clone(), stdio.clone(), stdio]);
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();
@@ -1266,7 +1273,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
         (p.tgid, p.ppid, sp, fds, fsc, p.pgid, sig, p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(),
          p.umask, p.strace, p.child_wq.clone(), p.exit_signal)
     });
-    let (caps, personality, cred) = with_current(|p| (p.caps, p.personality, p.cred.clone()));
+    let (caps, personality, abi, cred) = with_current(|p| (p.caps, p.personality, p.abi, p.cred.clone()));
     // On failure the clones above are dropped here, outside the scheduler lock.
     let child_mm = if f & CLONE_VM != 0 { parent_mm.clone() } else { crate::mm::fork_mm(&parent_mm)? };
     drop(parent_mm);
@@ -1298,7 +1305,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     p.gs_base = GsBase::read().as_u64();
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     p.strace = strace;
-    p.caps = caps; p.personality = personality; p.cred = cred;
+    p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred;
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
     if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
     let vfork = (f & CLONE_VFORK != 0).then(|| Arc::new(crate::sync::Completion::new()));
@@ -1392,12 +1399,16 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     let strace = envp.iter().find_map(|e| match e.as_str() { "KELLOS_STRACE=1" => Some(1u8), "KELLOS_STRACE=2" => Some(2), _ => None }).unwrap_or(0);
     if strace != 0 { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
     let new_l4 = loaded.mm.l4;
+    let new_abi = loaded.abi;
     let (old, fx_init, _closed, _old_exe, _old_fds, vfork) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
         p.strace = p.strace.max(strace);
+        // The new program's personality, for this and every later syscall.
+        p.abi = new_abi;
+        this_cpu().abi.store(new_abi as u8, Ordering::Relaxed);
         p.sig.exec_reset();
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();

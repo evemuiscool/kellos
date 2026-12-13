@@ -16,7 +16,7 @@
 //! - `preempt_count`: spinlocks held plus explicit `preempt_disable`s. Non-zero means
 //!   "atomic": no sleeping, no softirqs run on interrupt exit.
 //! - `softirq_depth`: running softirqs or `local_bh_disable`d.
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub const MAX_CPUS: usize = 64;
 
@@ -35,6 +35,9 @@ pub struct PerCpu {
     pub need_resched: AtomicBool,
     /// Pid running on this CPU.
     pub current: AtomicU64,
+    /// The ABI personality (`abi::Abi` as u8) of `current`: what the syscall entry
+    /// dispatches on. Set with `current` on a context switch, and by execve.
+    pub abi: AtomicU8,
     /// The task that ran before `current` (finish_task_switch cleans up after it).
     pub prev: AtomicU64,
     /// The periodic tick is stopped because this CPU is idle (time.rs / clockevent).
@@ -60,7 +63,7 @@ impl PerCpu {
         PerCpu {
             irq_depth: AtomicU32::new(0), preempt_count: AtomicU32::new(0), softirq_depth: AtomicU32::new(0),
             softirq_pending: AtomicU32::new(0), need_resched: AtomicBool::new(false),
-            current: AtomicU64::new(0), prev: AtomicU64::new(0), tick_stopped: AtomicBool::new(false),
+            current: AtomicU64::new(0), abi: AtomicU8::new(0), prev: AtomicU64::new(0), tick_stopped: AtomicBool::new(false),
             kstack_top: AtomicU64::new(0), user_rsp: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX), last_tick: AtomicU64::new(0), cr3: AtomicU64::new(0),
             apic_id: AtomicU32::new(0), ticks: AtomicU64::new(0), ipis: AtomicU64::new(0),

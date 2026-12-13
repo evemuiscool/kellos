@@ -6,6 +6,7 @@ pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
+pub const PT_NOTE: u32 = 4;
 pub const PT_PHDR: u32 = 6;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
@@ -18,6 +19,7 @@ pub struct ProgramHeader {
     pub vaddr: u64,
     pub filesz: u64,
     pub memsz: u64,
+    pub align: u64,
 }
 
 pub struct Elf {
@@ -83,6 +85,7 @@ pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
             vaddr: u64_at(d, o + 0x10)?,
             filesz: u64_at(d, o + 0x20)?,
             memsz: u64_at(d, o + 0x28)?,
+            align: u64_at(d, o + 0x30)?,
         };
         if h.kind == PT_LOAD || h.kind == PT_INTERP {
             if h.filesz > h.memsz { return Err("segment filesz > memsz"); }
@@ -121,4 +124,32 @@ impl Elf {
             .find(|h| h.offset <= self.phoff && h.offset.checked_add(h.filesz).is_some_and(|end| self.phoff < end))
             .and_then(|h| h.vaddr.checked_add(self.phoff - h.offset))
     }
+}
+
+/// One ELF note (`Elf64_Nhdr` and what follows it).
+pub struct Note<'a> {
+    /// The name, with its NUL (`namesz` bytes).
+    pub name: &'a [u8],
+    pub kind: u32,
+    pub desc: &'a [u8],
+}
+
+/// The notes in `d`, the contents of a PT_NOTE segment whose name and descriptor
+/// fields are padded to `align` (4, or 8 for some GNU notes). Stops at the first
+/// malformed one.
+pub fn notes(d: &[u8], align: usize) -> impl Iterator<Item = Note<'_>> {
+    let up = move |x: usize| x.checked_add(align - 1).map(|v| v & !(align - 1));
+    let mut off = 0usize;
+    core::iter::from_fn(move || {
+        let namesz = u32_at(d, off).ok()? as usize;
+        let descsz = u32_at(d, off + 4).ok()? as usize;
+        let kind = u32_at(d, off + 8).ok()?;
+        let name_at = off + 12;
+        let desc_at = up(name_at.checked_add(namesz)?)?;
+        let end = up(desc_at.checked_add(descsz)?)?;
+        let name = d.get(name_at..name_at + namesz)?;
+        let desc = d.get(desc_at..desc_at + descsz)?;
+        off = end;
+        Some(Note { name, kind, desc })
+    })
 }
