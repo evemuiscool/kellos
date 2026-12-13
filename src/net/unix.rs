@@ -145,7 +145,7 @@ impl UnixSock {
 
 /// Sleep on `q` until `cond`, a timeout (EAGAIN) or a signal.
 fn wait(q: &WaitQueue, timeo_ms: u64, cond: impl FnMut() -> bool) -> Result<(), i64> {
-    let deadline = (timeo_ms != 0).then(|| crate::time::monotonic_ns() + timeo_ms * 1_000_000);
+    let deadline = (timeo_ms != 0).then(|| crate::time::monotonic_ns().saturating_add(timeo_ms.saturating_mul(1_000_000)));
     let intr = if timeo_ms == 0 { ERESTARTSYS } else { EINTR };
     if process::wait_interruptible(&[q], deadline, intr, cond)? { Ok(()) } else { Err(EAGAIN) }
 }
@@ -728,7 +728,7 @@ fn send_iov(iov: &[(u64, u64)], mut f: impl FnMut(&[u8]) -> Result<usize, i64>) 
 }
 
 fn do_send(f: &FileRef, s: &Arc<UnixSock>, iov: &[(u64, u64)], to: Option<Name>, fds: Vec<FileRef>, cred: Cred, flags: u64) -> SysResult {
-    let total: u64 = iov.iter().map(|v| v.1).sum();
+    let total: u64 = iov.iter().fold(0u64, |a, v| a.saturating_add(v.1));
     if s.kind == SOCK_STREAM {
         let mut fds = Some(fds);
         send_iov(iov, |chunk| send(s, chunk, to.clone(), fds.take().unwrap_or_default(), cred, flags, f.nonblock()))
@@ -785,7 +785,7 @@ pub fn sys_sendmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysR
             let len = u64::from_le_bytes(c[off..off + 8].try_into().unwrap()) as usize;
             let level = i32::from_le_bytes(c[off + 8..off + 12].try_into().unwrap());
             let ty = i32::from_le_bytes(c[off + 12..off + 16].try_into().unwrap());
-            if len < 16 || off + len > c.len() { return Err(EINVAL); }
+            if len < 16 || len > c.len() - off { return Err(EINVAL); }
             if level as u64 != SOL_SOCKET { return Err(EINVAL); }
             let data = &c[off + 16..off + len];
             match ty {
@@ -817,7 +817,7 @@ pub fn sys_sendmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysR
 
 pub fn sys_recvmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysResult {
     let (name, _, iov, control, controllen) = read_msghdr(msg)?;
-    let total: u64 = iov.iter().map(|v| v.1).sum();
+    let total: u64 = iov.iter().fold(0u64, |a, v| a.saturating_add(v.1));
     for &(base, len) in &iov { crate::syscall::check_user(base, len, true)?; }
     let r = recv(s, total.min(1 << 20) as usize, flags, f.nonblock())?;
     let mut off = 0;
@@ -895,7 +895,7 @@ pub fn sys_setsockopt(s: &Arc<UnixSock>, level: u64, opt: u64, val: u64, len: u6
         let [sec, usec]: [i64; 2] = read_user(val)?;
         if !(0..1_000_000).contains(&usec) { return Err(EDOM); }
         if sec < 0 { return Ok(0); }
-        Ok((sec as u64).saturating_mul(1000) + (usec as u64).div_ceil(1000))
+        Ok((sec as u64).saturating_mul(1000).saturating_add((usec as u64).div_ceil(1000)))
     };
     match opt {
         SO_PASSCRED => { let v = int()?; s.st.lock().passcred = v != 0; }

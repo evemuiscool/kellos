@@ -22,6 +22,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     rust_os::init();
     rust_os::init_memory(boot_info);
     vfs::rootfs::init(programs::PROGRAMS);
+    rust_os::net::init().expect("no network"); // loopback for repro_timeouts
     process::init();
     rust_os::task::keyboard::init();
     test_main();
@@ -57,3 +58,9 @@ fn mlock_populate_is_killable() { expect_ok(&["repro_mlock"]); }
 
 #[test_case]
 fn mlockall_populate_is_killable() { expect_ok(&["repro_mlock", "all"]); }
+
+/// Huge or malformed user times and lengths: clock_nanosleep/nanosleep, setitimer/alarm,
+/// ppoll/pselect6/select/poll, SO_RCVTIMEO waits, sendmsg control-message and iovec
+/// lengths used to overflow and panic; now EINVAL or saturated like Linux.
+#[test_case]
+fn huge_times_and_lengths_do_not_overflow() { expect_ok(&["repro_timeouts"]); }

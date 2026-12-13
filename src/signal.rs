@@ -494,10 +494,10 @@ pub fn set_alarm(value_us: u64, interval_us: u64) -> (u64, u64) {
     let old = process::with_current(|p| {
         let mut g = p.sig.group.lock();
         let old = g.alarm;
-        g.alarm = if value_us == 0 { None } else { Some((now + value_us * 1000, interval_us * 1000)) };
+        g.alarm = if value_us == 0 { None } else { Some((now.saturating_add(value_us.saturating_mul(1000)), interval_us.saturating_mul(1000))) };
         old
     });
-    if value_us != 0 { alarm_timer().mod_timer_earlier(now + value_us * 1000); }
+    if value_us != 0 { alarm_timer().mod_timer_earlier(now.saturating_add(value_us.saturating_mul(1000))); }
     match old {
         Some((at, iv)) => (at.saturating_sub(now).div_ceil(1000), iv / 1000),
         None => (0, 0),
@@ -542,7 +542,7 @@ fn fire_alarms() {
             let mut g = p.sig.group.lock();
             if let Some((at, iv)) = g.alarm {
                 if now >= at {
-                    g.alarm = if iv > 0 { Some((now + iv, iv)) } else { None };
+                    g.alarm = if iv > 0 { Some((now.saturating_add(iv), iv)) } else { None };
                     due.push(p.pid);
                 }
                 if let Some((at, _)) = g.alarm { next = next.min(at); }

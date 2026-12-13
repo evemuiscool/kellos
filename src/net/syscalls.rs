@@ -130,7 +130,7 @@ fn nonblock(fd: u64, flags: u32) -> bool {
 /// handler arrives (restarted under SA_RESTART unless there is a timeout, like Linux).
 /// Sleeps on the network wait queue, running the stack before each check.
 pub fn wait<T>(timeout_ms: u64, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
-    let deadline = (timeout_ms != 0).then(|| crate::time::monotonic_ns() + timeout_ms * 1_000_000);
+    let deadline = (timeout_ms != 0).then(|| crate::time::monotonic_ns().saturating_add(timeout_ms.saturating_mul(1_000_000)));
     let intr = if timeout_ms == 0 { ERESTARTSYS } else { EINTR };
     let mut out = None;
     let done = process::wait_interruptible(&[&super::NET_WQ], deadline, intr, || {
@@ -272,7 +272,7 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     let id = socket_of(fd)?;
     let (name, namelen, iov, ctl, ctllen) = read_msghdr(msg)?;
     let to = if name != 0 && namelen > 0 { Some(read_addr(name, namelen)?) } else { None };
-    if iov.iter().map(|v| v.1).sum::<u64>() > 64 << 20 { return Err(EMSGSIZE); }
+    if iov.iter().fold(0u64, |a, v| a.saturating_add(v.1)) > 64 << 20 { return Err(EMSGSIZE); }
     let mut data = Vec::new();
     for (base, len) in iov { data.extend_from_slice(&user_bytes(base, len)?); }
     // Control messages: IP_PKTINFO / IPV6_PKTINFO choose the source address.
@@ -284,7 +284,7 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
             let len = u64::from_ne_bytes(c[off..off + 8].try_into().unwrap()) as usize;
             let level = i32::from_ne_bytes(c[off + 8..off + 12].try_into().unwrap()) as u64;
             let ty = i32::from_ne_bytes(c[off + 12..off + 16].try_into().unwrap());
-            if len < 16 || off + len > c.len() { break; }
+            if len < 16 || len > c.len() - off { break; }
             let d = &c[off + 16..off + len];
             match (level, ty) {
                 (SOL_IP, 8) if d.len() >= 12 => {
@@ -299,7 +299,7 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
                 }
                 _ => {}
             }
-            off += (len + 7) & !7;
+            off += len.next_multiple_of(8); // len <= c.len() - off: no overflow
         }
     }
     sock_send(id, &data, to, flags as u32, nonblock(fd, flags as u32), src)
@@ -308,7 +308,7 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
 pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     let id = socket_of(fd)?;
     let (name, _, iov, ctl, ctllen) = read_msghdr(msg)?;
-    let total: u64 = iov.iter().map(|v| v.1).sum();
+    let total: u64 = iov.iter().fold(0u64, |a, v| a.saturating_add(v.1));
     let mut buf = alloc::vec![0u8; total.min(1 << 20) as usize];
     let r = sock_recv(id, &mut buf, flags as u32, nonblock(fd, flags as u32))?;
     let mut off = 0;
@@ -413,7 +413,7 @@ fn timeval_ms(v: &[u8]) -> Result<u64, i64> {
     let usec = i64::from_ne_bytes(v[8..16].try_into().unwrap());
     if !(0..1_000_000).contains(&usec) { return Err(EDOM); }
     if sec < 0 { return Ok(0); }
-    Ok((sec as u64).saturating_mul(1000) + (usec as u64).div_ceil(1000))
+    Ok((sec as u64).saturating_mul(1000).saturating_add((usec as u64).div_ceil(1000)))
 }
 
 pub fn sys_setsockopt(fd: u64, level: u64, opt: u64, val: u64, len: u64) -> SysResult {

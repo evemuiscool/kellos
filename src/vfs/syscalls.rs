@@ -212,15 +212,19 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::IOCTL => sys_ioctl(a0, a1, a2),
         nr::FLOCK => get_file(a0).map(|_| 0), // advisory locks: accepted, not enforced
         nr::SENDFILE => sys_sendfile(a0, a1, a2, a3),
-        nr::POLL => sys_poll(a0, a1, if (a2 as i64) < 0 { None } else { Some(a2) }),
+        nr::POLL => sys_poll(a0, a1, if (a2 as i32) < 0 { None } else { Some(a2 as i32 as u64) }), // int timeout
         nr::PPOLL => {
-            let t = if a2 == 0 { None } else { match read_user::<[u64; 2]>(a2) { Ok([s, ns]) => Some(s * 1000 + ns / 1_000_000), Err(e) => return Some(Err(e)) } };
+            let t = if a2 == 0 { None } else { match read_user::<[u64; 2]>(a2) { Ok(ts) => match crate::syscall::timespec_ns(ts) { Ok(ns) => Some(ns.div_ceil(1_000_000)), Err(e) => return Some(Err(e)) }, Err(e) => return Some(Err(e)) } };
             sys_poll(a0, a1, t)
         }
         nr::SELECT | nr::PSELECT6 => {
             let t = if a4 == 0 { None } else {
                 match read_user::<[u64; 2]>(a4) {
-                    Ok([s, sub]) => Some(s * 1000 + if n == nr::SELECT { sub / 1000 } else { sub / 1_000_000 }),
+                    Ok(t) => {
+                        let ms = if n == nr::SELECT { crate::syscall::timeval_us(t).map(|us| us.div_ceil(1000)) }
+                                 else { crate::syscall::timespec_ns(t).map(|ns| ns.div_ceil(1_000_000)) };
+                        match ms { Ok(ms) => Some(ms), Err(e) => return Some(Err(e)) }
+                    }
                     Err(e) => return Some(Err(e)),
                 }
             };
@@ -796,7 +800,7 @@ fn poll_wait(files: &[FileRef], timeout_ms: Option<u64>, mut ready: impl FnMut()
     }
     let mut queues: Vec<&crate::sync::WaitQueue> = statics;
     queues.extend(shared.iter().map(|q| &**q));
-    let deadline = timeout_ms.map(|ms| crate::time::monotonic_ns() + ms * 1_000_000);
+    let deadline = timeout_ms.map(|ms| crate::time::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000)));
     let intr = if timeout_ms.is_none() { ERESTARTNOHAND } else { EINTR };
     let mut result = Ok(0);
     process::wait_interruptible(&queues, deadline, intr, || {

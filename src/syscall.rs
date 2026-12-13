@@ -1038,10 +1038,21 @@ fn sys_clock_gettime(clock: u64, ts: u64) -> SysResult {
     Ok(0)
 }
 
+/// A user `struct timespec` as nanoseconds: EINVAL for a negative second count or a
+/// nanosecond field outside 0..1e9 (Linux timespec64_valid); huge values saturate.
+pub fn timespec_ns([sec, nsec]: [u64; 2]) -> Result<u64, i64> {
+    if (sec as i64) < 0 || nsec >= 1_000_000_000 { return Err(EINVAL); }
+    Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
+}
+
+/// A user `struct timeval` as microseconds, validated and saturating like timespec_ns.
+pub fn timeval_us([sec, usec]: [u64; 2]) -> Result<u64, i64> {
+    if (sec as i64) < 0 || usec >= 1_000_000 { return Err(EINVAL); }
+    Ok(sec.saturating_mul(1_000_000).saturating_add(usec))
+}
+
 fn sys_nanosleep(req: u64) -> SysResult {
-    let [sec, nsec]: [u64; 2] = read_user(req)?;
-    if nsec >= 1_000_000_000 { return Err(EINVAL); }
-    let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
+    let ns = timespec_ns(read_user(req)?)?;
     process::sleep_until_ns(crate::time::monotonic_ns().saturating_add(ns)).map(|_| 0)
 }
 
@@ -1071,7 +1082,8 @@ fn sys_getrandom(buf: u64, len: u64) -> SysResult {
 fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
     if which != 0 { return Err(EINVAL); } // ITIMER_REAL only
     let [is, ius, vs, vus]: [u64; 4] = read_user(new)?;
-    let (left, iv) = signal::set_alarm(vs * 1_000_000 + vus, is * 1_000_000 + ius);
+    let (value, interval) = (timeval_us([vs, vus])?, timeval_us([is, ius])?);
+    let (left, iv) = signal::set_alarm(value, interval);
     if old != 0 { write_user(old, [iv / 1_000_000, iv % 1_000_000, left / 1_000_000, left % 1_000_000])?; }
     Ok(0)
 }
@@ -1164,8 +1176,7 @@ fn sys_syslog(action: u64, buf: u64, len: u64) -> SysResult {
 
 fn sys_clock_nanosleep(clock: u64, flags: u64, req: u64) -> SysResult {
     const TIMER_ABSTIME: u64 = 1;
-    let [sec, nsec]: [u64; 2] = read_user(req)?;
-    let want = sec * 1_000_000_000 + nsec;
+    let want = timespec_ns(read_user(req)?)?;
     let rel_ns = if flags & TIMER_ABSTIME != 0 {
         let now = if clock == 0 { crate::time::realtime_ns() } else { crate::time::monotonic_ns() };
         want.saturating_sub(now)
