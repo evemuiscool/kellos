@@ -148,7 +148,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Python `ctypes`, `ssl` ❌
 - pip ❌
 - Rust toolchain (host's rustc + cargo, proc macros, build scripts; gcc/ld) ✅
-- Native Rust toolchain (`x86_64-unknown-rustos` target, rustc built for rust-os) ❌
+- Native Rust toolchain (`x86_64-unknown-rustos`: rustc, cargo, rustdoc, rustfmt, rust-lld built for rust-os) ✅
 - Persistent bash history ✅
 - GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
