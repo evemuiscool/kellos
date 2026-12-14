@@ -204,7 +204,7 @@ fn f_persistence_lives_on_the_mbr_data_partition() {
         echo not a kernel > /tmp/k3\n\
         kellos-install-kernel /tmp/k1 || echo FAIL1\n\
         kellos-install-kernel /tmp/k2 || echo FAIL2\n\
-        kellos-install-kernel /tmp/k3 && echo FAIL3\n\
+        kellos-install-kernel /tmp/k3 2>&1 && echo FAIL3\n\
         cat /boot/kernel-x86_64.prev; echo\n\
         kellos-install-kernel --rollback || echo FAIL4\n\
         kellos-install-kernel --status\n\
