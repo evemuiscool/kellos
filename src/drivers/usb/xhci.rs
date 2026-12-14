@@ -17,7 +17,9 @@
 //! GET_DESCRIPTOR(device) (the first 8 bytes on full speed to learn EP0's max packet,
 //! fixed with Evaluate Context), GET_DESCRIPTOR(configuration), SET_CONFIGURATION.
 //! - HID boot keyboards (class 3/1/1) and mice (3/1/2), every such interface of a
-//!   device (a wireless receiver often has both): SET_PROTOCOL(boot), SET_IDLE(0),
+//!   device (a wireless receiver often has both): SET_PROTOCOL (boot for keyboards;
+//!   report for mice whose report descriptor parses, for the wheel and the side
+//!   buttons, see hid.rs), SET_IDLE(0),
 //!   Configure Endpoint for its interrupt-IN endpoint, then one Normal TRB at a time on
 //!   it; each completed report goes to hid.rs (keyboards: scancodes; mice: the input
 //!   layer, /dev/input/eventN, registered as the mouse is configured and unregistered
@@ -232,8 +234,9 @@ enum HidKind {
     /// The previous report (key changes are found by comparing); its set-1 decoder and
     /// input-layer device (None if there was no room) for /dev/input/eventN.
     Keyboard { prev: [u8; 8], dec: crate::drivers::input::kbd::Set1, input: Option<crate::drivers::input::Handle> },
-    /// None if the input layer had no room for it.
-    Mouse { input: Option<crate::drivers::input::Handle> },
+    /// None if the input layer had no room for it. `layout`: the report-protocol layout
+    /// from its report descriptor (wheel, side buttons); None: boot protocol.
+    Mouse { input: Option<crate::drivers::input::Handle>, layout: Option<hid::MouseLayout> },
 }
 
 /// A HID boot interface's interrupt-IN endpoint.
@@ -246,7 +249,7 @@ impl HidIn {
 
 /// A HID boot interface found in the configuration descriptor.
 #[derive(Clone, Copy)]
-struct HidDesc { iface: u8, protocol: u8, ep: u8, mps: u16, interval: u8 }
+struct HidDesc { iface: u8, protocol: u8, ep: u8, mps: u16, interval: u8, rdesc_len: u16 }
 
 struct UsbDev {
     slot: u8,
@@ -447,8 +450,9 @@ impl Xhci {
                 let mut action = 0;
                 if e.code == CC_SUCCESS || e.code == CC_SHORT_PACKET {
                     let n = (k.len as u32).saturating_sub(e.len) as usize;
-                    let mut rep = [0u8; 8];
-                    let n = n.min(8);
+                    // Report-protocol mice can send more than a boot report's 8 bytes.
+                    let mut rep = [0u8; 64];
+                    let n = n.min(64);
                     unsafe { core::ptr::copy_nonoverlapping(k.buf.0 as *const u8, rep.as_mut_ptr(), n) };
                     REPORTS.fetch_add(1, Ordering::Relaxed);
                     match &mut k.kind {
@@ -460,8 +464,9 @@ impl Xhci {
                                 a
                             });
                         }
-                        HidKind::Mouse { input } => {
-                            if let (Some(h), Some(r)) = (input, hid::mouse_report(&rep[..n])) { h.report_mouse(r); }
+                        HidKind::Mouse { input, layout } => {
+                            let r = match layout { Some(l) => l.decode(&rep[..n]), None => hid::mouse_report(&rep[..n]) };
+                            if let (Some(h), Some(r)) = (input, r) { h.report_mouse(r); }
                         }
                     }
                 } else {
@@ -679,8 +684,8 @@ impl Xhci {
                     hid::cancel_repeat();
                     if let Some(i) = input { crate::drivers::input::unregister(i); }
                 }
-                HidKind::Mouse { input: Some(i) } => crate::drivers::input::unregister(i),
-                HidKind::Mouse { input: None } => {}
+                HidKind::Mouse { input: Some(i), .. } => crate::drivers::input::unregister(i),
+                HidKind::Mouse { input: None, .. } => {}
             }
         }
     }
@@ -772,6 +777,8 @@ impl Xhci {
         let mut hub = class == 9;
         // The current interface's boot protocol (1 keyboard, 2 mouse), if it's one.
         let (mut cur_if, mut cur_hid, mut cur_msc) = (0u8, None::<u8>, false);
+        // Its report descriptor's length, from the HID descriptor (0 if none was seen).
+        let mut cur_rdesc = 0u16;
         let mut msc = storage::MscDesc::default();
         let mut i = 0;
         while i + 2 <= cfg.len() {
@@ -783,16 +790,23 @@ impl Xhci {
                     cur_if = b[2];
                     // HID (3), boot subclass (1), keyboard or mouse; alternate setting 0.
                     cur_hid = (b[3] == 0 && b[5] == 3 && b[6] == 1 && matches!(b[7], 1 | 2)).then_some(b[7]);
+                    cur_rdesc = 0;
                     // SCSI transparent command set (6) over bulk-only transport (0x50).
                     cur_msc = b[3] == 0 && b[5] == 8 && b[6] == 6 && b[7] == 0x50 && msc.iface.is_none();
                     if cur_msc { msc.iface = Some(cur_if); }
                     if b[5] == 9 { hub = true; }
                 }
+                // HID descriptor: the class descriptors that follow; the report one (0x22).
+                0x21 if len >= 9 && cur_hid.is_some() => {
+                    for d in b[6..].chunks_exact(3).take(b[5] as usize) {
+                        if d[0] == 0x22 { cur_rdesc = u16::from_le_bytes([d[1], d[2]]); break; }
+                    }
+                }
                 // The interface's first interrupt-IN endpoint.
                 5 if len >= 7 && b[2] & 0x80 != 0 && b[3] & 3 == 3 && cur_hid.is_some()
                     && !hids.iter().any(|h| h.iface == cur_if) => {
                     hids.push(HidDesc { iface: cur_if, protocol: cur_hid.unwrap_or(0), ep: b[2],
-                        mps: u16::from_le_bytes([b[4], b[5]]) & 0x7FF, interval: b[6] });
+                        mps: u16::from_le_bytes([b[4], b[5]]) & 0x7FF, interval: b[6], rdesc_len: cur_rdesc });
                 }
                 5 if len >= 7 && cur_msc && b[3] & 3 == 2 => {
                     let ep = (b[2], u16::from_le_bytes([b[4], b[5]]) & 0x7FF, 0u8);
@@ -843,11 +857,25 @@ impl Xhci {
         Ok(())
     }
 
-    /// Start a HID boot keyboard or mouse interface: boot protocol, its interrupt-IN
-    /// endpoint, the first transfer; a mouse is registered with the input layer.
+    /// A mouse interface's layout from its report descriptor (GET_DESCRIPTOR(report)),
+    /// if it has one we understand.
+    fn mouse_layout(&mut self, di: usize, h: &HidDesc) -> Option<hid::MouseLayout> {
+        let len = if h.rdesc_len == 0 { 512 } else { h.rdesc_len.min(4096) } as usize;
+        let mut desc = alloc::vec![0u8; len];
+        let got = self.control(di, 0x81, 6, 0x22 << 8, h.iface as u16, &mut desc).ok()?;
+        hid::parse_mouse_layout(&desc[..got.min(len)])
+    }
+
+    /// Start a HID boot keyboard or mouse interface: keyboards in boot protocol, mice in
+    /// report protocol when their report descriptor parses (for the wheel and the side
+    /// buttons), else boot protocol; its interrupt-IN endpoint, the first transfer; a
+    /// mouse is registered with the input layer.
     fn setup_hid(&mut self, di: usize, h: HidDesc, ids: crate::drivers::input::InputId) -> Result<(), &'static str> {
-        let HidDesc { iface, protocol, ep, mps, interval } = h;
-        let _ = self.control(di, 0x21, 0x0B, 0, iface as u16, &mut []); // SET_PROTOCOL(boot)
+        let HidDesc { iface, protocol, ep, mps, interval, .. } = h;
+        let layout = if protocol == 2 { self.mouse_layout(di, &h) } else { None };
+        // SET_PROTOCOL: 1 report, 0 boot. Report is the default after configuration, but
+        // set it anyway (some firmware leaves a device in boot protocol).
+        let _ = self.control(di, 0x21, 0x0B, layout.is_some() as u16, iface as u16, &mut []);
         let _ = self.control(di, 0x21, 0x0A, 0, iface as u16, &mut []); // SET_IDLE(0): reports on change only
         let speed = self.devices[di].speed;
         let dci = (ep & 0xF) * 2 + 1;
@@ -891,14 +919,19 @@ impl Xhci {
         let kind = if keyboard {
             HidKind::Keyboard { prev: [0; 8], dec: crate::drivers::input::kbd::Set1::new(), input }
         } else {
-            HidKind::Mouse { input }
+            HidKind::Mouse { input, layout }
         };
         let mut k = HidIn { dci, ring, buf, len, kind };
         k.ring.push([buf.1 as u32, (buf.1 >> 32) as u32, len as u32, TRB_NORMAL << 10 | 1 << 5 | 1 << 2]);
         self.devices[di].hid.push(k);
         self.ring_doorbell(slot, dci as u32);
-        serial_println!("[usb] {}: slot {}: HID boot {} on endpoint {:#x}, interval 2^{} x 125 us", self.index, slot,
-            if protocol == 1 { "keyboard" } else { "mouse" }, ep, ivl);
+        serial_println!("[usb] {}: slot {}: HID {} on endpoint {:#x}, interval 2^{} x 125 us", self.index, slot,
+            match (protocol, layout) {
+                (1, _) => "boot keyboard",
+                (_, Some(l)) if l.wheel.is_some() => "mouse (report protocol, wheel)",
+                (_, Some(_)) => "mouse (report protocol)",
+                _ => "boot mouse",
+            }, ep, ivl);
         Ok(())
     }
 
