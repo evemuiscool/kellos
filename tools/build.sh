@@ -19,6 +19,7 @@
 #   2. tools/build-busybox.sh        BusyBox  } user/prebuilt, embedded in the kernel;
 #      tools/build-python.sh         CPython + ncurses } sources downloaded into
 #      tools/build-bash.sh           bash     } third_party/
+#      tools/build-disktools.sh      e2fsprogs, dosfstools, sfdisk (/usr/sbin)
 #      tools/build-dynamic.sh        musl + Kellos libc dynamic linkers
 #   3. tools/build-nvidia.sh         with --nvidia: target/nvidia/nv-kernel.o
 #   4. kellos-gui                    cloned into KELLOS_GUI if it isn't there
@@ -93,6 +94,10 @@ else
   echo "python: built"
 fi
 if $deps || [ ! -x "$pb/bash" ]; then bash tools/build-bash.sh; else echo "bash: built"; fi
+if $deps || [ ! -x "$pb/disktools/usr/sbin/resize2fs" ] || [ ! -x "$pb/disktools/usr/sbin/sfdisk" ]; then
+  bash tools/build-disktools.sh >/dev/null
+fi
+echo "disk tools: $(ls "$pb/disktools/usr/sbin" | tr '\n' ' ')"
 if $deps || [ ! -e "$pb/dynroot/lib/ld-musl-x86_64.so.1" ] || [ ! -e "$pb/dynroot/lib/ld-kellos-x86_64.so.1" ]; then
   bash tools/build-dynamic.sh
 else

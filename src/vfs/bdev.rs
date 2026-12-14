@@ -188,6 +188,29 @@ impl Bdev {
 
 // ---------------- block device files ----------------
 
+const BLKROGET: u64 = 0x125E;
+const BLKRRPART: u64 = 0x125F;
+const BLKGETSIZE: u64 = 0x1260;
+const BLKFLSBUF: u64 = 0x1261;
+const BLKSSZGET: u64 = 0x1268;
+const BLKIOMIN: u64 = 0x1278;
+const BLKIOOPT: u64 = 0x1279;
+const BLKALIGNOFF: u64 = 0x127A;
+const BLKPBSZGET: u64 = 0x127B;
+const BLKDISCARDZEROES: u64 = 0x127C;
+const BLKGETSIZE64: u64 = 0x80081272;
+const HDIO_GETGEO: u64 = 0x0301;
+/// Kellos's own: make this whole disk writable (`BlockDevice::unlock`; only on an
+/// installer boot image). _IO('K', 0x01).
+pub const KELLOS_BLKUNLOCK: u64 = 0x4B01;
+
+/// A partition's first sector on its disk (from the device name's index and the table).
+fn partition_start(dev: &Arc<BlockDevice>) -> Option<u64> {
+    let disk = dev.disk()?;
+    let idx: u32 = dev.name().rsplit_once("-part")?.1.parse().ok()?;
+    crate::block::scan_partitions(disk).ok()?.into_iter().find(|p| p.index == idx).map(|p| p.start)
+}
+
 /// /dev/sda etc.: the device's bytes, through the buffer cache. Writable only if the
 /// device is (block.rs's policy), nothing is mounted from it and it isn't swap.
 struct BdevFile(Arc<Bdev>);
@@ -234,11 +257,55 @@ impl FileOps for BdevFile {
         Ok(*pos)
     }
     fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> {
-        const BLKGETSIZE64: u64 = 0x80081272;
-        const BLKSSZGET: u64 = 0x1268;
+        let dev = &self.0.dev;
         match cmd {
-            BLKGETSIZE64 => { crate::syscall::write_user(arg, self.0.dev.sectors() * 512)?; Ok(0) }
-            BLKSSZGET => { crate::syscall::write_user(arg, 512u32)?; Ok(0) }
+            BLKGETSIZE64 => { crate::syscall::write_user(arg, dev.sectors() * 512)?; Ok(0) }
+            BLKGETSIZE => { crate::syscall::write_user(arg, dev.sectors())?; Ok(0) }
+            BLKSSZGET | BLKPBSZGET | BLKIOMIN => { crate::syscall::write_user(arg, 512u32)?; Ok(0) }
+            BLKIOOPT | BLKALIGNOFF => { crate::syscall::write_user(arg, 0u32)?; Ok(0) }
+            BLKROGET => { crate::syscall::write_user(arg, dev.read_only() as u32)?; Ok(0) }
+            BLKDISCARDZEROES => { crate::syscall::write_user(arg, 0u32)?; Ok(0) }
+            HDIO_GETGEO => {
+                // struct hd_geometry { u8 heads, sectors; u16 cylinders; unsigned long start }
+                let start = match dev.disk() { Some(_) => partition_start(dev).unwrap_or(0), None => 0 };
+                let cyl = (dev.sectors() / (255 * 63)).min(0xFFFF) as u16;
+                let mut g = [0u8; 16];
+                g[0] = 255; g[1] = 63;
+                g[2..4].copy_from_slice(&cyl.to_le_bytes());
+                g[8..16].copy_from_slice(&start.to_le_bytes());
+                crate::syscall::write_user(arg, g)?;
+                Ok(0)
+            }
+            BLKFLSBUF => {
+                if crate::cred::current().euid != 0 { return Err(EACCES); }
+                self.0.sync()?;
+                self.0.flush()?;
+                self.0.mapping.invalidate_clean();
+                Ok(0)
+            }
+            BLKRRPART => {
+                if crate::cred::current().euid != 0 { return Err(EACCES); }
+                if dev.disk().is_some() { return Err(EINVAL); }
+                self.0.sync()?;
+                let mounts = super::mount::mounts();
+                let busy = |p: &Arc<BlockDevice>| {
+                    let n = devno_of(p);
+                    mounts.iter().any(|m| m.sb.dev == n) || crate::mm::swap::is_swap_device(p)
+                };
+                let old: Vec<alloc::string::String> = dev.partitions().iter().map(|p| p.name()).collect();
+                dev.rescan(busy).map_err(|e| if e == "a partition is in use" { EBUSY } else { EINVAL })?;
+                // The whole disk's cached sectors may hold the old table.
+                self.0.mapping.invalidate_clean();
+                for n in &old { super::devfs::remove_block_node(n); }
+                super::devfs::add_block_devices();
+                Ok(0)
+            }
+            KELLOS_BLKUNLOCK => {
+                if crate::cred::current().euid != 0 { return Err(EACCES); }
+                dev.unlock().map_err(|e| { crate::serial_println!("[block] unlock {}: {}", dev.name(), e); EPERM })?;
+                super::devfs::refresh_block_modes();
+                Ok(0)
+            }
             _ => Err(ENOTTY),
         }
     }

@@ -104,21 +104,34 @@ pub struct BlockDevice {
     dirty: AtomicBool,
     /// For partitions: which of Kellos's own partitions this is, if any (`identify`).
     role: Option<Role>,
+    /// Made writable as a whole by the installer (`unlock`).
+    unlocked: AtomicBool,
+    /// A partition dropped by a rescan of its disk (`rescan`): every access fails. It
+    /// keeps its place in the device list, which device numbers index.
+    gone: AtomicBool,
+    /// For partitions: their disk.
+    disk: Option<Arc<BlockDevice>>,
 }
 
 /// A driver's copy of its disk's write windows (`BlockDriver::set_write_windows`),
 /// for the drivers' own check: a write to a read-only disk must lie inside one.
-pub struct DriverWindows(spin::Once<Vec<(u64, u64)>>);
+pub struct DriverWindows(SpinLock<Vec<(u64, u64)>>);
 
 impl DriverWindows {
-    pub const fn new() -> Self { DriverWindows(spin::Once::new()) }
-    pub fn set(&self, w: &[(u64, u64)]) { self.0.call_once(|| w.to_vec()); }
+    pub const fn new() -> Self { DriverWindows(SpinLock::new(Vec::new())) }
+    /// Set by `wrap`, and again by `BlockDevice::unlock` (the whole disk).
+    pub fn set(&self, w: &[(u64, u64)]) {
+        let w = w.to_vec();
+        x86_64::instructions::interrupts::without_interrupts(|| *self.0.lock() = w);
+    }
     /// Does `[lba, lba + sectors)` lie inside one window?
     pub fn allows(&self, lba: u64, sectors: u64) -> bool {
-        self.0.get().is_some_and(|v| v.iter().any(|&(f, c)| lba >= f && lba.checked_add(sectors).is_some_and(|e| e <= f + c)))
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            self.0.lock().iter().any(|&(f, c)| lba >= f && lba.checked_add(sectors).is_some_and(|e| e <= f.saturating_add(c)))
+        })
     }
     /// Any windows at all (then flushes are allowed: they write nothing themselves).
-    pub fn any(&self) -> bool { self.0.get().is_some_and(|v| !v.is_empty()) }
+    pub fn any(&self) -> bool { x86_64::instructions::interrupts::without_interrupts(|| !self.0.lock().is_empty()) }
 }
 
 impl Default for DriverWindows { fn default() -> Self { Self::new() } }
@@ -146,12 +159,19 @@ impl BlockDevice {
             DiskKind::Ram => false,
             DiskKind::Partition => parent_ro,
         };
-        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new(), dirty: AtomicBool::new(false), role: None }
+        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new(), dirty: AtomicBool::new(false), role: None,
+            unlocked: AtomicBool::new(false), gone: AtomicBool::new(false), disk: None }
     }
 
     /// Which of Kellos's own partitions this is (log or data), if any. Decided by
     /// `wrap` from the partition table and, on MBR, the filesystem label.
-    pub fn role(&self) -> Option<Role> { self.role }
+    pub fn role(&self) -> Option<Role> { if self.is_gone() { None } else { self.role } }
+    /// Dropped by a rescan of its disk.
+    pub fn is_gone(&self) -> bool { self.gone.load(Ordering::Acquire) }
+    /// For partitions: the disk.
+    pub fn disk(&self) -> Option<&Arc<BlockDevice>> { self.disk.as_ref() }
+    /// Unlocked by the installer (`unlock`).
+    pub fn is_unlocked(&self) -> bool { self.unlocked.load(Ordering::Acquire) }
 
     pub fn name(&self) -> String { self.drv.name() }
     pub fn sectors(&self) -> u64 { self.drv.sectors() }
@@ -162,14 +182,15 @@ impl BlockDevice {
     pub fn gpt_type(&self) -> Option<[u8; 16]> { self.drv.gpt_type() }
     pub fn mbr_type(&self) -> Option<u8> { self.drv.mbr_type() }
     /// Writes refused (see the module docs), apart from the write window.
-    pub fn read_only(&self) -> bool { self.read_only }
+    pub fn read_only(&self) -> bool { self.read_only && !self.is_unlocked() }
     /// The write windows of a read-only disk (empty for most).
     pub fn write_windows(&self) -> &[(u64, u64)] { self.write_windows.get().map(|v| v.as_slice()).unwrap_or(&[]) }
     /// Flush the device's write cache if anything was written since the last flush.
     /// Every write before this call is durable when it returns Ok. (Writes are
     /// synchronous: a write that has returned is in the device, maybe in its cache.)
     pub fn flush(&self) -> Result<(), &'static str> {
-        if self.read_only && self.write_windows().is_empty() { return Ok(()); }
+        if self.is_gone() { return Err("device is gone"); }
+        if self.read_only() && self.write_windows().is_empty() { return Ok(()); }
         // Cleared before the command: a write racing with it marks the device again.
         if !self.dirty.swap(false, Ordering::AcqRel) { return Ok(()); }
         FLUSHES.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +207,7 @@ impl BlockDevice {
 
     /// Read `buf.len() / 512` sectors at `lba`.
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        if self.is_gone() { return Err("device is gone"); }
         check(self.sectors(), lba, buf.len())?;
         self.drv.read(lba, buf)
     }
@@ -199,7 +221,8 @@ impl BlockDevice {
         let in_window = self.write_windows().iter().any(|&(first, count)| {
             lba >= first && lba.checked_add(n).is_some_and(|end| end <= first + count)
         });
-        if self.read_only && !in_window {
+        if self.is_gone() { return Err("device is gone"); }
+        if self.read_only() && !in_window {
             WRITES_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err("device is read-only");
         }
@@ -315,6 +338,7 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
                     if role.is_some() { windows.push((p.start, p.count)); }
                     let mut pd = BlockDevice::new(Arc::new(p), d.read_only() && role.is_none());
                     pd.role = role;
+                    pd.disk = Some(d.clone());
                     out.push(Arc::new(pd));
                 }
                 if !windows.is_empty() {
@@ -428,7 +452,71 @@ pub fn devices() -> Vec<Arc<BlockDevice>> {
     x86_64::instructions::interrupts::without_interrupts(|| DEVICES.lock().clone())
 }
 
-pub fn find(name: &str) -> Option<Arc<BlockDevice>> { devices().into_iter().find(|d| d.name() == name) }
+pub fn find(name: &str) -> Option<Arc<BlockDevice>> { devices().into_iter().find(|d| !d.is_gone() && d.name() == name) }
+
+// ---------- the installer: whole-disk writes and partition table changes ----------
+
+/// Is this boot image an installer (tools/mkinstaller.sh puts this file in its ramdisk)?
+/// Only then may a disk be unlocked. The installer removes the file from the copy of
+/// the ramdisk it installs, so an installed Kellos never unlocks a disk.
+pub const INSTALLER_MARKER: &str = "/disk/etc/kellos-installer";
+
+pub fn installer_mode() -> bool {
+    cfg!(feature = "real-disk-writes") || crate::persist::read(INSTALLER_MARKER).is_some()
+}
+
+impl BlockDevice {
+    /// Make a whole disk (and its partitions) writable, for the installer to partition
+    /// it (the `KELLOS_BLKUNLOCK` ioctl). Refused unless `installer_mode()`, and for
+    /// anything but a whole physical or USB disk. Lasts until reboot.
+    pub fn unlock(self: &Arc<Self>) -> Result<(), &'static str> {
+        if !matches!(self.kind, DiskKind::Physical | DiskKind::Usb) { return Err("not a whole disk"); }
+        if !installer_mode() { return Err("not an installer boot image"); }
+        if self.is_unlocked() { return Ok(()); }
+        self.drv.set_write_windows(&[(0, self.sectors())]);
+        self.unlocked.store(true, Ordering::Release);
+        for p in devices().iter().filter(|p| p.disk.as_ref().is_some_and(|d| Arc::ptr_eq(d, self))) {
+            p.unlocked.store(true, Ordering::Release);
+        }
+        crate::serial_println!("[block] {}: unlocked for the installer: the whole disk is writable", self.name());
+        Ok(())
+    }
+
+    /// The disk's partitions now (not gone).
+    pub fn partitions(self: &Arc<Self>) -> Vec<Arc<BlockDevice>> {
+        devices().into_iter().filter(|p| !p.is_gone() && p.disk.as_ref().is_some_and(|d| Arc::ptr_eq(d, self))).collect()
+    }
+
+    /// Read the partition table again (BLKRRPART), after the installer changed it. Only
+    /// for unlocked disks; `busy` says whether a partition is in use (mounted, swap):
+    /// then nothing changes. The old partition devices are dropped (`gone`) and new ones
+    /// registered, with roles decided afresh.
+    pub fn rescan(self: &Arc<Self>, busy: impl Fn(&Arc<BlockDevice>) -> bool) -> Result<usize, &'static str> {
+        if !self.is_unlocked() { return Err("not unlocked"); }
+        let old = self.partitions();
+        if old.iter().any(|p| busy(p)) { return Err("a partition is in use"); }
+        let parts = scan_partitions(self)?;
+        for p in &old { p.gone.store(true, Ordering::Release); }
+        let ranges: Vec<(u32, u64, u64)> = parts.iter().map(|p| (p.index, p.start, p.count)).collect();
+        let (mut log, mut data, mut boot) = (false, false, false);
+        let n = parts.len();
+        for p in parts {
+            let role = match identify(self, &p, &ranges) {
+                Some(Role::KellosLog) if !log => { log = true; Some(Role::KellosLog) }
+                Some(Role::KellosData) if !data => { data = true; Some(Role::KellosData) }
+                Some(Role::KellosBoot) if !boot => { boot = true; Some(Role::KellosBoot) }
+                _ => None,
+            };
+            let mut pd = BlockDevice::new(Arc::new(p), false);
+            pd.role = role;
+            pd.disk = Some(self.clone());
+            pd.unlocked.store(true, Ordering::Relaxed);
+            add(Arc::new(pd));
+        }
+        crate::serial_println!("[block] {}: partition table read again: {} partitions", self.name(), n);
+        Ok(n)
+    }
+}
 
 /// Find every disk: the bootloader's RAM disk, AHCI and NVMe controllers, then the
 /// legacy IDE primary slave (the ATA driver's only position, where QEMU's i440fx puts

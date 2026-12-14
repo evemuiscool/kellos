@@ -134,6 +134,12 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
         let dir = parts.iter().fold(r.clone(), |d, c| tmpfs::add_dir(&d, c, 0o755));
         tmpfs::add_static(&dir, name, *mode, data);
     }
+    for (path, target) in crate::programs::ROOT_SYMLINKS {
+        let mut parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        let Some(name) = parts.pop() else { continue };
+        let dir = parts.iter().fold(r.clone(), |d, c| tmpfs::add_dir(&d, c, 0o755));
+        tmpfs::add_symlink(&dir, name, target);
+    }
     // glibc programs, with glibc itself installed on the data disk by
     // tools/install-glibc.sh: its dynamic linker is /lib64/ld-linux-x86-64.so.2 and its
     // libraries are in /lib/x86_64-linux-gnu, as on Debian.

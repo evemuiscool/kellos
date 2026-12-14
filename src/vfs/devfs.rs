@@ -97,12 +97,29 @@ pub fn mount_on(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove a block device's node (its partition was dropped by a rescan).
+pub fn remove_block_node(name: &str) {
+    BLOCK_NODES.lock().retain(|n| n != name);
+    remove_node(name);
+}
+
+/// Update the nodes' modes after a disk was unlocked (block::BlockDevice::unlock).
+pub fn refresh_block_modes() {
+    let Some(root) = ROOT.lock().clone() else { return };
+    for d in crate::block::devices().iter().filter(|d| !d.is_gone()) {
+        if let Ok(Some(n)) = root.ops.lookup(&root, &d.name()) {
+            let mode = S_IFBLK | if d.read_only() { 0o440 } else { 0o660 };
+            n.meta.lock().mode = mode;
+        }
+    }
+}
+
 /// Nodes for block devices registered since (called after probing disks).
 pub fn add_block_devices() {
     let Some(root) = ROOT.lock().clone() else { return };
     for (i, d) in crate::block::devices().iter().enumerate() {
         let name = d.name();
-        if name.contains('/') || BLOCK_NODES.lock().contains(&name) { continue; }
+        if d.is_gone() || name.contains('/') || BLOCK_NODES.lock().contains(&name) { continue; }
         let mode = S_IFBLK | if d.read_only() { 0o440 } else { 0o660 };
         if root.ops.lookup(&root, &name).ok().flatten().is_none() {
             tmpfs::add_node(&root, &name, mode, super::bdev::devno(i));

@@ -122,15 +122,32 @@ fn main() {
     let dynroot = user.join("prebuilt/dynroot");
     println!("cargo:rerun-if-changed={}", dynroot.display());
     out += "/// Extra files for the root filesystem: (absolute path, mode, contents).\npub static ROOT_FILES: &[(&str, u32, &[u8])] = &[\n";
+    // ... and the static disk tools (tools/build-disktools.sh), the same way.
+    let disktools = user.join("prebuilt/disktools");
+    println!("cargo:rerun-if-changed={}", disktools.display());
     let mut files = Vec::new();
-    collect_files(&dynroot, &mut files);
+    let mut links = Vec::new();
+    for tree in [&dynroot, &disktools] {
+        let mut f = Vec::new();
+        collect_files(tree, &mut f);
+        for p in f {
+            let rel = p.strip_prefix(tree).unwrap().display().to_string();
+            match fs::read_link(&p) {
+                Ok(t) => links.push((rel, t.display().to_string())),
+                Err(_) => files.push((p, rel)),
+            }
+        }
+    }
     files.sort();
-    for f in &files {
+    links.sort();
+    for (f, rel) in &files {
         println!("cargo:rerun-if-changed={}", f.display());
-        let rel = f.strip_prefix(&dynroot).unwrap().display().to_string();
         let exec = fs::metadata(f).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0).unwrap_or(false);
         out += &format!("    (\"/{}\", {:#o}, include_bytes!({:?})),\n", rel, if exec { 0o755 } else { 0o644 }, f.display().to_string());
     }
+    out += "];\n";
+    out += "/// Symbolic links for the root filesystem: (absolute path, target).\npub static ROOT_SYMLINKS: &[(&str, &str)] = &[\n";
+    for (rel, t) in &links { out += &format!("    (\"/{}\", {:?}),\n", rel, t); }
     out += "];\n";
     out += &format!("/// BusyBox applets: each becomes /bin/<name> unless kellos has its own program.\npub static BUSYBOX_APPLETS: &[&str] = &[{}];\n", applet_list);
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("programs.rs"), out).unwrap();
@@ -192,7 +209,8 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() { collect_files(&p, out) } else if p.is_file() { out.push(p) }
+        let link = fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        if link { out.push(p) } else if p.is_dir() { collect_files(&p, out) } else if p.is_file() { out.push(p) }
     }
 }
 
