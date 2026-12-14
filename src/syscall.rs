@@ -519,8 +519,19 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
 /// shared handlers. Numbers without a handler are ENOSYS.
 fn kellos_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
     match crate::abi::kellos::handler(n) {
+        Some(h) if h >= crate::abi::kellos::KELLOS_ONLY_BASE => kellos_only_syscall(f, h),
         Some(h) => linux_syscall(f, h),
         None => Err(ENOSYS),
+    }
+}
+
+/// Kellos-only calls (handlers 1024.., src/abi/kellos.tbl). Only the Kellos table
+/// leads here.
+fn kellos_only_syscall(f: &mut SyscallFrame, h: u64) -> SysResult {
+    use crate::abi::kellos::SYS_KELLOS_ABI_INFO;
+    match h {
+        SYS_KELLOS_ABI_INFO => crate::abi::info::sys_kellos_abi_info(f.rdi, f.rsi),
+        _ => Err(ENOSYS),
     }
 }
 
@@ -1015,7 +1026,7 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
 
 fn sys_uname(buf: u64) -> SysResult {
     let mut out = [0u8; 65 * 6];
-    let fields: [&[u8]; 6] = [b"kellos", b"kellos", b"0.2.0", b"#1 kellos", b"x86_64", b"(none)"];
+    let fields: [&[u8]; 6] = [b"kellos", b"kellos", crate::abi::KERNEL_RELEASE.as_bytes(), b"#1 kellos", b"x86_64", b"(none)"];
     for (i, f) in fields.iter().enumerate() { out[i * 65..i * 65 + f.len()].copy_from_slice(f); }
     copy_to_user(buf, &out)?;
     Ok(0)

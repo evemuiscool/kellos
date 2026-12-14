@@ -12,6 +12,8 @@
 #                               dynamic linker + C library of Kellos-native C programs
 #     usr/lib/kplugin.so        test library built against it, loaded by kclibtest
 #     usr/bin/kclibtest, kclibtest-static   user/kellos/kclibtest.c built with kellos-gcc
+#     usr/bin/kabiinfo, kabiinfo-static, labiinfo   user/kellos/abiinfo.c: kellos_abi_info
+#                               through the Kellos libc, and as raw syscall 1024 from musl
 # Downloads musl into third_party/ on first run (shared with tools/build-busybox.sh).
 set -euo pipefail
 MUSL=musl-1.2.5
@@ -48,6 +50,8 @@ d=$root/user/dyn
 # the ABI note into the main executable only.
 "${cc[@]}" -fPIE -pie "$d/dynabi.c" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/dynabi"
 "${cc[@]}" -fPIE -pie "$d/dynabi.c" "$root/user/kellos/note.S" -L"$out/usr/lib" -ldemo -o "$out/usr/bin/kdynabi"
+# A Linux musl program making the Kellos-only system call 1024 itself: ENOSYS.
+"${cc[@]}" -fPIE -pie "$root/user/kellos/abiinfo.c" -o "$out/usr/bin/labiinfo"
 
 # The Kellos C library (musl fork) and programs built against it: Kellos-native without
 # anything added, since its start files carry the Kellos ABI note. ld-musl stays: Linux
@@ -60,5 +64,8 @@ kcc=("$kl/bin/kellos-gcc" -O2 -Wall -Wextra -g0)
 "${kcc[@]}" -fPIC -shared "$root/user/kellos/kplugin.c" -o "$out/usr/lib/kplugin.so"
 "${kcc[@]}" -fPIE -pie -pthread "$root/user/kellos/kclibtest.c" -o "$out/usr/bin/kclibtest"
 "${kcc[@]}" -static -pthread -DKCLIB_STATIC "$root/user/kellos/kclibtest.c" -o "$out/usr/bin/kclibtest-static"
+# kellos_abi_info() through the Kellos libc (<kellos/abi.h>), dynamic and static.
+"${kcc[@]}" -fPIE -pie "$root/user/kellos/abiinfo.c" -o "$out/usr/bin/kabiinfo"
+"${kcc[@]}" -static "$root/user/kellos/abiinfo.c" -o "$out/usr/bin/kabiinfo-static"
 strip "$out"/usr/bin/* "$out"/usr/lib/*
 find "$out" -type f | sort | sed "s|$out||"

@@ -118,6 +118,67 @@ index 901dff6..deec7cb 100644
  
  int main();
  weak void _init();
+diff --git a/include/kellos/abi.h b/include/kellos/abi.h
+new file mode 100644
+index 0000000..b0d0099
+--- /dev/null
++++ b/include/kellos/abi.h
+@@ -0,0 +1,55 @@
++/* Kellos libc: the Kellos ABI, as programs see it (see docs/abi.md in the Kellos tree).
++ *
++ * kellos_abi_info() asks the kernel about the Kellos ABI the program runs and what the
++ * system has. It is a Kellos-only system call (SYS_kellos_abi_info, number 1024): it
++ * exists only for programs with the Kellos personality, i.e. programs built against
++ * this C library or for x86_64-unknown-kellos. Linux programs calling number 1024 get
++ * ENOSYS. */
++#ifndef _KELLOS_ABI_H
++#define _KELLOS_ABI_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* The ABI version of programs built against this library (their ELF note's). */
++#define KELLOS_ABI_VERSION 1
++
++/* kellos_abi_info.personality */
++#define KELLOS_PERSONALITY_LINUX  0
++#define KELLOS_PERSONALITY_KELLOS 1
++
++/* kellos_abi_info.features */
++#define KELLOS_FEATURE_LINUX_ABI   (1ULL << 0) /* runs unmodified Linux x86_64 programs */
++#define KELLOS_FEATURE_FRAMEBUFFER (1ULL << 1) /* a framebuffer console */
++#define KELLOS_FEATURE_NVIDIA_GPU  (1ULL << 2) /* NVIDIA GPU driver bound to a GPU */
++#define KELLOS_FEATURE_IOMMU       (1ULL << 3) /* DMA goes through an IOMMU */
++#define KELLOS_FEATURE_SOUND       (1ULL << 4) /* a sound card */
++#define KELLOS_FEATURE_SWAP        (1ULL << 5) /* swap space is active */
++
++/* The kernel fills min(len, sizeof) bytes and returns that count; `size` is the size
++ * of the kernel's structure (fields are only ever added at the end). */
++struct kellos_abi_info {
++	uint32_t size;          /* the kernel's sizeof(struct kellos_abi_info) */
++	uint32_t abi_version;   /* Kellos ABI version this process runs */
++	uint32_t abi_min;       /* oldest Kellos ABI version the kernel runs */
++	uint32_t abi_max;       /* newest */
++	uint32_t personality;   /* KELLOS_PERSONALITY_* (always KELLOS) */
++	uint32_t cpus;          /* CPUs online */
++	uint64_t features;      /* KELLOS_FEATURE_* */
++	char release[32];       /* kernel release, NUL-terminated */
++	char build_id[64];      /* kernel build: "<commit>[-dirty] <profile>" */
++};
++
++/* Fill *buf (len bytes). Returns the number of bytes filled, or -1 with errno set:
++ * EINVAL (len < 8), EFAULT, ENOSYS (not a Kellos-personality process). */
++int kellos_abi_info(struct kellos_abi_info *buf, size_t len);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
 diff --git a/ldso/dynlink.c b/ldso/dynlink.c
 index 324aa85..0108a18 100644
 --- a/ldso/dynlink.c
@@ -191,6 +252,19 @@ index 0000000..e9fe7c4
 +	".popsection\n");
 +
 +#endif
+diff --git a/src/kellos/kellos_abi_info.c b/src/kellos/kellos_abi_info.c
+new file mode 100644
+index 0000000..e888e70
+--- /dev/null
++++ b/src/kellos/kellos_abi_info.c
+@@ -0,0 +1,7 @@
++#include <kellos/abi.h>
++#include "syscall.h"
++
++int kellos_abi_info(struct kellos_abi_info *buf, size_t len)
++{
++	return syscall(SYS_kellos_abi_info, buf, len);
++}
 diff --git a/src/process/x86_64/vfork.S b/src/process/x86_64/vfork.S
 new file mode 100644
 index 0000000..b6b63fd

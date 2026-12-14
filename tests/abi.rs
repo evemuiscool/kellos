@@ -60,18 +60,21 @@ fn expect(out: &str, wants: &[&str]) {
 #[test_case]
 fn unbranded_static_is_linux() {
     // Our own static program, BusyBox (static musl) and the shell itself.
-    let (st, out) = sh("abitest; echo \"exit=$?\"\n\
+    let (st, out) = sh("abitest sys1024; echo \"exit=$?\"\n\
                         grep Abi /proc/self/status | sed 's/^/cat: /'\n\
                         echo \"shell $(grep Abi /proc/$$/status)\"\nexit 0\n");
-    expect(&out, &["abitest self abi=linux", "abitest syscalls ok", "exit=0", "cat: Abi:\tlinux", "shell Abi:\tlinux"]);
+    // Kellos-only system calls (1024..) don't exist for Linux processes: ENOSYS (38).
+    expect(&out, &["abitest self abi=linux", "abitest sys1024=-38 sys1025=-38\n", "abitest syscalls ok", "exit=0",
+                   "cat: Abi:\tlinux", "shell Abi:\tlinux"]);
     assert_eq!(st, exited(0), "{}", out);
 }
 
 #[test_case]
 fn branded_static_is_kellos() {
-    let (st, out) = sh("kabitest fork; echo \"exit=$?\"\nexit 0\n");
+    let (st, out) = sh("kabitest fork; echo \"exit=$?\"\nkabitest sys1024; echo \"exit=$?\"\nexit 0\n");
+    // kellos_abi_info (1024) fills its 128 bytes; 1025 isn't a call (ENOSYS).
     expect(&out, &["kabitest self abi=kellos", "kabitest child abi=kellos", "kabitest parent abi=kellos",
-                   "kabitest syscalls ok", "exit=0"]);
+                   "kabitest sys1024=128 sys1025=-38\n", "kabitest syscalls ok", "exit=0"]);
     assert!(!out.contains("abi=linux"), "{}", out);
     assert_eq!(st, exited(0), "{}", out);
 }
@@ -140,4 +143,18 @@ fn dynamic_branded_by_main_executable() {
     expect(&out2, &["dyn self abi=linux", "ld=0"]);
     assert_eq!(st, exited(0), "{}", out);
     assert_eq!(st2, exited(0), "{}", out2);
+}
+
+#[test_case]
+fn kellos_only_syscall_is_enosys_for_linux() {
+    if !have("/usr/bin/labiinfo", "run tools/build-dynamic.sh") { return; }
+    // An ordinary dynamic musl program (Linux personality) calling 1024 itself, and the
+    // same call from a Kellos process started by it, and back.
+    let (st, out) = sh("labiinfo; echo \"l=$?\"\n\
+                        abitest exec /usr/bin/labiinfo; echo \"ll=$?\"\n\
+                        kabitest exec /usr/bin/labiinfo; echo \"kl=$?\"\nexit 0\n");
+    expect(&out, &["labiinfo kellos_abi_info: -1 errno=38 (ENOSYS)\nl=2",
+                   "abitest self abi=linux\nlabiinfo kellos_abi_info: -1 errno=38 (ENOSYS)\nll=2",
+                   "kabitest self abi=kellos\nlabiinfo kellos_abi_info: -1 errno=38 (ENOSYS)\nkl=2"]);
+    assert_eq!(st, exited(0), "{}", out);
 }

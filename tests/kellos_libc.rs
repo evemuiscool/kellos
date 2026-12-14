@@ -4,7 +4,8 @@
 //! /lib/ld-kellos-x86_64.so.1; musl's /lib/ld-musl-x86_64.so.1 and the programs using
 //! it stay as they were, Linux. The programs (tools/build-dynamic.sh):
 //! user/kellos/kclibtest.c as kclibtest (dynamic) and kclibtest-static, and
-//! user/kellos/kplugin.c as /usr/lib/kplugin.so.
+//! user/kellos/kplugin.c as /usr/lib/kplugin.so; user/kellos/abiinfo.c as kabiinfo and
+//! kabiinfo-static (kellos_abi_info() from <kellos/abi.h>).
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
@@ -112,3 +113,24 @@ fn linux_programs_stay_linux() {
                    "kclibtest-static self abi=kellos interp=none\nAbi:\tlinux\nkbb=0"]);
     assert_eq!(st, exited(0), "{}", out);
 }
+
+#[test_case]
+fn kellos_abi_info_from_c() {
+    if !have("/usr/bin/kabiinfo") || !have("/usr/bin/kabiinfo-static") { return; }
+    // The Kellos-only system call through the Kellos libc's wrapper.
+    let (st, out) = sh("kabiinfo; echo \"d=$?\"\nkabiinfo-static; echo \"s=$?\"\n\
+                        kabiinfo short; echo \"short=$?\"\nexit 0\n");
+    serial_println!("{}", out);
+    for p in ["kabiinfo", "kabiinfo-static"] {
+        expect(&out, &[&alloc::format!("{p} kellos_abi_info: 128 bytes, size=128 abi_version=1\n"),
+                       &alloc::format!("{p} abi versions 1..1 personality=kellos cpus="),
+                       &alloc::format!("{p} errors: len4=EINVAL badptr=EFAULT\n")]);
+        let feat = out.lines().find(|l| l.starts_with(&alloc::format!("{p} features="))).unwrap_or("");
+        assert!(feat.contains(" linux-abi"), "{}", out);
+        let rel = out.lines().find(|l| l.starts_with(&alloc::format!("{p} release="))).unwrap_or("");
+        assert!(rel.starts_with(&alloc::format!("{p} release=0.2.0 build=")) && rel.len() > p.len() + 22, "{}", out);
+    }
+    expect(&out, &["d=0", "s=0", "kabiinfo kellos_abi_info: 8 bytes, size=128 abi_version=1\nkabiinfo short ok=1\nshort=0"]);
+    assert_eq!(st, exited(0), "{}", out);
+}
+

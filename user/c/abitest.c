@@ -5,10 +5,12 @@
  *   abitest exec PROG ARGS  print our personality, then become PROG
  *   abitest forkexec PROG   a child execs PROG; then print ours again
  *   abitest sleep           sleep a second first (to be looked at in /proc)
+ *   abitest sys1024         print what Kellos-only syscalls 1024, 1025 return (always checked)
  * Personality comes from the "Abi:" line of /proc/self/status. */
 #include "sys.h"
 
 static const char *name;
+static int show_sys1024;
 
 
 /* The value of the "Abi:" line of /proc/self/status, in buf. */
@@ -56,6 +58,16 @@ static int syscalls(void) {
     close(fd);
     unlink("/tmp/abitest.txt");
     if (syscall3(100000, 0, 0, 0) != -38) { print("bad syscall not ENOSYS\n"); return 1; }
+    /* The Kellos-only range (1024..): kellos_abi_info (1024) fills 128 bytes for a
+     * Kellos process; a Linux process has no such call (ENOSYS), nor 1025. */
+    char info[128], buf[2048];
+    long r1024 = syscall3(1024, info, sizeof info, 0), r1025 = syscall3(1025, 0, 0, 0);
+    int kellos = streq(abi(buf, sizeof buf), "kellos");
+    if (r1024 != (kellos ? 128 : -38) || r1025 != -38) { print("Kellos-only syscalls wrong\n"); return 1; }
+    if (show_sys1024) {
+        print(name); print(" sys1024="); if (r1024 < 0) { print("-"); print_num(-r1024); } else print_num(r1024);
+        print(" sys1025="); if (r1025 < 0) { print("-"); print_num(-r1025); } else print_num(r1025); print("\n");
+    }
     print(name); print(" syscalls ok\n");
     return 0;
 }
@@ -64,6 +76,7 @@ int main(int argc, char **argv, char **envp) {
     name = argv[0];
     for (const char *p = argv[0]; *p; p++) if (*p == '/') name = p + 1;
     report("self");
+    if (argc >= 2 && streq(argv[1], "sys1024")) show_sys1024 = 1;
     if (argc >= 3 && streq(argv[1], "exec")) {
         long r = execve(argv[2], argv + 2, envp);
         print(name); print(" execve failed: "); print_num(-r); print("\n");

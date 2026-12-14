@@ -131,6 +131,12 @@ fn with_devices<R>(f: impl FnOnce(&[DevPtr]) -> R) -> R {
 /// All C `pci_dev`s (made on first use).
 pub fn devices() -> Vec<*mut CPciDev> { with_devices(|v| v.iter().map(|p| p.0).collect()) }
 
+/// Whether a C driver is bound to a PCI function of `vendor` (e.g. NVIDIA's 0x10de).
+/// Doesn't make the `pci_dev`s if C never asked for them (then nothing is bound).
+pub fn driver_bound(vendor: u16) -> bool {
+    DEVICES.lock().as_ref().is_some_and(|v| v.iter().any(|d| unsafe { (*d.0).vendor == vendor && !(*d.0).driver.is_null() }))
+}
+
 unsafe fn state<'a>(p: *const CPciDev) -> &'a PdevState { unsafe { &*(*p).rk } }
 
 fn id_matches(id: &CPciDeviceId, p: &CPciDev) -> bool {

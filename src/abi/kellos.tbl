@@ -374,3 +374,7 @@
 450  set_mempolicy_home_node      450
 451  cachestat                    451
 452  fchmodat2                    452
+
+# Kellos-only system calls: 1024 and up (docs/abi.md). Their handler is their own
+# number, which the Linux table never reaches: Linux processes calling them get ENOSYS.
+1024 kellos_abi_info              1024

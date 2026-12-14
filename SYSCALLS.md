@@ -12,7 +12,12 @@ result in `rax` (negative = `-errno`). `rcx`/`r11` are clobbered.
 Every process has an ABI personality, `linux` or `kellos`, chosen at `execve` from
 the program's ELF branding (a `Kellos` note, see [docs/abi.md](docs/abi.md)) and
 shown as `Abi:` in `/proc/<pid>/status`. Unbranded programs are `linux`. Kellos ABI
-version 1 has its own dispatch table but the same numbers and handlers as Linux.
+version 1 has its own dispatch table, with Linux's numbers and handlers for the calls
+it shares with Linux, and Kellos-only calls from 1024 (ENOSYS for Linux processes):
+
+| # | Name | Notes |
+|---|------|-------|
+| 1024 | kellos_abi_info | Kellos processes only: ABI version, supported versions, CPUs, feature bits (framebuffer, NVIDIA GPU, IOMMU, sound, swap), kernel release and build ([docs/abi.md](docs/abi.md)) |
 
 ## Processes
 | # | Name | Notes |

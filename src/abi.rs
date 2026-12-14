@@ -78,8 +78,15 @@ pub fn brand(e: &elf::Elf, mut read: impl FnMut(u64, &mut [u8]) -> Result<(), i6
 pub mod kellos {
     /// No handler for this Kellos number.
     const NONE: u16 = u16::MAX;
-    /// Kellos syscall numbers covered by the table.
-    pub const NR_SYSCALLS: usize = 512;
+    /// Kellos syscall numbers covered by the table: 0..1024 for the calls Kellos shares
+    /// with Linux (at their Linux numbers), 1024.. for Kellos-only calls (docs/abi.md).
+    pub const NR_SYSCALLS: usize = 1088;
+    /// The first Kellos-only system call number. A Kellos-only call's handler is its own
+    /// number; the Linux table never reaches these handlers (linux_syscall has no arm
+    /// for them, so a Linux process calling 1024.. gets ENOSYS).
+    pub const KELLOS_ONLY_BASE: u64 = 1024;
+    /// Handler numbers of the Kellos-only calls (as in src/abi/kellos.tbl).
+    pub const SYS_KELLOS_ABI_INFO: u64 = 1024;
 
     // `static TABLE: [u16; NR_SYSCALLS]`: Kellos syscall number -> the (Linux-numbered)
     // kernel handler that implements it, NONE for numbers Kellos doesn't have.
@@ -98,4 +105,104 @@ pub mod kellos {
             _ => None,
         }
     }
+}
+
+/// The kernel's release, as `uname` reports it.
+pub const KERNEL_RELEASE: &str = "0.2.0";
+
+/// `kellos_abi_info(struct kellos_abi_info *buf, size_t len)`, Kellos syscall 1024
+/// (Kellos-only: Linux processes get ENOSYS). What a program needs to know it is on
+/// Kellos and what it may use, without parsing /proc. The C layout, which the Kellos
+/// libc's <kellos/abi.h> and the Rust libc crate repeat, is the contract (docs/abi.md).
+///
+/// The kernel copies min(len, sizeof) bytes of the structure to `buf` and returns how
+/// many it copied; `size` says how large the kernel's structure is, so the structure
+/// can grow at its end without breaking older programs (which ask for less) or newer
+/// ones on an older kernel (which see a smaller `size`). `len` < 8 is EINVAL (not even
+/// `size` and `abi_version` would fit), a bad `buf` EFAULT.
+pub mod info {
+    use crate::syscall::{copy_to_user, errno::EINVAL, SysResult};
+
+    /// struct kellos_abi_info (all fields native-endian, no implicit padding).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KellosAbiInfo {
+        /// Size of this structure as the kernel knows it.
+        pub size: u32,
+        /// Kellos ABI version the calling process runs (its ELF note's).
+        pub abi_version: u32,
+        /// Oldest and newest Kellos ABI versions this kernel runs.
+        pub abi_min: u32,
+        pub abi_max: u32,
+        /// The calling process's personality: KELLOS_PERSONALITY_KELLOS (1). Linux
+        /// processes cannot make this call, so it is never KELLOS_PERSONALITY_LINUX (0).
+        pub personality: u32,
+        /// Number of CPUs online.
+        pub cpus: u32,
+        /// KELLOS_FEATURE_* bits.
+        pub features: u64,
+        /// Kernel release ("0.2.0"), NUL-terminated.
+        pub release: [u8; 32],
+        /// Kernel build: "<git commit>[-dirty] <profile>", NUL-terminated.
+        pub build_id: [u8; 64],
+    }
+
+    /// The kernel runs unmodified Linux x86_64 binaries (the Linux personality).
+    pub const FEATURE_LINUX_ABI: u64 = 1 << 0;
+    /// A framebuffer console (a display the kernel draws on).
+    pub const FEATURE_FRAMEBUFFER: u64 = 1 << 1;
+    /// The NVIDIA kernel driver is built in and bound to a GPU (/dev/nvidia*).
+    pub const FEATURE_NVIDIA_GPU: u64 = 1 << 2;
+    /// DMA goes through an IOMMU (AMD-Vi).
+    pub const FEATURE_IOMMU: u64 = 1 << 3;
+    /// A sound card (HDA), /dev/snd and /dev/dsp.
+    pub const FEATURE_SOUND: u64 = 1 << 4;
+    /// Swap space is active.
+    pub const FEATURE_SWAP: u64 = 1 << 5;
+
+    pub const PERSONALITY_KELLOS: u32 = 1;
+
+    fn cstr<const N: usize>(s: &str) -> [u8; N] {
+        let mut b = [0u8; N];
+        let n = s.len().min(N - 1);
+        b[..n].copy_from_slice(&s.as_bytes()[..n]);
+        b
+    }
+
+    /// The features of the running system.
+    pub fn features() -> u64 {
+        let mut f = FEATURE_LINUX_ABI;
+        if crate::fbcon::present() { f |= FEATURE_FRAMEBUFFER; }
+        if crate::kc::pci::driver_bound(0x10de) { f |= FEATURE_NVIDIA_GPU; }
+        if crate::iommu::enabled() { f |= FEATURE_IOMMU; }
+        if !crate::drivers::sound::cards().is_empty() { f |= FEATURE_SOUND; }
+        if crate::mm::swap::totals().0 > 0 { f |= FEATURE_SWAP; }
+        f
+    }
+
+    pub fn get() -> KellosAbiInfo {
+        KellosAbiInfo {
+            size: core::mem::size_of::<KellosAbiInfo>() as u32,
+            abi_version: super::KELLOS_ABI_VERSION,
+            abi_min: super::KELLOS_ABI_VERSION,
+            abi_max: super::KELLOS_ABI_VERSION,
+            personality: PERSONALITY_KELLOS,
+            cpus: crate::sync::percpu::online_count() as u32,
+            features: features(),
+            release: cstr(super::KERNEL_RELEASE),
+            build_id: cstr(env!("KELLOS_BUILD_ID")),
+        }
+    }
+
+    pub fn sys_kellos_abi_info(buf: u64, len: u64) -> SysResult {
+        if len < 8 { return Err(EINVAL); }
+        let info = get();
+        // SAFETY: KellosAbiInfo is repr(C) plain data without padding.
+        let bytes = unsafe { core::slice::from_raw_parts(&info as *const _ as *const u8, core::mem::size_of::<KellosAbiInfo>()) };
+        let n = (len as usize).min(bytes.len());
+        copy_to_user(buf, &bytes[..n])?;
+        Ok(n as u64)
+    }
+
+    const _: () = assert!(core::mem::size_of::<KellosAbiInfo>() == 128);
 }

@@ -101,14 +101,72 @@ rewrite gave. Every other crate (std included) still gets that rewrite
 ## The syscall table: `src/abi/kellos.tbl`
 
 Kellos system call numbers are defined in one place, [src/abi/kellos.tbl](../src/abi/kellos.tbl),
-one line per call: `<kellos number> <name> <handler>`, where `<handler>` is the Linux
-number of the kernel handler that implements it. Both sides are generated from it:
+one line per call: `<kellos number> <name> <handler>`, where `<handler>` is the number
+of the kernel handler that implements it (for calls shared with Linux, the Linux
+number). Every side is generated from it:
 
 - the kernel's Kellos dispatch table (`abi::kellos::TABLE`, by `build.rs`); numbers not
   in the file are `ENOSYS` for Kellos processes;
 - the Kellos C library's `<bits/syscall.h>` (`__NR_*`, `SYS_*`), by
   [tools/kellos-libc/gen-syscalls.py](../tools/kellos-libc/gen-syscalls.py), which also
-  checks that every call musl knows is in the table.
+  checks that every call musl knows is in the table;
+
+### Numbers
+
+| Range | What | Handler |
+|-------|------|---------|
+| 0 – 1023 | Calls Kellos shares with Linux, at their Linux x86_64 numbers. Kellos never gives a number in this range to a different call, so a Linux number Kellos lacks is plain `ENOSYS`, never something else. | the Linux handler of that number |
+| 1024 – 2047 | Kellos-only calls. They exist only in the Kellos table: a Linux-personality process calling one gets `ENOSYS` (the Linux table has no entry, and the kernel's Linux dispatch has no path to these handlers). | its own number |
+
+`build.rs` enforces the handler rule. Linux's own numbers stop below 512 (x32's
+compatibility numbers are 512–547 with bit 30 set), so 1024 leaves room for Linux to
+grow without ever meeting a Kellos call.
+
+### Kellos-only calls
+
+| # | Name | Since ABI | |
+|---|------|-----------|-|
+| 1024 | `kellos_abi_info` | 1 | the ABI and kernel a program runs on |
+
+#### `kellos_abi_info(struct kellos_abi_info *buf, size_t len)` (1024)
+
+Tells a program it runs on Kellos with the Kellos personality, and what the kernel
+offers, without parsing `/proc`. The kernel copies `min(len, sizeof)` bytes of this
+structure to `buf` and returns how many it copied:
+
+```c
+struct kellos_abi_info {        /* <kellos/abi.h>; 128 bytes, no padding */
+    uint32_t size;              /* the kernel's sizeof(struct kellos_abi_info) */
+    uint32_t abi_version;       /* Kellos ABI version of this process (its ELF note's) */
+    uint32_t abi_min, abi_max;  /* Kellos ABI versions the kernel runs */
+    uint32_t personality;       /* KELLOS_PERSONALITY_KELLOS (1) */
+    uint32_t cpus;              /* CPUs online */
+    uint64_t features;          /* KELLOS_FEATURE_* */
+    char release[32];           /* kernel release, as uname -r ("0.2.0") */
+    char build_id[64];          /* "<git commit>[-dirty] <profile>" */
+};
+```
+
+| Feature bit | Meaning |
+|-------------|---------|
+| `KELLOS_FEATURE_LINUX_ABI` (1 << 0) | the kernel runs unmodified Linux x86_64 programs |
+| `KELLOS_FEATURE_FRAMEBUFFER` (1 << 1) | a framebuffer console |
+| `KELLOS_FEATURE_NVIDIA_GPU` (1 << 2) | the NVIDIA driver is built in and bound to a GPU |
+| `KELLOS_FEATURE_IOMMU` (1 << 3) | DMA goes through an IOMMU (AMD-Vi) |
+| `KELLOS_FEATURE_SOUND` (1 << 4) | a sound card (HDA) |
+| `KELLOS_FEATURE_SWAP` (1 << 5) | swap space is active |
+
+Errors: `EINVAL` if `len` < 8 (not even `size` and `abi_version` fit), `EFAULT` for a
+bad `buf`, `ENOSYS` for Linux-personality processes. The structure only ever grows at
+its end: a program asking for fewer bytes gets the fields it knows, and one built for a
+newer kernel sees from `size` (and the return value) what this kernel filled. Whether
+a compositor runs is a user-space fact (its socket), not a kernel feature, so it is not
+a bit here.
+
+Where to call it from:
+
+- C, with the Kellos libc: `#include <kellos/abi.h>`, `kellos_abi_info(&info, sizeof info)`
+  (returns -1 and sets `errno` on errors).
 
 ## The Kellos C library
 
@@ -149,7 +207,27 @@ would be harmless anyway: the kernel uses the first Kellos note it finds.
 
 ## ABI versions
 
-- **1**: system call numbers, arguments and semantics are those of Linux x86_64.
-  The kernel dispatches Kellos processes through their own syscall table, which for
-  version 1 maps every number to the same handler as Linux's. Later versions may
-  renumber or add calls; Linux binaries are not affected.
+The ABI version is the `u32` in a program's Kellos note: the contract the program was
+built for. The kernel lists the versions it runs (`abi_min..=abi_max` in
+`kellos_abi_info`) and refuses others at `execve` with `ENOEXEC`.
+
+- **1**: the calls shared with Linux have Linux x86_64's numbers, arguments and
+  semantics; Kellos-only calls are numbered from 1024 (`kellos_abi_info`). Kellos
+  processes are dispatched through their own syscall table.
+
+Policy:
+
+- **Additive changes keep the version**: a new Kellos-only call, a new feature bit, a
+  field appended to a structure whose size is passed in (like `kellos_abi_info`), a
+  Linux call Kellos gains at its Linux number. Programs check for these at run time
+  (`ENOSYS`, `size`, feature bits), as on any kernel.
+- **Anything that changes what an existing program sees bumps the version**:
+  renumbering a call, changing a call's arguments, structure layout or meaning,
+  removing a call. The kernel then runs both: it keeps a syscall table (and, where
+  semantics differ, handlers) per supported version and picks it from the process's
+  note at `execve`, so programs built for an older version keep working unchanged,
+  as Linux programs do through the Linux personality. A version is dropped only
+  deliberately, with `abi_min` raised.
+- The toolchain (Kellos libc start files, the Rust target's `kellos-abi-note.o`)
+  stamps the version it was built for; `src/abi/kellos.tbl` is the table of the
+  current version.
