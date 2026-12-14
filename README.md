@@ -79,6 +79,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Page cache with writeback ✅
 - GPT and MBR partitions ✅
 - Persistent `/root` on the boot stick ✅
+- Persistent `/home`, `/usr/local`, `/opt`, `/var`, `/etc` on the data partition (`/data`) ✅
+- Edited `/etc` files survive updates (new defaults as `.kellos-new`) ✅
 - Kernel log (`dmesg`, `/dev/kmsg`) ✅
 
 ## Devices
@@ -162,6 +164,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Native GCC 14.2 + binutils 2.44 (on the Kellos libc) ✅
 - Self-hosting: Kellos builds its own kernel, which boots ✅
 - Persistent bash history ✅
+- Installed programs: `/usr/local/bin`, `/opt/*/bin` on PATH, `/etc/profile.d` ✅
 - GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
 - Firefox (Debian's, via Wayland: kellos-gui's wlbridge) in QEMU ✅, on bare metal ✅

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Write target/usb/kellos-usb.img (tools/mkusb.sh) to a USB stick, keeping the
-# stick's KELLOS-DATA partition: the ext2 filesystem kellos mounts at /root, so the
-# home directory survives reboots and reflashing.
+# stick's KELLOS-DATA partition: the ext2 filesystem kellos mounts at /data, with
+# /root, /home, /usr/local, /opt, /var and /etc kept on it (docs/persistence.md), so
+# they survive reboots and reflashing.
 #
 #   sudo tools/flashusb.sh /dev/sdX [--data-size SIZE] [--wipe-data] [--yes]
 #   (or /dev/disk/by-id/usb-..., which names the stick for good)
@@ -9,7 +10,7 @@
 # Layout after flashing:
 #   1 EFI system partition (bootloader, kernel, ramdisk)    \  from the image,
 #   2 KELLOS-LOG (16 MiB kernel log, tools/usblog.py)         /  rewritten every flash
-#   3 KELLOS-DATA (ext2, /root on kellos), starting at 4 GiB: kept as it is when the
+#   3 KELLOS-DATA (ext2, /data on kellos), starting at 4 GiB: kept as it is when the
 #     stick already has one there; otherwise made (--data-size, default 8 GiB, or
 #     "rest" for the rest of the stick) and formatted.
 #
@@ -18,7 +19,7 @@
 # since kellos on bare metal is usually switched off without unmounting. On kellos,
 # `sync` or `reboot` first is kinder to it (writeback also runs every 5 s).
 #
-#   --wipe-data  make the data partition afresh even if one exists (erases /root)
+#   --wipe-data  make the data partition afresh even if one exists (erases /data: /root, /usr/local, /etc, ...)
 #   --yes        don't ask before writing
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
@@ -89,7 +90,7 @@ fi
 
 echo "Stick:  $dev  $(lsblk -dno SIZE,MODEL "$dev" | xargs)"
 echo "Image:  $IMG ($((img_bytes >> 20)) MiB) -> partitions 1-2"
-if $keep; then echo "Data:   keeping KELLOS-DATA at sector $start, $((size >> 11)) MiB (your /root)"
+if $keep; then echo "Data:   keeping KELLOS-DATA at sector $start, $((size >> 11)) MiB (your /data)"
 else echo "Data:   NEW KELLOS-DATA at sector $start, $((size >> 11)) MiB, formatted ext2"; fi
 echo "Everything else on $dev is erased."
 if ! $yes; then
@@ -125,4 +126,4 @@ sync
 echo
 sfdisk -l "$dev" | sed -n '/^Device/,$p'
 echo
-echo "Done. Boot it; /root is the data partition. Read the kernel log back with: sudo tools/usblog.py"
+echo "Done. Boot it; /data is the data partition (/root, /usr/local, /etc, ... on it). Read the kernel log back with: sudo tools/usblog.py"
