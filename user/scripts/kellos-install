@@ -268,7 +268,8 @@ fat_opts="-F 32 -n KELLOS"
 "$SBIN/mkfs.fat" $fat_opts "$esp_dev" >/dev/null
 
 step 50 "Writing the data partition (Rust, Firefox, git, Claude Code)"
-"$SBIN/e2image" -ra -p "$P/data.img" "$data_dev" 2>&1 | tr '\r' '\n' | tail -1
+# The image is built small (its files plus a little), so a plain copy is quick.
+dd if="$P/data.img" of="$data_dev" bs=4M conv=fsync 2>&1 | tail -1
 "$SBIN/e2fsck" -f -p "$data_dev" >&2 || true
 step 80 "Growing the data filesystem to fill its partition"
 "$SBIN/resize2fs" "$data_dev" >&2 || die "resize2fs couldn't grow the data partition"
