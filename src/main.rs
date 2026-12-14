@@ -44,11 +44,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(e) => println!("/disk: not mounted ({})", e),
     }
     if let Some(desc) = kellos::logdisk::start() { println!("log: {}", desc); }
-    match kellos::ext2::mount_data("/root") {
-        Some(Ok(desc)) => println!("/root: {}", desc),
-        Some(Err(e)) => println!("/root: data partition not mounted ({})", e),
-        None => {}
-    }
     kellos::splash::progress(35);
     let net_up = match kellos::net::init() {
         Ok(desc) => { println!("net: {}", desc); true }
@@ -57,6 +52,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if net_up { kellos::net::netconsole_from_config(); }
     println!("hardware: {}", kellos::hw::summary());
     process::init();
+    // The data partition at /data, with /root, /usr/local, /etc, ... bound from it
+    // (persist.rs). Files are written there, so after process::init.
+    match kellos::persist::setup() {
+        Some(Ok(desc)) => println!("/data: {}", desc),
+        Some(Err(e)) => println!("/data: data partition not mounted ({})", e),
+        None => {}
+    }
     kellos::splash::progress(45);
     kellos::kc::init(); // C init calls (drivers in csrc/)
     kellos::splash::progress(80);

@@ -1947,7 +1947,7 @@ pub fn is_data_device(d: &BlockDevice) -> bool {
 }
 
 /// Mount the boot stick's data partition (tools/flashusb.sh makes it) at `target`
-/// (/root at boot), so the home directory survives a reboot. `None` when there is
+/// (/data at boot, persist.rs), so the home directory and the rest survive a reboot. `None` when there is
 /// no such partition.
 pub fn mount_data(target: &str) -> Option<core::result::Result<String, &'static str>> {
     let disk = crate::block::devices().into_iter().find(|d| is_data_device(d))?;
@@ -1955,8 +1955,8 @@ pub fn mount_data(target: &str) -> Option<core::result::Result<String, &'static 
         let source = alloc::format!("/dev/{}", disk.name());
         let (sb, root) = mount_dev(&disk, 0, &source).map_err(|_| "cannot mount ext2")?;
         let fs = Ext2::from_sb(sb.clone(), false);
-        let desc = alloc::format!("{} MiB ext2 \"{}\" on {}, {} of {} blocks free",
-            disk.sectors() * 512 >> 20, fs.label(), disk.name(), fs.free_blocks(), fs.total_blocks());
+        let desc = alloc::format!("{} MiB {} \"{}\" on {}, {} of {} blocks free",
+            disk.sectors() * 512 >> 20, sb.fs_type, fs.label(), disk.name(), fs.free_blocks(), fs.total_blocks());
         let rp = mount::root_path();
         let at = vfs::namei::lookup_path(&rp, &rp, target, vfs::namei::FOLLOW).map_err(|_| "no mount point")?;
         mount::mount_sb(sb.clone(), root, &at, sb.flags.load(Ordering::Relaxed)).map_err(|_| "cannot mount")?;

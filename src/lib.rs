@@ -47,6 +47,7 @@ pub mod page;
 pub mod pat;
 pub mod pci;
 pub mod pipe;
+pub mod persist;
 pub mod power;
 pub mod pty;
 pub mod process;
