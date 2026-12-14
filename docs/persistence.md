@@ -2,11 +2,20 @@
 
 Kellos runs from RAM: `/bin`, `/usr/bin`, `/lib`, `/usr/lib` and the default `/etc`
 are built into the kernel image, so they are replaced, never patched, by each update.
-What you make and install lives on the **data partition** instead: a GPT partition
-named `KELLOS-DATA` with the Kellos data type GUID
-(`326B31F5-4C58-4EE9-806B-4EBBC6B98DDC`), holding ext2 or ext3 (4 KiB blocks; no
-`metadata_csum`, `64bit`, `extents` or `flex_bg`). `tools/flashusb.sh` puts one on the
-boot stick.
+What you make and install lives on the **data partition** instead, holding ext2 or
+ext3 (4 KiB blocks; no `metadata_csum`, `64bit`, `extents` or `flex_bg`):
+
+- on a GPT disk (a USB stick, or an internal disk): a partition named `KELLOS-DATA`
+  with the Kellos data type GUID (`326B31F5-4C58-4EE9-806B-4EBBC6B98DDC`).
+  `tools/flashusb.sh` puts one on the boot stick.
+- on an MBR disk (an internal disk whose MBR another OS boots from, like Debian's
+  GRUB in legacy BIOS mode): a primary or logical partition of type `0x7F`, whose
+  ext2/ext3 volume label is exactly `KELLOS-DATA`. See "Installing next to another OS".
+
+These are the only partitions Kellos writes on real hardware (`src/block.rs`): every
+other sector of the disk (the MBR, the partition table, the other OS's partitions,
+swap, the EFI system partition) stays read-only, in the block layer and again in the
+disk drivers.
 
 At boot the kernel (`src/persist.rs`) mounts it at `/data` and binds these
 directories of it over the ones in RAM:
@@ -88,3 +97,40 @@ disk by `tools/install-kellos-toolchain.sh` and `tools/install-selfhost.sh`.)
   reboot.
 - Run `sync` (or shut down from the GUI) before switching off: writeback runs every
   few seconds, but whatever was written since then is lost.
+
+## Installing next to another OS
+
+On an MBR disk Kellos needs two primary partitions, made in space freed by shrinking
+the other OS's partition (from a live USB: a mounted ext4 can't be shrunk):
+
+1. **The EFI system partition**: type `0xEF`, FAT32, holding the boot image's files
+   (`efi/boot/bootx64.efi`, the kernel and the ramdisk, as `tools/mkusb.sh` lays them
+   out). The firmware boots it in UEFI mode; the other OS keeps booting from the MBR
+   in legacy mode, chosen from the firmware's boot menu.
+2. **The data partition**: type `0x7F`, then
+
+       mkfs.ext3 -b 4096 -L KELLOS-DATA /dev/<partition>
+
+   Both are required: type `0x83` (Linux's) with that label, or type `0x7F` with
+   another label, is never written. `sfdisk --part-type /dev/<disk> <n> 7f` sets the
+   type. Linux still mounts it as ext3 or ext4.
+
+On a GPT disk: one partition with the Kellos data type GUID and the name `KELLOS-DATA`
+(`sfdisk` `type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"`), then the same
+`mkfs.ext3`.
+
+**Which data partition**: with several attached (an internal install and a USB stick),
+the boot image names its own: `/etc/kellos-data` in its ramdisk (so `/disk/etc/kellos-data`
+on Kellos) holds the data filesystem's UUID (`UUID=<uuid>`, as `blkid` prints it).
+Without that file, or if it names a filesystem that isn't attached, the first one found
+is used (internal disks are found before USB ones) and the kernel log says so. The
+installer writes the file into the ramdisk on the EFI system partition it makes:
+
+    uuid=$(blkid -s UUID -o value /dev/<data partition>)
+    echo "UUID=$uuid" > kellos-data
+    debugfs -w -R "write kellos-data /etc/kellos-data" <ramdisk image>
+
+**No kernel log partition on MBR**: the log (`tools/usblog.py`) stays on the USB stick.
+
+`tests/mbr.rs` (disks from `tools/mkmbrtest.sh`) checks all this on a disk laid out
+like Debian's after the install.

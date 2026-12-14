@@ -79,6 +79,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Page cache with writeback ✅
 - GPT and MBR partitions ✅
 - Persistent `/root` on the boot stick ✅
+- Data partition on an internal MBR or GPT disk, next to another OS ✅
 - Persistent `/home`, `/usr/local`, `/opt`, `/var`, `/etc` on the data partition (`/data`) ✅
 - Edited `/etc` files survive updates (new defaults as `.kellos-new`) ✅
 - Kernel log (`dmesg`, `/dev/kmsg`) ✅
@@ -100,7 +101,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - NVMe ✅
 - Disk write cache flushed only on sync/fsync/unmount and journal commits ✅
 - RAM disk ✅
-- Real disks read-only unless built with `real-disk-writes` ✅
+- Real disks read-only except Kellos's own partitions ✅
+- Logical (extended) MBR partitions ✅
 - virtio-blk ❌
 - PCI / PCIe ✅
 - ACPI tables (no AML) ✅
@@ -220,7 +222,8 @@ type GUID `20F8B975-F1C5-438A-8C6F-F1ED4FC691A0`.
 
 On real hardware the machine's own disks are only ever read: writes to AHCI/ATA/NVMe
 disks are refused in the block layer unless the kernel is built with
-`cargo build --features real-disk-writes`, and `/disk` is only mounted from the ramdisk or
+`cargo build --features real-disk-writes`, except inside Kellos's own data and log
+partitions (GPT name and type, or MBR type 0x7F and label: see docs/persistence.md), and `/disk` is only mounted from the ramdisk or
 a GPT partition named exactly `KELLOS` (read-only, like its disk). The machine's other
 Linux partitions can be looked at by hand, read-only: `mount -t ext4 /dev/nvme0n1-part2 /mnt`
 (an unclean journal is replayed in memory only), and FAT ones too: `mount -t vfat -o ro /dev/sdb1 /mnt`. Test-boot the image in
