@@ -104,6 +104,18 @@ fn main() {
     if bash.exists() {
         out += &format!("    (\"bash\", include_bytes!({:?})),\n", bash.display().to_string());
     }
+    // Shell scripts (user/scripts, tracked in git): Kellos's own commands written in sh.
+    let scripts = user.join("scripts");
+    println!("cargo:rerun-if-changed={}", scripts.display());
+    if let Ok(rd) = fs::read_dir(&scripts) {
+        let mut s: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+        s.sort();
+        for p in s {
+            println!("cargo:rerun-if-changed={}", p.display());
+            let n = p.file_name().unwrap().to_str().unwrap().to_string();
+            out += &format!("    ({:?}, include_bytes!({:?})),\n", n, p.display().to_string());
+        }
+    }
     out += "];\n";
     // Shared libraries and dynamically linked programs (tools/build-dynamic.sh): a tree
     // that goes into the root filesystem as it is (lib/ld-musl-x86_64.so.1, usr/lib, ...).

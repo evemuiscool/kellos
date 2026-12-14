@@ -3,10 +3,12 @@
 //! are read-only except Kellos's own partitions. tools/mkmbrtest.sh makes the disks
 //! (see it for the layouts) and checks afterwards that nothing else changed:
 //! - a: MBR like the development machine's NVMe after the install: Debian ext4 (p1),
-//!   extended + swap (p2, p5), EFI system (p3), and the data partition (p4, type 0x7F,
-//!   ext3 labelled KELLOS-DATA). Persistence runs on p4.
+//!   extended + swap (p2, p5), Kellos's EFI system partition (p3, FAT32 labelled
+//!   KELLOS, mounted at /boot), and the data partition (p4, type 0x7F, ext3 labelled
+//!   KELLOS-DATA). Persistence runs on p4.
 //! - b: MBR partitions that only look like Kellos's: type 0x83 with the label, and type
-//!   0x7F with another label. Never written.
+//!   0x7F with another label, and another OS's EFI partition (label SYSTEM). Never
+//!   written.
 //! - c: GPT on an internal disk with a KELLOS-DATA partition: writable like a stick's.
 #![no_std]
 #![no_main]
@@ -85,11 +87,14 @@ fn a_the_mbr_disk_and_its_partitions() {
     let types: Vec<Option<u8>> = (1..=5).map(|i| part(&a, i).mbr_type()).collect();
     assert_eq!(types, [Some(0x83), Some(0x05), Some(0xEF), Some(0x7F), Some(0x82)]);
     let roles: Vec<Option<Role>> = (1..=5).map(|i| part(&a, i).role()).collect();
-    assert_eq!(roles, [None, None, None, Some(Role::KellosData), None]);
+    assert_eq!(roles, [None, None, Some(Role::KellosBoot), Some(Role::KellosData), None]);
     assert_eq!(part(&a, 5).sectors(), 32768, "the logical swap partition");
-    assert_eq!(a.write_windows(), &[(184320, 225280)], "only the data partition");
-    for i in [1, 2, 3, 5] { assert!(part(&a, i).read_only(), "part{}", i); }
-    assert!(!part(&a, 4).read_only());
+    assert_eq!(a.write_windows(), &[(102400, 81920), (184320, 225280)], "only the EFI and data partitions");
+    for i in [1, 2, 5] { assert!(part(&a, i).read_only(), "part{}", i); }
+    assert!(!part(&a, 3).read_only() && !part(&a, 4).read_only());
+    let mut bs = alloc::vec![0u8; 512];
+    part(&a, 3).read(0, &mut bs).unwrap();
+    assert_eq!(block::fat_label(&bs).as_deref(), Some("KELLOS"));
     assert!(ext2::is_data_device(&part(&a, 4)));
 }
 
@@ -106,9 +111,9 @@ fn b_nothing_outside_the_window_is_written() {
     assert_eq!(a.write(67584, &one), ro, "the extended partition's EBR");
     assert_eq!(part(&a, 1).write(0, &one), ro);
     assert_eq!(part(&a, 2).write(0, &one), ro);
-    assert_eq!(part(&a, 3).write(0, &one), ro, "the EFI system partition");
     assert_eq!(part(&a, 5).write(0, &one), ro, "swap");
-    assert_eq!(a.write(184320 - 1, &two), ro, "straddling the window's start");
+    assert_eq!(a.write(102400 - 1, &two), ro, "straddling the EFI window's start");
+    assert_eq!(a.write(184320 - 1, &two), ro, "straddling the EFI and data windows");
     assert_eq!(a.write(184320 + 225280 - 1, &two), ro, "straddling its end");
     assert_eq!(block::WRITES_REFUSED.load(Ordering::Relaxed), refused + 9);
     assert_eq!(nvme::COMMANDS.load(Ordering::Relaxed), cmds, "no command reached the disk");
@@ -130,12 +135,15 @@ fn c_partitions_that_only_look_like_kellos_s_stay_read_only() {
     let b = disk("kellos-mbr-b");
     assert!(b.read_only());
     assert!(b.write_windows().is_empty());
-    let (p1, p2) = (part(&b, 1), part(&b, 2));
-    assert_eq!((p1.mbr_type(), p2.mbr_type()), (Some(0x83), Some(0x7F)));
+    let (p1, p2, p3) = (part(&b, 1), part(&b, 2), part(&b, 3));
+    assert_eq!((p1.mbr_type(), p2.mbr_type(), p3.mbr_type()), (Some(0x83), Some(0x7F), Some(0xEF)));
+    let mut bs = alloc::vec![0u8; 512];
+    p3.read(0, &mut bs).unwrap();
+    assert_eq!(block::fat_label(&bs).as_deref(), Some("SYSTEM"), "another OS's EFI partition (FAT16)");
     // p1 has the label but Linux's type; p2 our type but another label.
     assert_eq!(ext2::Ext2::mount(p1.clone()).unwrap().label(), "KELLOS-DATA");
     assert_eq!(ext2::Ext2::mount(p2.clone()).unwrap().label(), "NOT-KELLOS");
-    for p in [&p1, &p2] {
+    for p in [&p1, &p2, &p3] {
         assert_eq!(p.role(), None);
         assert!(p.read_only());
         assert!(!ext2::is_data_device(p));
@@ -187,6 +195,28 @@ fn f_persistence_lives_on_the_mbr_data_partition() {
     assert!(out.contains("hello from the mbr disk") && out.contains("kept on the nvme"), "{}", out);
     assert_eq!(st, exited(0), "{}", out);
     assert!(nvme::FLUSHES.load(Ordering::Relaxed) > flushes, "sync flushed the disk (allowed: it has a window)");
+    // The EFI partition beside it at /boot, and a kernel installed into it from Kellos.
+    let desc = persist::setup_boot().expect("no EFI partition").expect("mounting /boot failed");
+    serial_println!("[test] /boot: {}", desc);
+    assert!(desc.contains(&part(&disk("kellos-mbr-a"), 3).name()), "{}", desc);
+    let (st, out) = sh("printf '\\177ELF kernel one' > /tmp/k1\n\
+        printf '\\177ELF kernel two' > /tmp/k2\n\
+        echo not a kernel > /tmp/k3\n\
+        kellos-install-kernel /tmp/k1 || echo FAIL1\n\
+        kellos-install-kernel /tmp/k2 || echo FAIL2\n\
+        kellos-install-kernel /tmp/k3 && echo FAIL3\n\
+        cat /boot/kernel-x86_64.prev; echo\n\
+        kellos-install-kernel --rollback || echo FAIL4\n\
+        kellos-install-kernel --status\n\
+        cat /boot/kernel-x86_64; echo\n\
+        ls /boot\n\
+        exit 0\n");
+    serial_println!("[test] kellos-install-kernel:\n{}", out);
+    assert_eq!(st, exited(0), "{}", out);
+    assert!(!out.contains("FAIL"), "{}", out);
+    assert!(out.contains("not an ELF file"), "{}", out);
+    assert!(out.contains("ELF kernel one\n"), "{}", out);
+    assert!(out.contains("kernel-x86_64.prev:"), "{}", out);
     vfs::mount::shutdown();
     assert!(!vfs::mount::mounts().iter().any(|m| m.sb.fs_type.starts_with("ext")), "still mounted after shutdown");
 }

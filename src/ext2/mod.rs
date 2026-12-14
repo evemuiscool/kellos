@@ -2002,6 +2002,7 @@ pub fn mount_data(target: &str) -> Option<core::result::Result<String, &'static 
     Some((|| {
         let source = alloc::format!("/dev/{}", disk.name());
         let (sb, root) = mount_dev(&disk, 0, &source).map_err(|_| "cannot mount ext2")?;
+        *DATA_DEVICE.lock() = Some(disk.name());
         let fs = Ext2::from_sb(sb.clone(), false);
         let desc = alloc::format!("{} MiB {} \"{}\" on {}, {} of {} blocks free",
             disk.sectors() * 512 >> 20, sb.fs_type, fs.label(), disk.name(), fs.free_blocks(), fs.total_blocks());
@@ -2011,6 +2012,10 @@ pub fn mount_data(target: &str) -> Option<core::result::Result<String, &'static 
         Ok(desc)
     })())
 }
+
+/// The name of the device `mount_data` mounted (persist.rs mounts the EFI partition of
+/// the same disk at /boot).
+pub static DATA_DEVICE: crate::sync::SpinLock<Option<String>> = crate::sync::SpinLock::new(None);
 
 pub fn mounted() -> bool { DISK.lock().as_ref().and_then(|w| w.upgrade()).is_some() }
 

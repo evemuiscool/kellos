@@ -59,6 +59,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Some(Err(e)) => println!("/data: data partition not mounted ({})", e),
         None => {}
     }
+    match kellos::persist::setup_boot() {
+        Some(Ok(desc)) => println!("/boot: {}", desc),
+        Some(Err(e)) => println!("/boot: EFI partition not mounted ({})", e),
+        None => {}
+    }
     kellos::splash::progress(45);
     kellos::kc::init(); // C init calls (drivers in csrc/)
     kellos::splash::progress(80);

@@ -28,6 +28,10 @@
 //!     or sector 0. MBR has no room for names, so the label stands in for one. No log
 //!     partition on MBR (the disk has four primaries at most; the log stays on the
 //!     USB stick).
+//!   - The EFI system partition tools/install-disk.sh makes (`KellosBoot`): type ESP
+//!     (GPT, named `KELLOS-ESP`) or MBR type 0xEF, *and* a FAT boot sector with the
+//!     volume label `KELLOS`, not overlapping another partition. Another OS's ESP has
+//!     another label, so it stays read-only.
 //!   Their sectors become the disk's *write windows*; nothing outside them is ever
 //!   written: not the MBR, the partition table, the other OS's partitions or swap.
 //!   Only the first partition of each kind on a disk counts. The drivers get the same
@@ -126,6 +130,10 @@ pub enum Role {
     KellosLog,
     /// The persistent data filesystem (persist.rs mounts it at /data).
     KellosData,
+    /// The EFI system partition tools/install-disk.sh made: the bootloader, kernel and
+    /// ramdisk. persist.rs mounts it at /boot, so a kernel built on Kellos can be
+    /// installed from Kellos (kellos-install-kernel).
+    KellosBoot,
 }
 
 impl BlockDevice {
@@ -291,12 +299,13 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
         match scan_partitions(&d) {
             Ok(parts) => {
                 let ranges: Vec<(u32, u64, u64)> = parts.iter().map(|p| (p.index, p.start, p.count)).collect();
-                let (mut log, mut data) = (false, false);
+                let (mut log, mut data, mut boot) = (false, false, false);
                 let mut windows = Vec::new();
                 for p in parts {
                     let role = match identify(&d, &p, &ranges) {
                         Some(Role::KellosLog) if !log => { log = true; Some(Role::KellosLog) }
                         Some(Role::KellosData) if !data => { data = true; Some(Role::KellosData) }
+                        Some(Role::KellosBoot) if !boot => { boot = true; Some(Role::KellosBoot) }
                         Some(r) => {
                             crate::serial_println!("[block] {}-part{}: a second {:?} partition, ignored", d.name(), p.index, r);
                             None
@@ -324,15 +333,26 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
 pub fn identify(d: &BlockDevice, p: &Partition, all: &[(u32, u64, u64)]) -> Option<Role> {
     if is_log_partition(&p.scheme) { return Some(Role::KellosLog); }
     if is_data_partition(&p.scheme) { return Some(Role::KellosData); }
-    let Scheme::Mbr { ty: MBR_KELLOS_DATA } = p.scheme else { return None };
+    let boot = match &p.scheme {
+        Scheme::Gpt { type_guid, name } => *type_guid == GUID_ESP && name == BOOT_PARTITION_NAME,
+        Scheme::Mbr { ty } => *ty == MBR_ESP,
+    };
+    let data = p.scheme == Scheme::Mbr { ty: MBR_KELLOS_DATA };
+    if !boot && !data { return None; }
     let end = p.start.checked_add(p.count)?;
     if p.start == 0 || end > d.sectors() { return None; }
     // An extended partition contains its logicals; any other overlap is a broken table.
     let overlaps = all.iter().any(|&(i, s, c)| i != p.index && s < end && p.start < s + c
         && !(is_extended_index(all, i) && s <= p.start && end <= s + c));
     if overlaps {
-        crate::serial_println!("[block] {}-part{}: type {:#04x} overlaps another partition: not writable", d.name(), p.index, MBR_KELLOS_DATA);
+        crate::serial_println!("[block] {}-part{}: a kellos partition type that overlaps another partition: not writable", d.name(), p.index);
         return None;
+    }
+    if boot {
+        let mut bs = alloc::vec![0u8; SECTOR];
+        d.read(p.start, &mut bs).ok()?;
+        if fat_label(&bs).as_deref() == Some(BOOT_FAT_LABEL) { return Some(Role::KellosBoot); }
+        return None; // another OS's EFI partition: not ours, nothing to say
     }
     // The ext2 superblock: magic and the volume label.
     let mut sb = alloc::vec![0u8; 1024];
@@ -344,6 +364,21 @@ pub fn identify(d: &BlockDevice, p: &Partition, all: &[(u32, u64, u64)]) -> Opti
     if magic == 0xEF53 && label_ok { return Some(Role::KellosData) }
     crate::serial_println!("[block] {}-part{}: type {:#04x} but no ext2 labelled {}: not writable", d.name(), p.index, MBR_KELLOS_DATA, DATA_PARTITION_NAME);
     None
+}
+
+/// The volume label in a FAT boot sector (trailing spaces removed), if it is one.
+/// FAT12/16 keep it at offset 43, FAT32 (no root directory entries, 16-bit FAT size
+/// 0) at 71; both after the extended boot signature 0x29.
+pub fn fat_label(bs: &[u8]) -> Option<String> {
+    if bs.len() < SECTOR || bs[510] != 0x55 || bs[511] != 0xAA { return None; }
+    let bps = le16(bs, 11);
+    if !matches!(bps, 512 | 1024 | 2048 | 4096) || bs[13] == 0 || !bs[13].is_power_of_two() { return None; }
+    let fat32 = le16(bs, 17) == 0 && le16(bs, 22) == 0;
+    let (sig, at) = if fat32 { (66, 71) } else { (38, 43) };
+    if bs[sig] != 0x29 { return None; }
+    let raw = &bs[at..at + 11];
+    if !raw.iter().all(|&b| (0x20..0x7f).contains(&b)) { return None; }
+    Some(String::from(core::str::from_utf8(raw).ok()?.trim_end()))
 }
 
 /// Is entry `i` an extended partition (one that holds logicals: index 5 and up)?
@@ -358,6 +393,13 @@ fn is_extended_index(all: &[(u32, u64, u64)], i: u32) -> bool {
 /// individual or local use and temporary or experimental projects" (Alternative OS
 /// Development Partition Standard). `sfdisk --part-type DISK N 7f` sets it.
 pub const MBR_KELLOS_DATA: u8 = 0x7F;
+
+/// The MBR type of an EFI system partition.
+pub const MBR_ESP: u8 = 0xEF;
+
+/// The GPT name and FAT label tools/install-disk.sh gives the EFI partition it makes.
+pub const BOOT_PARTITION_NAME: &str = "KELLOS-ESP";
+pub const BOOT_FAT_LABEL: &str = "KELLOS";
 
 /// The kernel-log partition tools/mkusb.sh makes: name and type must both match.
 pub fn is_log_partition(s: &Scheme) -> bool {

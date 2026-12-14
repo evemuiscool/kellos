@@ -153,6 +153,40 @@ fn list(path: &str) -> Vec<String> {
     names
 }
 
+/// Where Kellos's EFI partition (bootloader, kernel, ramdisk) is mounted.
+pub const BOOT: &str = "/boot";
+
+/// The EFI partition to mount at /boot (`block::Role::KellosBoot`, writable): the one
+/// on the same disk as the data partition, else the only one there is.
+pub fn boot_device(data: Option<&str>) -> Option<alloc::sync::Arc<crate::block::BlockDevice>> {
+    let cands: Vec<_> = crate::block::devices().into_iter()
+        .filter(|d| d.role() == Some(crate::block::Role::KellosBoot) && !d.read_only()).collect();
+    let disk_of = |n: &str| n.rsplit_once("-part").map(|(d, _)| String::from(d));
+    if let Some(dd) = data.and_then(disk_of) {
+        if let Some(d) = cands.iter().find(|d| disk_of(&d.name()).as_deref() == Some(dd.as_str())) { return Some(d.clone()); }
+    }
+    if cands.len() == 1 { return cands.into_iter().next(); }
+    if cands.len() > 1 { crate::serial_println!("[persist] several kellos EFI partitions, none beside /data: /boot not mounted"); }
+    None
+}
+
+/// Mount Kellos's EFI partition read-write at /boot, so a kernel built here can be
+/// installed (kellos-install-kernel); `None` when there is none (booted from a stick).
+pub fn setup_boot() -> Option<Result<String, &'static str>> {
+    let data = crate::ext2::DATA_DEVICE.lock().clone();
+    let dev = boot_device(data.as_deref())?;
+    Some((|| {
+        let source = format!("/dev/{}", dev.name());
+        let (sb, top) = crate::fat::mount_dev(&dev, 0, &source, "", true).map_err(|_| "cannot mount the FAT filesystem")?;
+        let r = root();
+        let at = namei::lookup_path(&r, &r, BOOT, namei::FOLLOW).map_err(|_| "no /boot")?;
+        mount::mount_sb(sb.clone(), top, &at, 0).map_err(|_| "cannot mount")?;
+        let (kind, label, cs, clusters, free) = crate::fat::info(&sb).ok_or("not FAT")?;
+        Ok(format!("{} \"{}\" on {}, {} of {} MiB free", kind.name(), label, dev.name(),
+            free as u64 * cs as u64 >> 20, clusters as u64 * cs as u64 >> 20))
+    })())
+}
+
 /// Mount the data partition at /data and lay it out; `None` when there is none
 /// (then nothing changes: /root and the rest stay in RAM).
 pub fn setup() -> Option<Result<String, &'static str>> {

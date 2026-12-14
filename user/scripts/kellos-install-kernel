@@ -1,0 +1,85 @@
+#!/bin/sh
+# kellos-install-kernel: install a kernel built on Kellos onto Kellos's EFI partition
+# (mounted read-write at /boot), so the next boot runs it.
+#
+#   kellos-install-kernel [KERNEL]     install KERNEL (default: the newest of
+#                                      target/x86_64-kellos/{release,debug}/kellos
+#                                      under the current directory)
+#   kellos-install-kernel --rollback   put the previous kernel back
+#   kellos-install-kernel --status     what is installed
+#
+# The kernel running now is kept as /boot/kernel-x86_64.prev. If the new one doesn't
+# boot, boot Kellos from a USB stick (or Linux), mount the EFI partition and rename
+# kernel-x86_64.prev to kernel-x86_64; or, if it boots far enough for a shell, run
+# kellos-install-kernel --rollback.
+#
+# Only the kernel changes: /bin, /usr/bin and /lib are part of it, so they change too.
+# The ramdisk (/disk: the GUI, glibc, firmware) is built on the host by tools/mkusb.sh
+# and installed with tools/install-disk.sh --update; --ramdisk FILE installs one here.
+set -e
+BOOT=/boot
+K="$BOOT/kernel-x86_64"
+R="$BOOT/ramdisk"
+
+die() { echo "kellos-install-kernel: $*" >&2; exit 1; }
+
+grep -q " $BOOT vfat " /proc/mounts || die "$BOOT is not mounted: this Kellos wasn't booted from an installed disk (tools/install-disk.sh), or its EFI partition isn't labelled KELLOS"
+grep " $BOOT vfat " /proc/mounts | grep -q " rw" || die "$BOOT is mounted read-only"
+
+size() { wc -c < "$1" | tr -d ' '; }
+free_bytes() { df -k "$BOOT" | awk 'NR==2 { print $4 * 1024 }'; }
+
+# put SRC DEST: copy SRC to DEST through DEST.new, keeping the old DEST as DEST.prev.
+put() {
+  src="$1"; dst="$2"
+  need=$(size "$src")
+  [ -e "$dst.prev" ] && have=$(( $(free_bytes) + $(size "$dst.prev") )) || have=$(free_bytes)
+  [ "$need" -lt "$have" ] || die "not enough room on $BOOT for $(basename "$dst") ($need bytes, $have free)"
+  rm -f "$dst.new" "$dst.prev"
+  cp "$src" "$dst.new"
+  sync
+  cmp -s "$src" "$dst.new" || { rm -f "$dst.new"; die "$dst.new doesn't read back the same: nothing changed"; }
+  [ -e "$dst" ] && mv "$dst" "$dst.prev"
+  mv "$dst.new" "$dst"
+  sync
+}
+
+status() {
+  for f in "$K" "$K.prev" "$R" "$R.prev"; do
+    [ -e "$f" ] && echo "$(basename "$f"): $(size "$f") bytes, $(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '?')"
+  done
+  echo "free on $BOOT: $(( $(free_bytes) >> 20 )) MiB"
+}
+
+case "${1:-}" in
+  --status) status; exit 0 ;;
+  --rollback)
+    [ -e "$K.prev" ] || die "no $K.prev to go back to"
+    mv "$K" "$K.bad"; mv "$K.prev" "$K"; mv "$K.bad" "$K.prev"; sync
+    echo "kellos-install-kernel: the previous kernel is back (the one replaced is now kernel-x86_64.prev); reboot to run it"
+    exit 0 ;;
+  --ramdisk)
+    [ -n "${2:-}" ] && [ -f "$2" ] || die "--ramdisk FILE: an ext2 image (tools/mkusb.sh's target/usb/ramdisk.img)"
+    put "$2" "$R"
+    echo "kellos-install-kernel: ramdisk installed ($(size "$R") bytes; old one: ramdisk.prev). Reboot to use it."
+    exit 0 ;;
+  -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -*) die "unknown option $1 (--help)" ;;
+esac
+
+new="${1:-}"
+if [ -z "$new" ]; then
+  for p in target/x86_64-kellos/release/kellos target/x86_64-kellos/debug/kellos; do
+    [ -f "$p" ] || continue
+    if [ -z "$new" ] || [ "$p" -nt "$new" ]; then new="$p"; fi
+  done
+  [ -n "$new" ] || die "no kernel given, and no target/x86_64-kellos/{release,debug}/kellos here (build it with cargo build in the Kellos tree)"
+fi
+[ -f "$new" ] || die "$new: no such file"
+[ "$(head -c 4 "$new" | od -An -c | tr -d ' \n')" = "177ELF" ] || die "$new is not an ELF file"
+if [ -e "$K" ] && cmp -s "$new" "$K"; then echo "kellos-install-kernel: $new is already the installed kernel"; exit 0; fi
+
+put "$new" "$K"
+echo "kellos-install-kernel: installed $new ($(size "$K") bytes) as $K"
+echo "  the previous kernel is $K.prev (kellos-install-kernel --rollback)"
+echo "  reboot to run it"

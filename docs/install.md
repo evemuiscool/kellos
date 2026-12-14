@@ -55,7 +55,7 @@ nothing else on the disk.
    It also puts the native Rust toolchain (`rustc`, `cargo`, `rustfmt`, `rustdoc` for
    `x86_64-unknown-kellos`, with `rust-src` and `x86_64-unknown-none`) on the data
    partition as `/opt/rust`, from `KELLOS_TOOLCHAIN_DIST` (default
-   `/media/joel/Joel/kellos-toolchain/build/dist`, so mount that drive first);
+   `../kellos-toolchain/build/dist`, or what `kellos.env` says: see `kellos.env.example`);
    `--no-toolchain` skips it. It goes there, not in the ramdisk, because it's ~670 MiB:
    too big for the EFI partition, and the ramdisk is held in RAM.
    For the same reason Firefox goes there too: the host's Firefox ESR
@@ -82,8 +82,28 @@ after a power cut, but the last few seconds of changes may be lost.
 
 ## Updating Kellos
 
-    tools/mkusb.sh
-    sudo tools/install-disk.sh /dev/nvme0n1 --update
+From Linux, everything (kernel, ramdisk with the GUI, bootloader):
+
+    tools/build.sh --update-disk /dev/nvme0n1
+
+which is `tools/mkusb.sh` (after building what it needs) followed by
+`sudo tools/install-disk.sh /dev/nvme0n1 --update`.
+
+From Kellos itself, a new kernel only: Kellos's EFI partition is mounted read-write at
+`/boot` (the one on the same disk as `/data`; the kernel lets it be written because its
+FAT label is `KELLOS`). In the Kellos tree on Kellos:
+
+    cargo build
+    kellos-install-kernel          # the newest target/x86_64-kellos/{release,debug}/kellos
+    reboot
+
+The kernel it replaces is kept as `/boot/kernel-x86_64.prev`: `kellos-install-kernel
+--rollback` puts it back, `--status` shows both. If the new kernel doesn't boot at all,
+put the old one back from Linux: mount the EFI partition (`sudo mount /dev/nvme0n1p3
+/mnt`) and `sudo mv /mnt/kernel-x86_64.prev /mnt/kernel-x86_64`. The programs in `/bin`
+and `/usr/bin` are part of the kernel, so they change with it; the ramdisk (`/disk`: the
+GUI, glibc, firmware) doesn't: that is `install-disk.sh --update`, or
+`kellos-install-kernel --ramdisk FILE`.
 
 `--update` rewrites the EFI partition (bootloader, kernel, ramdisk) and replaces
 `/opt/rust` on the data partition with the current toolchain build (`--no-toolchain`:

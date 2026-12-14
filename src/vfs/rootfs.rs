@@ -119,7 +119,7 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
     let run = tmpfs::add_dir(&r, "run", 0o755);
     tmpfs::add_generated(&run, "resolv.conf", 0o444, resolv_conf);
     for (name, target) in ETC_SYMLINKS { tmpfs::add_symlink(&etc, name, target); }
-    for d in ["tmp", "home", "root", "disk", "data", "proc", "dev", "mnt", "opt"] {
+    for d in ["tmp", "home", "root", "disk", "data", "boot", "proc", "dev", "mnt", "opt"] {
         tmpfs::add_dir(&r, d, match d { "tmp" => 0o1777, "root" => 0o700, _ => 0o755 });
     }
     // Where installed software goes (on the data partition when there is one).
