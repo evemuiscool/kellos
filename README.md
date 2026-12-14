@@ -237,3 +237,9 @@ mtools comes from `tools/get-mtools.sh` if it is not installed), `usbstick*` (a 
 stick with a log partition; the runner reads it back with `tools/usblog.py`).
 
 `cargo run` forwards host `localhost:8080` to guest port 80 and `localhost:2323` to guest port 23.
+
+## License
+
+GPL-2.0-only (`LICENSE`). Third-party code keeps its own license: `third_party/bootloader`
+(MIT or Apache-2.0), the musl patch in `tools/kellos-libc` (MIT), the Rust patch in
+`tools/kellos-toolchain` (MIT or Apache-2.0).
