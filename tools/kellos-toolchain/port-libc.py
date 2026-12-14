@@ -9,12 +9,13 @@ crates alone). Kept to redo the port on a newer libc, e.g. for the upstream libc
 
 - src/unix/kellos/mod.rs: the Kellos module; it compiles linux_like (Linux's
   definitions, musl's on Kellos) inside itself and re-exports it, and defines what is
-  Kellos's own, which takes precedence over that glob: the system call numbers
-  (SYS_*, generated from the Kellos syscall table, so they are Kellos's even where
-  they come to differ from Linux's) and the Kellos-only interfaces (kellos_abi_info).
+  Kellos's own, which takes precedence over that glob: the Kellos-only interfaces
+  (kellos_abi_info) and the system call numbers that are not Linux's (SYS_*, generated
+  from the Kellos syscall table; numbers Kellos shares with Linux x86_64 come from
+  linux_like, so that there is one copy of each and no dead code).
 - src/unix/mod.rs: target_os = "kellos" dispatches to it.
 - Where Kellos shares Linux items outside that module (src/unix/mod.rs, linux_like's own
-  OS gates, src/new/), `target_os = "kellos"` is added next to `target_os = "linux"`:
+  OS gates, src/new/, src/types.rs and src/macros.rs), `target_os = "kellos"` is added next to `target_os = "linux"`:
   as a sibling in any(...) lists, else as any(linux, kellos). Gates that are
   glibc/uclibc-only are left alone (Kellos is musl).
 """
@@ -48,14 +49,20 @@ def close_of(text, open_idx):
             if depth == 0: return k
     raise ValueError
 
+def strip_not(group):
+    """group without its not(...) parts: what it requires, not what it excludes."""
+    while (i := group.find("not(")) >= 0:
+        group = group[:i] + group[close_of(group, i + 3) + 1:]
+    return group
+
 def port(text):
     out, last = [], 0
     for m in LINUX.finditer(text):
         name, nstart, op = enclosing(text, m.start())
         if name == "all":
-            group = text[op:close_of(text, op) + 1]
+            group = strip_not(text[op:close_of(text, op) + 1])
             if (('target_env = "gnu"' in group or 'target_env = "uclibc"' in group)
-                    and 'target_env = "musl"' not in group and "not(" not in group):
+                    and 'target_env = "musl"' not in group):
                 continue                      # glibc/uClibc-only: not Kellos
         if 'target_os = "kellos"' in text[m.end():m.end() + 80].split(")")[0]:
             continue                          # already there
@@ -94,11 +101,6 @@ KELLOS_MOD = '''//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`
 //! next to that re-export (local items take precedence over the glob), as the Kellos
 //! ABI diverges from Linux's.
 
-#[path = "../linux_like/mod.rs"]
-mod linux_like;
-
-pub use self::linux_like::*;
-
 use crate::prelude::*;
 
 // The Kellos ABI (Kellos's docs/abi.md): kellos_abi_info(2), a Kellos-only system
@@ -126,25 +128,40 @@ pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
 pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
 pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
 
-extern "C" {
-    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
-}
-
 // Kellos system call numbers: GENERATED from the Kellos syscall table
-// (src/abi/kellos.tbl) by port-libc.py. Numbers below 1024 are Linux's for the same
-// call; 1024 and up are Kellos-only. Linux calls Kellos lacks keep linux_like's
-// constants, and Kellos gives ENOSYS for them.
+// (src/abi/kellos.tbl) by port-libc.py, which emits only the numbers that are not
+// Linux's: the Kellos-only calls (1024 and up). Every number below 1024 is the Linux
+// x86_64 one for the same call, so those SYS_* come from linux_like; Linux calls Kellos
+// lacks give ENOSYS. If Kellos ever gives a shared call another number, it is defined
+// here and the linux_like one is gated off for Kellos.
 '''
 
+LINUX_SYSCALLS = "src/unix/linux_like/linux/musl/b64/x86_64/mod.rs"
+
 def syscalls(path):
+    linux = dict(re.findall(r"pub const (SYS_\w+): c_long = (\d+);",
+                            open(os.path.join(crate, LINUX_SYSCALLS)).read()))
     out = []
     for line in open(path):
         f = line.split("#", 1)[0].split()
         if len(f) == 3:
-            out.append(f"pub const SYS_{f[1]}: c_long = {f[0]};")
+            name = "SYS_" + f[1]
+            if linux.get(name) == f[0]:
+                continue                      # Linux's number: from linux_like
+            assert name not in linux, f"{name} renumbered: gate linux_like's off for Kellos"
+            out.append(f"pub const {name}: c_long = {f[0]};")
     return "\n".join(out) + "\n"
 
-KELLOS_MOD += syscalls(tbl)
+KELLOS_MOD += syscalls(tbl) + '''
+extern "C" {
+    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
+}
+
+#[path = "../linux_like/mod.rs"]
+mod linux_like;
+
+pub use self::linux_like::*;
+'''
 
 os.makedirs(os.path.join(crate, "src/unix/kellos"), exist_ok=True)
 open(os.path.join(crate, "src/unix/kellos/mod.rs"), "w").write(KELLOS_MOD)
@@ -164,8 +181,11 @@ def unix_mod(t):
 
 edit("src/unix/mod.rs", unix_mod)
 edit("src/unix/linux_like/mod.rs", port)
+for f in ("src/types.rs", "src/macros.rs"):   # the Ioctl helpers (libc 1.0)
+    if os.path.exists(os.path.join(crate, f)):
+        edit(f, port)
 for d, _, fs in os.walk(os.path.join(crate, "src/new")):
     for f in fs:
         rel = os.path.relpath(os.path.join(d, f), crate)
-        if f.endswith(".rs") and "/glibc" not in rel:
+        if f.endswith(".rs") and "/glibc" not in rel and "/uclibc" not in rel:
             edit(rel, port)
