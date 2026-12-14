@@ -29,7 +29,7 @@
 # only saves the report to target/fsck_crash.log; fsck3* the same with an ext3 image
 # (4 KiB blocks, journal): fsck3_crash* must be clean once e2fsck has replayed the
 # journal, and leaves the unreplayed image to fsck3_replay*, where Kellos replays it
-# and it must then be clean), usbstick* (an xHCI controller with
+# and it must then be clean; fsck3_flush* must be clean too), usbstick* (an xHCI controller with
 # a USB stick, target/test-usbstick.img, writable; afterwards the runner reads its log
 # partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
 # it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
@@ -130,10 +130,9 @@ if $test_mode; then
     selfhost*)
       # Kellos builds itself (tests/selfhost.rs) on a disk with the native Rust toolchain,
       # GCC, vendored crates and this source tree, written to (the runner reads the
-      # result back afterwards): made fresh every run. cache=unsafe: Kellos flushes the
-      # disk's write cache after every write, and each flush would be an fsync of this
-      # image on the host (minutes of waiting on a slow disk); the image is thrown away
-      # unless QEMU exits normally, so nothing needs those flushes.
+      # result back afterwards): made fresh every run. cache=unsafe: each guest cache
+      # flush (sync, fsync, journal commits) would be an fsync of this image on the host;
+      # the image is thrown away unless QEMU exits normally, so nothing needs them.
       mem=${KELLOS_MEM:-6G}
       KELLOS_SMP=${KELLOS_SMP:-8}
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-3600}
@@ -176,10 +175,11 @@ q+=(-drive "format=raw,file=$img,if=ide,index=0")
 qmp=""
 qmp_tool=() # what drives QEMU over $qmp during the test (default: tools/qmp-keys.py)
 if $test_mode; then
-  # cache=unsafe: Kellos flushes the disk cache after every write, and each flush would
-  # be an fsync of the image on the host (the fsck tests then take far longer than the
-  # timeout on a hard disk). Crash tests are unaffected: QEMU exits normally, so every
-  # write the guest made is in the image, and none it didn't make.
+  # cache=unsafe: each guest cache flush (sync, fsync, every journal commit: two) is
+  # an fsync of the image on the host, slow on a hard disk, and none is needed: QEMU
+  # exits normally, so every write the guest made is in the image. No cache mode loses
+  # the unflushed writes of a "crash", so the crash tests check the order of writes,
+  # not of flushes; fsck3_flush checks the flush barriers from the guest's side.
   if [ -n "$fsck_img" ]; then data="file=$fsck_img,format=raw,if=ide,index=1,cache=unsafe"
   elif [ -n "${rust_img:-}" ]; then data="file=$rust_img,format=raw,if=ide,index=1$([ -n "${rust_img_writable:-}" ] && echo ,cache=unsafe || echo ,snapshot=on)"
   else data="file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"; fi
@@ -321,7 +321,7 @@ if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
   echo "runner: e2fsck -fn exit code $frc (report: $log)"
   cat "$log"
   case "$name" in
-    fsck_clean*|fsck3_clean*|fsck3_replay*) [ "$frc" = 0 ] || { echo "runner: $name: e2fsck found problems" >&2; exit 1; } ;;
+    fsck_clean*|fsck3_clean*|fsck3_flush*|fsck3_replay*) [ "$frc" = 0 ] || { echo "runner: $name: e2fsck found problems" >&2; exit 1; } ;;
     fsck3_crash*)
       # Kept for fsck3_replay (Kellos replays it); here the host's e2fsck replays the
       # journal of a copy, and then it must be clean.

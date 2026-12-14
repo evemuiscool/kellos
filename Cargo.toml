@@ -65,6 +65,11 @@ opt-level = 2
 name = "fsck3_clean"
 path = "tests/fsck_clean.rs"
 
+# Disk cache flushes and the journal's barriers, on a fresh ext3 image (tools/runner.sh).
+[[test]]
+name = "fsck3_flush"
+path = "tests/flush.rs"
+
 [[test]]
 name = "fsck_clean"
 path = "tests/fsck_clean.rs"

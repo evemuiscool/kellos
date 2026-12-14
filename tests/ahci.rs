@@ -85,8 +85,23 @@ fn dma_read_write_with_msi() {
     let cmds = ahci::COMMANDS.load(Ordering::Relaxed) - cmd0;
     let irqs = ahci::IRQS.load(Ordering::Relaxed) - irq0;
     serial_println!("[ahci] {} commands, {} interrupts", cmds, irqs);
-    assert!(cmds >= 7, "read 2 + write 2 + flush + read 2");
+    assert!(cmds >= 6, "read 2 + write 2 + read 2 (writes no longer flush)");
     assert!(irqs >= cmds, "every command completes with an MSI");
+}
+
+#[test_case]
+fn writes_dont_flush_but_flush_does_once() {
+    let d = disk("ahci0p1");
+    let lba = d.sectors() - 64;
+    let b = vec![0x5Au8; 8 * 512];
+    d.flush().unwrap();
+    let f0 = ahci::FLUSHES.load(Ordering::Relaxed);
+    for i in 0..8 { d.write(lba + i * 8, &b).unwrap(); }
+    assert_eq!(ahci::FLUSHES.load(Ordering::Relaxed), f0, "a write flushed the cache");
+    d.flush().unwrap();
+    assert_eq!(ahci::FLUSHES.load(Ordering::Relaxed), f0 + 1, "flush sent no FLUSH CACHE EXT");
+    d.flush().unwrap();
+    assert_eq!(ahci::FLUSHES.load(Ordering::Relaxed), f0 + 1, "a flush with nothing written since went to the disk");
 }
 
 #[test_case]
