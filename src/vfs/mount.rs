@@ -246,6 +246,13 @@ pub fn mount_sb(sb: Arc<SuperBlock>, root: InodeRef, target: &Path, flags: u64) 
     attach(sb, d, target, flags)
 }
 
+/// Bind mount made by the kernel: the subtree at `src` appears at `target` too.
+pub fn bind(src: &Path, target: &Path) -> Result<Arc<Mount>> {
+    let _ns = NAMESPACE.lock();
+    if !target.inode().is_dir() || !src.inode().is_dir() { return Err(ENOTDIR); }
+    attach(src.mnt.sb.clone(), src.dentry.clone(), target, 0)
+}
+
 fn attach(sb: Arc<SuperBlock>, root: DentryRef, target: &Path, flags: u64) -> Result<Arc<Mount>> {
     if !target.dentry.is_hashed() && !target.dentry.is_root() { return Err(ENOENT); }
     let m = new_mount(sb, root, Some(target.mnt.clone()), Some(target.dentry.clone()), flags);
