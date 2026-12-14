@@ -57,6 +57,10 @@ pub trait AddressSpaceOps: Send + Sync {
     /// just allocated: they are written back whole (the page holds zeros or data
     /// there), so no stale disk contents survive in a new block.
     fn prepare_write(&self, pos: u64, len: u64) -> Result<u8> { Ok(0) }
+    /// After a successful `prepare_write`: the bytes are in the page and it is marked
+    /// dirty (page still locked). A journalling filesystem ends the transaction handle
+    /// `prepare_write` opened here, so the new blocks and the file size commit together.
+    fn write_end(&self, pos: u64, len: u64) {}
     /// Clean pages can be dropped and read again; dirty ones can be written back. False
     /// for memory-only files (tmpfs): their pages are the data.
     fn backed(&self) -> bool { true }
@@ -373,6 +377,39 @@ impl AddressSpace {
             DIRTY_MAPPINGS.lock().remove(&self.id());
         }
         res
+    }
+
+    /// Write back every dirty page without waiting for page locks: one someone holds
+    /// locked (a writer, maybe waiting for this very commit) is written as it is and
+    /// stays dirty. For a journal commit (ext2/journal.rs): file data before the
+    /// metadata that points at it, without waiting on a page lock held by a writer that
+    /// is itself waiting for the commit.
+    pub fn writeback_nowait(&self) -> Result<()> {
+        if !self.ops.backed() { return Ok(()); }
+        // No `wb_lock` (another writeback may be waiting on such a page lock): pages are
+        // claimed by their locks, and the filesystem serialises the writes.
+        let idx: Vec<u64> = self.dirty.lock().iter().copied().collect();
+        let mut res = Ok(());
+        let mut pages: Vec<PageRef> = Vec::new();
+        let mut masks: Vec<u8> = Vec::new();
+        for i in idx {
+            let Some(p) = self.find_get_page(i) else { continue };
+            if !p.page().trylock() {
+                if p.page().test(PG_DIRTY) && p.page().test(PG_UPTODATE) && p.page().mapping.load(Ordering::Acquire) == self.id() {
+                    res = res.and(self.ops.writepages(i, &[&*p.bytes()], &[0xff]));
+                }
+                continue;
+            }
+            if self.dirty.lock().remove(&i) { DIRTY_PAGES.fetch_sub(1, Ordering::Relaxed); }
+            let m = p.page().take_dirty();
+            if m == 0 || p.page().mapping.load(Ordering::Acquire) != self.id() { p.page().unlock(); continue; }
+            if pages.last().is_some_and(|l| l.index() + 1 != i) || pages.len() >= 64 {
+                res = res.and(self.write_run(&mut pages, &mut masks));
+            }
+            pages.push(p);
+            masks.push(m);
+        }
+        res.and(self.write_run(&mut pages, &mut masks))
     }
 
     fn write_run(&self, pages: &mut Vec<PageRef>, masks: &mut Vec<u8>) -> Result<()> {

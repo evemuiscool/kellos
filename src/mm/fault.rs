@@ -280,6 +280,7 @@ fn mkwrite(vma: &Vma, pg: &PageRef) -> Result<(), FaultError> {
     }
     let fresh = if vma.file.is_some() { m.ops.prepare_write(pos, len).map_err(|e| if e == ENOMEM { FaultError::Oom } else { FaultError::Bus(BUS_OBJERR) })? } else { 0 };
     m.set_dirty(pg, crate::page::sectors_for(0, len as usize) | fresh);
+    if vma.file.is_some() { m.ops.write_end(pos, len); }
     if let Some(f) = &vma.file { f.inode.touch_mc(); }
     Ok(())
 }

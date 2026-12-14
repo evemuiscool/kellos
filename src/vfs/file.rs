@@ -212,6 +212,7 @@ pub fn write_locked(inode: &InodeRef, m: &pagecache::AddressSpace, start: u64, d
         }
         pg.bytes()[off..off + len].copy_from_slice(&data[done..done + len]);
         m.set_dirty(&pg, page::sectors_for(off, off + len) | fresh);
+        m.ops.write_end(p, len as u64);
         pg.page().unlock();
         done += len;
         let end = start + done as u64;

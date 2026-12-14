@@ -128,6 +128,50 @@ impl Bdev {
         Ok(())
     }
 
+    /// Like `modify`, but nothing is marked dirty: a journalled change, which must not
+    /// reach its home before its transaction commits. The block comes back with it:
+    /// the caller keeps it until then, which keeps the (clean) page in the cache.
+    pub fn modify_held<R>(&self, pos: u64, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<(R, Buf)> {
+        let (idx, off) = Self::split(pos, len);
+        let page = self.mapping.read_page(idx, false)?;
+        page.page().lock();
+        let r = f(&mut page.bytes()[off..off + len]);
+        page.page().unlock();
+        Ok((r, Buf { page, off, len }))
+    }
+
+    /// `zero` for a journalled block: not marked dirty, and returned to be held (as in
+    /// `modify_held`).
+    pub fn zero_held(&self, pos: u64, len: usize) -> Result<Buf> {
+        let (idx, off) = Self::split(pos, len);
+        let page = self.mapping.grab_for_write(idx, off, off + len, false)?;
+        page.bytes()[off..off + len].fill(0);
+        page.page().set(page::PG_UPTODATE);
+        page.page().unlock();
+        Ok(Buf { page, off, len })
+    }
+
+    /// Mark the `len` bytes at `pos` dirty (a committed journalled change: writeback
+    /// takes it home).
+    pub fn mark_dirty(&self, pos: u64, len: usize) -> Result<()> {
+        let (idx, off) = Self::split(pos, len);
+        let page = self.mapping.read_page(idx, false)?;
+        page.page().lock();
+        self.mapping.set_dirty(&page, page::sectors_for(off, off + len));
+        page.page().unlock();
+        Ok(())
+    }
+
+    /// Bytes written to the device behind the cache's back (the journal): a cached copy
+    /// is updated (not dirtied), so later reads see them.
+    pub fn update_cached(&self, pos: u64, data: &[u8]) {
+        let (idx, off) = Self::split(pos, data.len());
+        let Some(page) = self.mapping.find_get_page(idx) else { return };
+        page.page().lock();
+        if page.page().test(page::PG_UPTODATE) { page.bytes()[off..off + data.len()].copy_from_slice(data); }
+        page.page().unlock();
+    }
+
     /// Forget unwritten changes to the `len` bytes at `pos` (the block was freed).
     pub fn discard(&self, pos: u64, len: usize) {
         let (idx, off) = Self::split(pos, len);
