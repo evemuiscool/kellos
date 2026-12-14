@@ -153,6 +153,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 
 - GNU bash 5.3 ✅
 - Claude Code (docs/claude-code.md) in QEMU ✅, logged in ❌ (untested), on bare metal ❌ (untested)
+- git, incl. HTTPS clone (Debian's, docs/software.md) in QEMU ✅, on bare metal ❌ (untested)
 - BusyBox 1.37 ✅
 - CPython 3.13 ✅
 - Python `sqlite3`, `curses`, `zlib`, `threading` ✅
@@ -202,6 +203,7 @@ cargo test                  # run the test suite, one QEMU per test binary
 tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/kellos-usb.img
 sudo tools/install-disk.sh /dev/nvme0n1 --dry-run   # dual boot: see docs/install.md
 tools/install-claude.sh; sudo tools/install-claude.sh --to /dev/sdXN   # Claude Code: docs/claude-code.md
+tools/install-git.sh; sudo tools/install-git.sh --to /dev/sdXN         # git: docs/software.md
 ```
 
 `tools/mkusb.sh` builds a GPT disk image with an EFI system partition holding the

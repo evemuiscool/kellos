@@ -60,6 +60,7 @@ port (Kellos's `igb` driver) with DHCP. Wi-Fi (the Realtek RTL8192EE) has no dri
 
 - Logged-in use (conversations, its Bash/Read/Edit tools) hasn't been tested: the
   tests don't log in. Bash 5.3 is there for its Bash tool.
-- No `git` on Kellos yet: Claude Code works without it, but not its git features.
+- git: install it too (`tools/install-git.sh`, [software.md](software.md)) for Claude
+  Code's git features.
 - No browser hand-off for login (see above).
 - Networking on the bare-metal I211 is untested.
