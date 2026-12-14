@@ -17,7 +17,8 @@
 # Steps, each skipped when its result is there and up to date:
 #   1. user/build.sh                 Kellos's own test programs (user/bin)
 #   2. tools/build-busybox.sh        BusyBox  } user/prebuilt, embedded in the kernel;
-#      tools/build-bash.sh           bash     } sources downloaded into third_party/
+#      tools/build-python.sh         CPython + ncurses } sources downloaded into
+#      tools/build-bash.sh           bash     } third_party/
 #      tools/build-dynamic.sh        musl + Kellos libc dynamic linkers
 #   3. tools/build-nvidia.sh         with --nvidia: target/nvidia/nv-kernel.o
 #   4. kellos-gui                    cloned into KELLOS_GUI if it isn't there
@@ -82,9 +83,15 @@ bash user/build.sh >/dev/null
 echo "user/bin: $(ls user/bin | wc -l) programs"
 
 # ---- 2. what the kernel embeds from third_party ----
-step "2/5 BusyBox, bash, musl, Kellos libc (user/prebuilt)"
+step "2/5 BusyBox, Python, bash, musl, Kellos libc (user/prebuilt, third_party)"
 pb=user/prebuilt
 if $deps || [ ! -x "$pb/busybox" ]; then bash tools/build-busybox.sh; else echo "busybox: built"; fi
+# Python (on the ramdisk) also builds the ncurses bash links against.
+if $deps || [ ! -x third_party/python-root/bin/python3 ] || [ ! -f third_party/ncurses/lib/libncursesw.a ]; then
+  bash tools/build-python.sh
+else
+  echo "python: built"
+fi
 if $deps || [ ! -x "$pb/bash" ]; then bash tools/build-bash.sh; else echo "bash: built"; fi
 if $deps || [ ! -e "$pb/dynroot/lib/ld-musl-x86_64.so.1" ] || [ ! -e "$pb/dynroot/lib/ld-kellos-x86_64.so.1" ]; then
   bash tools/build-dynamic.sh
