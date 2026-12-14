@@ -78,8 +78,18 @@ fn reads_and_writes_with_prp_lists_and_msix() {
     let cmds = nvme::COMMANDS.load(Ordering::Relaxed) - cmd0;
     let irqs = nvme::IRQS.load(Ordering::Relaxed) - irq0;
     serial_println!("[nvme] {} commands, {} interrupts", cmds, irqs);
-    assert!(cmds >= 3, "write + flush + read");
+    assert!(cmds >= 2, "write + read (writes no longer flush)");
     assert!(irqs >= cmds, "every I/O completion arrives as an MSI-X interrupt");
+    // Flushes only on request. (Here: safety_rule_* leaves the controllers unusable.)
+    let b = vec![0xA5u8; 8 * 512];
+    d.flush().unwrap();
+    let f0 = nvme::FLUSHES.load(Ordering::Relaxed);
+    for i in 0..8 { d.write(4000 + i * 8, &b).unwrap(); }
+    assert_eq!(nvme::FLUSHES.load(Ordering::Relaxed), f0, "a write flushed the cache");
+    d.flush().unwrap();
+    assert_eq!(nvme::FLUSHES.load(Ordering::Relaxed), f0 + 1, "flush sent no NVMe FLUSH");
+    d.flush().unwrap();
+    assert_eq!(nvme::FLUSHES.load(Ordering::Relaxed), f0 + 1, "a flush with nothing written since went to the disk");
 }
 
 #[test_case]
