@@ -384,7 +384,15 @@ impl AddressSpace {
     /// stays dirty. For a journal commit (ext2/journal.rs): file data before the
     /// metadata that points at it, without waiting on a page lock held by a writer that
     /// is itself waiting for the commit.
-    pub fn writeback_nowait(&self) -> Result<()> {
+    pub fn writeback_nowait(&self) -> Result<()> { self.writeback_busy(true) }
+
+    /// Write back the dirty pages that can be had without waiting: one someone holds
+    /// locked is left for later. For reclaim, which may run inside a journal handle (an
+    /// allocation): waiting there on a page lock held by a writer that waits for the
+    /// journal would deadlock.
+    pub fn writeback_unlocked(&self) -> Result<()> { self.writeback_busy(false) }
+
+    fn writeback_busy(&self, write_locked: bool) -> Result<()> {
         if !self.ops.backed() { return Ok(()); }
         // No `wb_lock` (another writeback may be waiting on such a page lock): pages are
         // claimed by their locks, and the filesystem serialises the writes.
@@ -395,7 +403,7 @@ impl AddressSpace {
         for i in idx {
             let Some(p) = self.find_get_page(i) else { continue };
             if !p.page().trylock() {
-                if p.page().test(PG_DIRTY) && p.page().test(PG_UPTODATE) && p.page().mapping.load(Ordering::Acquire) == self.id() {
+                if write_locked && p.page().test(PG_DIRTY) && p.page().test(PG_UPTODATE) && p.page().mapping.load(Ordering::Acquire) == self.id() {
                     res = res.and(self.ops.writepages(i, &[&*p.bytes()], &[0xff]));
                 }
                 continue;
@@ -702,8 +710,9 @@ fn writeback_some(n: usize) {
         if done >= n { break; }
         done += m.ndirty();
         // Not `writeback`: reclaim may run inside a page fault, under that address
-        // space's VMA lock, which harvesting would take.
-        let _ = m.writeback_cached();
+        // space's VMA lock, which harvesting would take. Nor waiting on page locks (see
+        // `writeback_unlocked`).
+        let _ = m.writeback_unlocked();
     }
 }
 
