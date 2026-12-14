@@ -185,6 +185,14 @@ if $image; then
 else
   esp_dev="$(part_node "$ESP_START")" || die "Linux has no device for the new EFI partition: reboot Debian and run this again to finish"
   data_dev="$(part_node "$DATA_START")" || die "Linux has no device for the new data partition: reboot Debian and run this again to finish"
+  # Before anything is formatted: each node must be exactly the planned partition, and
+  # not in use (mounted or swap).
+  for nd in "$esp_dev:$ESP_SIZE" "$data_dev:$DATA_SIZE"; do
+    dev="${nd%%:*}"; want="${nd##*:}"
+    got="$(cat "/sys/class/block/$(basename "$dev")/size" 2>/dev/null)"
+    [ "$got" = "$want" ] || die "$dev is $got sectors, not the planned $want: nothing formatted"
+    mounted "$dev" && die "$dev is in use: nothing formatted"
+  done
   esp_mt="$esp_dev"; data_ext="$data_dev"
 fi
 
