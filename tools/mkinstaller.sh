@@ -66,8 +66,8 @@ img="$pl/data.img"
 truncate -s 8G "$img"
 mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA "$img"
 manifest=("Kellos installer, built $(date -u '+%Y-%m-%d %H:%M UTC')"
-          "kellos $(git describe --always --dirty 2>/dev/null)"
-          "kellos-gui $(git -C "$KELLOS_GUI" describe --always --dirty 2>/dev/null)")
+          "kellos $(git describe --always --dirty 2>/dev/null || echo '?')"
+          "kellos-gui $(git -C "$KELLOS_GUI" describe --always --dirty 2>/dev/null || echo '?')")
 if $toolchain; then
   ls "$KELLOS_TOOLCHAIN_DIST"/rustc-*-x86_64-unknown-kellos.tar.xz >/dev/null 2>&1 \
     || die "no Kellos Rust toolchain in $KELLOS_TOOLCHAIN_DIST (mount the drive it is on, set KELLOS_TOOLCHAIN_DIST in kellos.env, or --no-toolchain)"
@@ -77,7 +77,7 @@ fi
 if $firefox; then
   [ -x /usr/lib/firefox-esr/firefox-esr ] || die "no Firefox ESR on this host (sudo apt install firefox-esr, or --no-firefox)"
   bash tools/install-firefox.sh --data "$img" --offset 0 | sed 's/^install-firefox: //; s/^/firefox: /'
-  manifest+=("firefox: /opt/firefox ($(/usr/lib/firefox-esr/firefox-esr --version 2>/dev/null || echo ESR))")
+  manifest+=("firefox: /opt/firefox ($( (/usr/lib/firefox-esr/firefox-esr --version 2>/dev/null || echo ESR) | head -1))")
 fi
 if $git; then
   bash tools/install-git.sh --image "$img" | sed 's/^/git: /'
@@ -86,7 +86,7 @@ fi
 if $claude; then
   la=(); $claude_login && la=(--with-login)
   bash tools/install-claude.sh --image "$img" ${la[@]+"${la[@]}"} | sed 's/^/claude: /'
-  manifest+=("claude: $(claude --version 2>/dev/null | head -1)$($claude_login && echo ', with login')")
+  manifest+=("claude: $( (claude --version 2>/dev/null || echo installed) | head -1)$($claude_login && echo ', with login' || true)")
 fi
 e2fsck -fy "$img" >/dev/null 2>&1 || true
 e2fsck -fn "$img" >/dev/null 2>&1 || die "data.img fails e2fsck"
