@@ -31,7 +31,9 @@
 # journal, and leaves the unreplayed image to fsck3_replay*, where Kellos replays it
 # and it must then be clean; fsck3_flush* must be clean too), persist* (an xHCI controller with a USB stick,
 # target/test-persist.img, holding only KELLOS-DATA: made fresh for persist1*, kept for
-# persist2*, after which the runner checks it with e2fsck and debugfs), usbstick* (an xHCI controller with
+# persist2*, after which the runner checks it with e2fsck and debugfs), mbr* (three NVMe
+# disks from tools/mkmbrtest.sh: an MBR disk laid out like Debian + Kellos, and two whose
+# partitions must not count as Kellos's; checked by it afterwards), usbstick* (an xHCI controller with
 # a USB stick, target/test-usbstick.img, writable; afterwards the runner reads its log
 # partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
 # it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
@@ -110,6 +112,10 @@ if $test_mode; then
           truncate -s 512M "$fsck_img"
           PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
       esac ;;
+    mbr*)
+      # Kellos's data partition on an MBR disk next to Linux, plus disks whose
+      # partitions must not count as Kellos's (tools/mkmbrtest.sh; made fresh).
+      "$ROOT/tools/mkmbrtest.sh" make "$ROOT/target" ;;
     persist*)
       # A USB stick with only a KELLOS-DATA partition (ext3, 4 KiB blocks, as the
       # installer makes it): fresh for persist1*, holding a file at its top level as
@@ -270,6 +276,11 @@ if $test_mode; then
       rm -f "$ROOT/target/test-sound.wav"
       q+=(-audiodev "wav,id=snd0,path=$ROOT/target/test-sound.wav" -device ich9-intel-hda,id=hda
           -device hda-output,audiodev=snd0,bus=hda.0) ;;
+    mbr*)
+      for x in a b c; do
+        q+=(-drive "file=$ROOT/target/test-mbr-$x.img,if=none,id=mbr$x,format=raw,cache=unsafe"
+            -device "nvme,serial=kellos-mbr-$x,drive=mbr$x")
+      done ;;
     persist*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-persist.img,if=none,id=stick,format=raw,cache=unsafe"
@@ -393,6 +404,7 @@ if [ "$rc" = 33 ]; then
       set -e
       grep -q '\[serial\] kernel up' "$log" || { echo "runner: $name: the kernel built on Kellos did not boot (serial log: $log)" >&2; tail -20 "$log" >&2; exit 1; }
       echo "runner: $name: the kernel built on Kellos boots ($(stat -c %s "$k") bytes; serial log: $log)" ;;
+    mbr*) "$ROOT/tools/mkmbrtest.sh" check "$ROOT/target" || { echo "runner: $name: the disks are not as they must be" >&2; exit 1; } ;;
     persist2*)
       # The partition must be clean and hold what persist1_fresh wrote, where it belongs.
       d="$OUT/persist-data.img"
