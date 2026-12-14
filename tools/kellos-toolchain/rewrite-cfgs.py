@@ -15,6 +15,14 @@ The libc crates are the exception: they are not rewritten but ported (src/unix/k
 with target_os = "kellos" added only where Kellos shares Linux's definitions), in
 rust-<version>-kellos.patch (made with port-libc.py).
 
+Crates that make raw system calls with Linux's numbers get explicit fixes here, so a
+Kellos program's system calls all go through the Kellos libc (whose numbers come from
+Kellos's syscall table), never with Linux numbers of their own (RAW_SYSCALL_FIXES):
+- rustix: its libc backend on Kellos, never linux_raw (inline asm `syscall` with
+  linux-raw-sys's __NR_* numbers). Its Cargo.toml dependency cfgs are rewritten only
+  where they name the Linux kernel's types (linux-raw-sys's structures and constants
+  for the libc backend), not where they pick the linux_raw backend.
+
 Idempotent: text already rewritten is left alone.
 """
 import hashlib, json, os, re, sys
@@ -73,8 +81,58 @@ TRIPLE_FIXES = [
      'if target.contains("musl") || target.contains("kellos") {'),
 ]
 
+# Raw system calls (see the top): (vendored crate name prefix, file, old, new), like
+# TRIPLE_FIXES. `new` must contain "kellos".
+RAW_SYSCALL_FIXES = [
+    # rustix: the libc backend for Kellos (build.rs reads the target OS as "linux",
+    # which gives it the linux_kernel cfg, Kellos having the Linux kernel's types; the
+    # backend is picked from the triple instead).
+    ("rustix-", "build.rs", "    let libc = feature_use_libc\n        || cfg_use_libc\n",
+     "    let libc = feature_use_libc\n        || cfg_use_libc\n"
+     "        // Kellos: system calls go through the Kellos libc (its own numbers), never linux_raw.\n"
+     "        || var(\"TARGET\").map_or(false, |t| t.ends_with(\"-kellos\"))\n"),
+]
+
+# Crates whose Cargo.toml is rewritten only in any(...) lists without a target_arch
+# (the libc backend's linux-raw-sys types dependency, rustix 0.38's once_cell), never
+# inside all(...) (the linux_raw backend's dependencies, `not(all(target_os = "linux",
+# <arch>))` in the libc backend's): rustix stays off linux_raw for Kellos.
+LIBC_BACKEND_MANIFESTS = ["rustix-"]
+
+def enclosing_call(text, pos):
+    depth, i = 0, pos - 1
+    while i >= 0:
+        c = text[i]
+        if c == ")": depth += 1
+        elif c == "(":
+            if depth == 0:
+                j = i
+                while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_"): j -= 1
+                end, d = i, 0
+                for k in range(i, len(text)):
+                    if text[k] == "(": d += 1
+                    elif text[k] == ")":
+                        d -= 1
+                        if d == 0: end = k; break
+                return text[j:i], text[i:end + 1]
+            depth -= 1
+        i -= 1
+    return None, ""
+
+def rewrite_any_only(text):
+    out, i = [], 0
+    for m in LINUX.finditer(text):
+        name, group = enclosing_call(text, m.start())
+        if name != "any" or "target_arch" in group or 'target_os = "kellos"' in group:
+            continue
+        out.append(text[i:m.start()])
+        out.append(m.group(0) + ', target_os = "kellos"')
+        i = m.end()
+    out.append(text[i:])
+    return "".join(out)
+
 changed = {}
-for prefix, rel, old, new in TRIPLE_FIXES:
+for prefix, rel, old, new in TRIPLE_FIXES + RAW_SYSCALL_FIXES:
     vdir = os.path.join(root, "vendor")
     for crate in sorted(os.listdir(vdir)) if os.path.isdir(vdir) else []:
         if not crate.startswith(prefix):
@@ -107,7 +165,12 @@ for d in DIRS:
                 continue
             if 'target_os' not in text and 'CARGO_CFG_TARGET_OS' not in text:
                 continue
-            new = rewrite(text)
+            crate = os.path.relpath(p, root).split(os.sep)
+            if f == "Cargo.toml" and crate[0] == "vendor" and len(crate) == 3 and \
+                    any(crate[1].startswith(c) for c in LIBC_BACKEND_MANIFESTS):
+                new = rewrite_any_only(text)
+            else:
+                new = rewrite(text)
             if f.endswith(".rs") and "/tests/" not in p:
                 new = rewrite_env(new)
             if new != text:
