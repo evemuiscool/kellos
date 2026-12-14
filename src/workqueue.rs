@@ -194,7 +194,11 @@ fn worker() -> i32 {
                 let _q = Q.lock();
                 w.running.set(true);
                 w.pending.set(false);
-                core::mem::take(&mut *w.seqs.borrow_mut())
+                // A let, not the block's tail: in edition 2021 a tail temporary (the
+                // RefMut) outlives `_q`, so an interrupt that queues this item after
+                // the lock re-enables interrupts would find seqs still borrowed.
+                let seqs = core::mem::take(&mut *w.seqs.borrow_mut());
+                seqs
             };
             crate::sync::percpu::might_sleep(); // workers start every item sleepable
             (w.func)();
