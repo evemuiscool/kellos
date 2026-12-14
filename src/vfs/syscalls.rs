@@ -33,7 +33,10 @@ pub type SysResult = core::result::Result<u64, i64>;
 
 // ---------------- descriptors ----------------
 
+/// `fd` as Linux reads it: an `int`/`unsigned int`, so only the low 32 bits of the
+/// register count (glibc leaves the high half undefined).
 pub fn get_file(fd: u64) -> Result<FileRef> {
+    let fd = fd as u32;
     process::with_current(|p| p.fds.lock().get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.file.clone()).ok_or(EBADF))
 }
 
@@ -82,7 +85,8 @@ fn root() -> Path { super::current_root() }
 
 /// Where a relative path given with `dirfd` starts.
 fn start_dir(dirfd: i64) -> Result<Path> {
-    if dirfd == AT_FDCWD { return Ok(super::current_cwd()); }
+    // dirfd is an int: glibc passes AT_FDCWD as 0xffffff9c, the high half zero.
+    if dirfd as i32 as i64 == AT_FDCWD { return Ok(super::current_cwd()); }
     let f = get_file(dirfd as u64)?;
     Ok(f.path.clone())
 }
