@@ -410,7 +410,7 @@ impl Journal {
                 for &b in blocks.keys() { fs.bdev.mark_dirty(fs.block_pos(b), bs)?; }
                 drop(blocks);
                 fs.bdev.sync()?;
-                fs.bdev.dev.sync();
+                fs.bdev.flush()?;
                 return Ok(());
             }
             if log.used + need + 1 > self.capacity() {
@@ -426,13 +426,15 @@ impl Journal {
             }
             let mut at = log.head;
             at = self.write_log(fs, at, &out)?;
-            fs.bdev.dev.sync(); // data, descriptors and copies before the commit block
+            // Barrier: ordered data, descriptors and copies durable before the commit
+            // block is written (no FUA: flush, commit, flush).
+            fs.bdev.flush()?;
             let mut commit = vec![0u8; bs];
             header(&mut commit, COMMIT, seq);
             let now = crate::time::unix_seconds();
             commit[0x30..0x38].copy_from_slice(&now.to_be_bytes());
             at = self.write_log(fs, at, &[commit])?;
-            fs.bdev.dev.sync();
+            fs.bdev.flush()?; // the commit block durable before the blocks go home
             log.head = at;
             log.used += need;
             log.seq = seq.wrapping_add(1);
@@ -531,15 +533,16 @@ impl Journal {
         if start == 0 { let s = log.seq; be_put(&mut log.jsb, 24, s); }
         let jsb = log.jsb.clone();
         self.write_log(fs, 0, &[jsb])?;
-        fs.bdev.dev.sync();
+        fs.bdev.flush()?;
         Ok(())
     }
 
     /// Take every committed block home, then mark the journal empty.
     fn checkpoint(&self, fs: &Ext2Fs, log: &mut Log) -> Result<()> {
         if log.tail == 0 { return Ok(()); }
+        // Barrier: every block home and durable before the tail moves (write_jsb).
         fs.bdev.sync()?;
-        fs.bdev.dev.sync();
+        fs.bdev.flush()?;
         log.tail = 0;
         log.head = self.first;
         log.used = 0;

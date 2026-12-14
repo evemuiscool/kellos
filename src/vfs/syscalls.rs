@@ -187,7 +187,7 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::FALLOCATE => sys_fallocate(a0, a1, a2, a3),
         nr::FSYNC => get_file(a0).and_then(|f| f.fsync(false)).map(|_| 0),
         nr::FDATASYNC => get_file(a0).and_then(|f| f.fsync(true)).map(|_| 0),
-        nr::SYNC => { let _ = mount::sync_all(); Ok(0) }
+        nr::SYNC => { let _ = mount::sync_all(); crate::block::flush_all(); Ok(0) }
         nr::SYNCFS => get_file(a0).and_then(|f| f.inode.sb.sync(true)).map(|_| 0),
         nr::STATFS => lookup_at(AT_FDCWD, a0, 0, true).and_then(|p| sys_statfs(&p.inode(), a1)),
         nr::FSTATFS => get_file(a0).and_then(|f| sys_statfs(&f.inode, a1)),

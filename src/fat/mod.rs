@@ -578,7 +578,7 @@ impl FatFs {
         if v != b[0] { self.write_bytes(self.g.state_off, &[v])?; }
         self.write_fsinfo()?;
         self.bdev.sync()?;
-        self.bdev.dev.sync();
+        self.bdev.flush()?;
         Ok(())
     }
 }
@@ -1309,7 +1309,8 @@ impl FileSystem for FatSb {
     fn sync(&self, _sb: &SuperBlock, _wait: bool) -> Result<()> {
         if self.fs.ro.load(Ordering::Relaxed) { return Ok(()); }
         self.fs.write_fsinfo()?;
-        self.fs.bdev.sync()
+        self.fs.bdev.sync()?;
+        self.fs.bdev.flush()
     }
 
     fn umount(&self, sb: &SuperBlock) -> Result<()> {

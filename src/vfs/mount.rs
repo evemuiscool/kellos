@@ -315,8 +315,9 @@ pub fn shutdown() {
         if !progress || mounts().len() <= 1 { break; }
     }
     // Filesystems still in use (detached but referenced) were synced by do_umount;
-    // finish the ones that are now unused.
+    // finish the ones that are now unused. Then every disk's cache to the media.
     let _ = sync_all();
+    crate::block::flush_all();
 }
 
 // ---------------- names ----------------

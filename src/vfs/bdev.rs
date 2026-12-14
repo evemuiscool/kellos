@@ -180,6 +180,10 @@ impl Bdev {
 
     /// Write back every dirty buffer.
     pub fn sync(&self) -> Result<()> { self.mapping.writeback() }
+
+    /// Flush the device's write cache: every write that has completed is durable.
+    /// (Not the buffers: `sync` first for those.)
+    pub fn flush(&self) -> Result<()> { self.dev.flush().map_err(|_| EIO) }
 }
 
 // ---------------- block device files ----------------
@@ -220,8 +224,7 @@ impl FileOps for BdevFile {
     }
     fn fsync(&self, _f: &File, _datasync: bool) -> Result<()> {
         self.0.sync()?;
-        self.0.dev.sync();
-        Ok(())
+        self.0.flush()
     }
     fn llseek(&self, _f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
         let size = (self.0.dev.sectors() * 512) as i64;

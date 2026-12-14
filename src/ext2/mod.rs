@@ -1364,9 +1364,12 @@ impl FileSystem for Ext2Sb {
         }
         match self.fs.jnl.get() {
             // Committed is durable; writeback takes the blocks home in its own time.
-            Some(j) => j.commit(&self.fs, false),
-            None => self.fs.bdev.sync(),
+            Some(j) => j.commit(&self.fs, false)?,
+            None => self.fs.bdev.sync()?,
         }
+        // Durable: also data written in place (no new blocks, so no commit) by fsync.
+        // Free when the commit's own barrier already flushed.
+        self.fs.bdev.flush()
     }
 
     fn umount(&self, sb: &SuperBlock) -> Result<()> {
@@ -1435,8 +1438,7 @@ impl Ext2Fs {
         self.flush_meta_to(&mut st, true)?;
         drop(st);
         self.bdev.sync()?;
-        self.bdev.dev.sync();
-        Ok(())
+        self.bdev.flush()
     }
 
     /// Commit every `COMMIT_INTERVAL_MS` from a thread of our own (the flusher only
@@ -1606,7 +1608,7 @@ pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str) -> Result<(Ar
             let bs = plain.bs();
             for (&b, d) in &o { bdev.modify(b * bs as u64, bs, |x| x.copy_from_slice(d))?; }
             bdev.sync()?;
-            dev.sync();
+            bdev.flush()?;
             next_seq = Some(seq);
             crate::serial_println!("[ext3] {}: journal recovered ({} blocks written)", source, o.len());
         }
