@@ -29,7 +29,9 @@
 # only saves the report to target/fsck_crash.log; fsck3* the same with an ext3 image
 # (4 KiB blocks, journal): fsck3_crash* must be clean once e2fsck has replayed the
 # journal, and leaves the unreplayed image to fsck3_replay*, where Kellos replays it
-# and it must then be clean; fsck3_flush* must be clean too), usbstick* (an xHCI controller with
+# and it must then be clean; fsck3_flush* must be clean too), persist* (an xHCI controller with a USB stick,
+# target/test-persist.img, holding only KELLOS-DATA: made fresh for persist1*, kept for
+# persist2*, after which the runner checks it with e2fsck and debugfs), usbstick* (an xHCI controller with
 # a USB stick, target/test-usbstick.img, writable; afterwards the runner reads its log
 # partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
 # it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
@@ -107,6 +109,28 @@ if $test_mode; then
         *)
           truncate -s 512M "$fsck_img"
           PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
+      esac ;;
+    persist*)
+      # A USB stick with only a KELLOS-DATA partition (ext3, 4 KiB blocks, as the
+      # installer makes it): fresh for persist1*, holding a file at its top level as
+      # an older tools/flashusb.sh left /root; persist2* boots again from it.
+      persist_img="$ROOT/target/test-persist.img"
+      case "$name" in
+        persist1*)
+          rm -f "$persist_img" "$OUT/persist-data.img"
+          truncate -s 64M "$persist_img"
+          PATH="$PATH:/sbin:/usr/sbin" sfdisk -q "$persist_img" <<'GPT'
+label: gpt
+first-lba: 2048
+start=2048, size=126976, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"
+GPT
+          truncate -s $(( 126976 * 512 )) "$OUT/persist-data.img"
+          PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA "$OUT/persist-data.img"
+          echo "legacy from an old stick" > "$OUT/legacy.txt"
+          PATH="$PATH:/sbin:/usr/sbin" debugfs -w -R "write $OUT/legacy.txt legacy.txt" "$OUT/persist-data.img" >/dev/null 2>&1
+          dd if="$OUT/persist-data.img" of="$persist_img" bs=512 seek=2048 conv=notrunc status=none
+          rm -f "$OUT/persist-data.img" "$OUT/legacy.txt" ;;
+        *) [ -f "$persist_img" ] || { echo "runner: $name: run persist1_fresh first" >&2; exit 1; } ;;
       esac ;;
     fat*)
       # A fresh copy of the FAT test disk: the test writes to it (tests/fat.rs).
@@ -246,6 +270,10 @@ if $test_mode; then
       rm -f "$ROOT/target/test-sound.wav"
       q+=(-audiodev "wav,id=snd0,path=$ROOT/target/test-sound.wav" -device ich9-intel-hda,id=hda
           -device hda-output,audiodev=snd0,bus=hda.0) ;;
+    persist*)
+      q+=(-device qemu-xhci,id=xhci
+          -drive "file=$ROOT/target/test-persist.img,if=none,id=stick,format=raw,cache=unsafe"
+          -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
     usbstick*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-usbstick.img,if=none,id=stick,format=raw"
@@ -365,6 +393,20 @@ if [ "$rc" = 33 ]; then
       set -e
       grep -q '\[serial\] kernel up' "$log" || { echo "runner: $name: the kernel built on Kellos did not boot (serial log: $log)" >&2; tail -20 "$log" >&2; exit 1; }
       echo "runner: $name: the kernel built on Kellos boots ($(stat -c %s "$k") bytes; serial log: $log)" ;;
+    persist2*)
+      # The partition must be clean and hold what persist1_fresh wrote, where it belongs.
+      d="$OUT/persist-data.img"
+      dd if="$ROOT/target/test-persist.img" of="$d" bs=512 skip=2048 count=126976 status=none
+      PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$d" || { echo "runner: $name: e2fsck found problems in the data partition" >&2; exit 1; }
+      for f in /README /.kellos-layout /root/note.txt /root/legacy.txt /usr/local/bin/hello-persist \
+               /opt/demo/bin/demo-tool /etc/profile.d/demo.sh /etc/motd /etc/passwd /var/log/test.log; do
+        PATH="$PATH:/sbin:/usr/sbin" debugfs -R "stat $f" "$d" 2>/dev/null | grep -q '^Inode:' \
+          || { echo "runner: $name: $f is not on the data partition" >&2; exit 1; }
+      done
+      PATH="$PATH:/sbin:/usr/sbin" debugfs -R "cat /etc/motd" "$d" 2>/dev/null | grep -q 'edited motd' \
+        || { echo "runner: $name: /etc/motd lost its edit" >&2; exit 1; }
+      echo "runner: $name: the data partition is clean and holds the files"
+      rm -f "$d" ;;
     usbstick*)
       log="$ROOT/target/${name%%-*}.usblog"
       python3 "$ROOT/tools/usblog.py" --all "$ROOT/target/test-usbstick.img" > "$log" 2>&1 || true
