@@ -80,6 +80,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - GPT and MBR partitions ✅
 - Persistent `/root` on the boot stick ✅
 - Data partition on an internal MBR or GPT disk, next to another OS ✅
+- Installer for dual boot next to another OS (`tools/install-disk.sh`, docs/install.md) ✅
 - Persistent `/home`, `/usr/local`, `/opt`, `/var`, `/etc` on the data partition (`/data`) ✅
 - Edited `/etc` files survive updates (new defaults as `.kellos-new`) ✅
 - Kernel log (`dmesg`, `/dev/kmsg`) ✅
@@ -198,6 +199,7 @@ cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
 ./run-headless.sh           # boot without a window, save screen.png + serial.log
 tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/kellos-usb.img
+sudo tools/install-disk.sh /dev/nvme0n1 --dry-run   # dual boot: see docs/install.md
 ```
 
 `tools/mkusb.sh` builds a GPT disk image with an EFI system partition holding the

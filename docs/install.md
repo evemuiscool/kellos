@@ -1,0 +1,103 @@
+# Installing Kellos next to another OS (dual boot)
+
+`tools/install-disk.sh` puts Kellos on an internal disk that already holds another OS.
+It only adds two partitions in free space. Everything that was on the disk before stays
+byte-for-byte the same: the other OS, its bootloader (GRUB in the MBR) and the
+partition table entries. You then choose the OS in the firmware's boot menu: the other
+OS keeps booting as it did, and Kellos boots in UEFI mode from its own EFI partition.
+
+What it makes, in the largest free space on the disk:
+
+| Partition | MBR type | GPT | Filesystem | Holds |
+|---|---|---|---|---|
+| EFI system | `0xef` | EF00, named `KELLOS-ESP` | FAT32 `KELLOS` | bootloader, kernel, ramdisk (`/disk`) |
+| data | `0x7f` | Kellos's type GUID, named `KELLOS-DATA` | ext3 `KELLOS-DATA` | `/data`: `/root`, `/home`, `/usr/local`, `/opt`, `/var`, `/etc` |
+
+The data partition is described in [persistence.md](persistence.md). Kellos writes to
+nothing else on the disk.
+
+## The steps (Debian on an MBR NVMe, booting in legacy BIOS mode)
+
+1. **Back up** what matters on the disk. Shrinking a partition is the risky part of
+   this, and it happens outside the installer.
+
+2. **Make room on Debian's partition.** You can only shrink it by as much as it has
+   free, so free that space first (move big directories to another disk, `sudo apt clean`).
+   About 100 GiB is a good size for Kellos: 1 GiB EFI, the rest data.
+
+3. **Build the boot image**, as yourself (not root), from the Kellos tree:
+
+       tools/mkusb.sh
+
+4. **Shrink Debian's partition from a live USB.** A mounted ext4 can't be shrunk, so
+   boot GParted Live (or any live Linux with GParted) from a USB stick:
+   - select the disk (`/dev/nvme0n1`), then the Debian partition (`nvme0n1p1`)
+   - *Resize/Move*: make it smaller and leave the freed space **after** it
+     (don't move its start: that would break GRUB)
+   - leave the free space unallocated (the installer makes the partitions)
+   - *Apply*, then reboot into Debian and check it boots and works.
+
+5. **See what the installer would do**, and check it is the disk and space you expect:
+
+       sudo tools/install-disk.sh /dev/nvme0n1 --dry-run
+
+6. **Install:**
+
+       sudo tools/install-disk.sh /dev/nvme0n1
+
+   It prints the plan and asks you to type the disk's name. Options: `--esp-size 1G`
+   (default), `--data-size 80G` (default: the rest of the free space).
+   It saves the first MiB of the disk to `/var/backups/kellos/` before writing anything.
+
+7. **Boot Kellos.** Restart and press the firmware's boot-menu key (often F8, F11 or
+   F12; F2 or Del for setup). Pick the **UEFI** entry for the NVMe disk, e.g.
+   "UEFI: <disk model>". With no key pressed, the machine boots Debian as before.
+   - Debian here boots in legacy (BIOS/CSM) mode, so the firmware must allow both:
+     "UEFI and Legacy", or CSM enabled with UEFI boot allowed. If there is no UEFI
+     entry for the disk, that's the setting to check.
+   - Secure Boot must be off: Kellos's bootloader isn't signed.
+   - If Linux was booted in UEFI mode, the installer also prints an `efibootmgr`
+     command that adds a "Kellos" entry to the firmware's list.
+
+What to expect on the first boot: Kellos finds its data partition, makes the
+directories in it (`/data/README` says what's where) and mounts `/root`, `/home`,
+`/usr/local`, `/opt`, `/var` and `/etc` from it. Files you save there and programs you
+install under `/usr/local` or `/opt` are still there next boot. Run `sync` (or shut
+down from the menu) before switching off: the journal keeps the filesystem consistent
+after a power cut, but the last few seconds of changes may be lost.
+
+## Updating Kellos
+
+    tools/mkusb.sh
+    sudo tools/install-disk.sh /dev/nvme0n1 --update
+
+`--update` rewrites only the EFI partition (bootloader, kernel, ramdisk). The data
+partition, and with it everything in `/data`, isn't touched.
+
+## Recovery
+
+- **The installer stopped half way** (after writing the partition table): run it
+  again; it formats the two partitions it made and finishes.
+- **Debian doesn't boot after shrinking**: that's the shrink, not the installer. Boot
+  the live USB and check the partition with `fsck`; restore from your backup if need be.
+- **The installer said regions changed** (it compares the boot code, the existing
+  entries and the first and last MiB of each existing partition after writing): put
+  the old table back and stop. On MBR:
+
+      sudo dd if=/var/backups/kellos/kellos-install-nvme0n1-<date>.first-1MiB of=/dev/nvme0n1 bs=512 count=1
+
+  That restores sector 0 as it was (GRUB's code and the old table).
+
+## Uninstalling
+
+Delete the two partitions (on MBR: the type-`0xef` one labelled `KELLOS` and the
+type-`0x7f` one), e.g. `sudo fdisk /dev/nvme0n1`, `d`, the partition number, twice,
+then `w`. The space is free again; grow Debian's partition into it from a live USB if
+you want it back. Debian's bootloader was never changed, so nothing else needs undoing.
+
+## Testing the installer
+
+`tools/test-install-disk.sh` runs it on disk images (no root): an MBR image laid out
+like the NVMe above and a GPT one. It checks the refusals, that nothing else changes,
+and then boots each image in QEMU (UEFI, the image as an NVMe disk) and checks the
+data partition keeps files across boots and across `--update`.
