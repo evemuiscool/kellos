@@ -31,6 +31,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     SIMULATE_BARE_METAL.store(true, Ordering::Relaxed);
     block::probe();
     vfs::rootfs::init_with_applets(programs::PROGRAMS, programs::BUSYBOX_APPLETS);
+    // ext2::init's registrations, without its /disk mount (/disk stays a RAM directory).
+    for t in [&kellos::ext2::EXT2_TYPE, &kellos::ext2::EXT3_TYPE, &kellos::ext2::EXT4_TYPE] { vfs::mount::register_fs(t); }
+    vfs::devfs::add_block_devices();
     process::init();
     kellos::task::keyboard::init();
     test_main();

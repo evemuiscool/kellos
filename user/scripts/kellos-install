@@ -106,7 +106,7 @@ payload_dir() {
   for d in $(awk 'NR > 2 { print $4 }' /proc/partitions); do
     if [ "$(label_of "/dev/$d")" = "$PAYLOAD_LABEL" ]; then
       mkdir -p /run/kellos-payload
-      mount -t ext2 -o ro "/dev/$d" /run/kellos-payload 2>/dev/null || mount -o ro "/dev/$d" /run/kellos-payload || continue
+      mount -t ext2 -o ro "/dev/$d" /run/kellos-payload >&2 || continue
       echo /run/kellos-payload; return
     fi
   done
