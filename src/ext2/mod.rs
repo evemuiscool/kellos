@@ -1,4 +1,5 @@
-//! ext2 read/write, ext3 and ext4 read-only, as a VFS filesystem on any `BlockDevice`.
+//! ext2 and ext3 read/write (ext3 journalled), ext4 read-only, as a VFS filesystem on
+//! any `BlockDevice`.
 //!
 //! Read/write: what `mke2fs -t ext2` makes (revision 0 or 1, `filetype`, sparse
 //! superblocks, large files, any block size up to 4 KiB): direct to triple-indirect
@@ -6,29 +7,37 @@
 //! as a non-htree kernel does), hard links, fast and slow symlinks, device nodes,
 //! FIFOs and sockets.
 //!
-//! Read-only (any ext3/ext4 feature makes the filesystem read-only, see `mount_dev`):
+//! ext3 (`has_journal`, an internal journal, no other feature beyond ext2's) is mounted
+//! read-write with ordered-data journalling of all metadata in jbd2's format
+//! (`journal.rs`): a power cut leaves a filesystem that the next mount (ours, Linux's)
+//! or `e2fsck` makes consistent by replaying the journal.
+//!
+//! Read-only (any ext4 feature makes the filesystem read-only, see `mount_dev`):
 //! extent trees (`extents.rs`; unwritten extents read as zeros), 64-bit block numbers
 //! and 64-byte group descriptors, `meta_bg` descriptor placement, `flex_bg`, inline
 //! data (`inline.rs`), huge files, nanosecond timestamps, htree directories (read
 //! linearly: an htree's index blocks look like empty directory blocks), `metadata_csum`
 //! (only the superblock checksum is verified). A journal that needs recovery is
-//! replayed into memory (`journal.rs`): the replayed blocks shadow the disk's, which is
-//! never written. Not supported: encrypted file contents (ENOKEY), external journals
+//! replayed: into memory on a read-only mount (the replayed blocks shadow the disk's,
+//! which is never written), to the disk on a read-write one. Not supported: encrypted file contents (ENOKEY), external journals
 //! needing recovery, fast-commit blocks (the main journal is still replayed).
 //!
 //! Where things live:
 //! - Metadata (superblock, group descriptors, bitmaps, inode tables, directory and
 //!   indirect blocks, symlink blocks) goes through the block device's buffer cache
 //!   (`vfs::bdev`): changes mark only the sectors they touch dirty, written back by
-//!   sync/the flusher/umount.
+//!   sync/the flusher/umount. With a journal they are held back (not dirty) until
+//!   their transaction commits, and every change happens inside a journal handle
+//!   (`Ext2Fs::handle`, taken before any other lock here).
 //! - File data goes through each file's page cache and straight to the disk on
 //!   writeback (contiguous blocks in one command).
 //! - Blocks are allocated when a write is accepted (`prepare_write`), so ENOSPC is
 //!   reported by write(); near the file's previous block (or its inode's group).
 //! - An unlinked inode keeps its blocks until the last reference goes (`evict`).
 //!
-//! Features: read-write needs INCOMPAT to be at most `filetype`, RO_COMPAT at most
-//! `sparse_super` and `large_file`, and no journal. Other INCOMPAT bits we can read
+//! Features: read-write needs INCOMPAT to be at most `filetype` (and `needs_recovery`),
+//! RO_COMPAT at most `sparse_super` and `large_file`, and any journal internal, without
+//! checksums or fast commits. Other INCOMPAT bits we can read
 //! (`INCOMPAT_READABLE`) and other RO_COMPAT bits make it read-only; unknown INCOMPAT
 //! bits refuse the mount.
 //!
@@ -58,6 +67,7 @@ mod crc32c;
 mod extents;
 mod inline;
 mod journal;
+pub use journal::COMMITS as JOURNAL_COMMITS;
 
 pub use crc32c::crc32c;
 
@@ -240,6 +250,13 @@ pub struct Ext2Fs {
     /// Can't be mounted read-write (ext3/ext4 features, a journal).
     ro_only: Option<&'static str>,
     overlay: Overlay,
+    /// The journal, on a read-write ext3 mount (`journal.rs`).
+    jnl: spin::Once<journal::Journal>,
+    /// The thread that commits the journal every few seconds.
+    committer: SpinLockNoIrq<Option<crate::kthread::Kthread>>,
+    /// Started (or not wanted): mounts before the scheduler runs start it later.
+    committer_on: AtomicBool,
+    me: spin::Once<Weak<Ext2Fs>>,
 }
 
 /// Per-inode ext2 state, shared by the inode's operations and its page cache.
@@ -251,6 +268,8 @@ pub struct E2Node {
     /// The extent last found by a lookup (extents.rs): sequential reads don't walk the
     /// tree for every block.
     ext_cache: SpinLockNoIrq<Option<extents::Cached>>,
+    /// The file's page cache (regular files): a journal commit writes its data first.
+    mapping: SpinLockNoIrq<Weak<AddressSpace>>,
 }
 
 /// A filesystem block (or part of one) read for metadata: from the buffer cache or
@@ -268,7 +287,7 @@ pub struct Map { pub phys: u64, pub len: u64 }
 
 impl E2Node {
     fn new(fs: Arc<Ext2Fs>, ino: u32, raw: RawInode) -> E2Node {
-        E2Node { fs, ino, raw: SpinLockNoIrq::new(raw), io: Mutex::new(()), ext_cache: SpinLockNoIrq::new(None) }
+        E2Node { fs, ino, raw: SpinLockNoIrq::new(raw), io: Mutex::new(()), ext_cache: SpinLockNoIrq::new(None), mapping: SpinLockNoIrq::new(Weak::new()) }
     }
     fn raw(&self) -> RawInode { self.raw.lock().clone() }
 }
@@ -295,8 +314,36 @@ impl Ext2Fs {
     }
     fn modify_block<R>(&self, b: u64, f: impl FnOnce(&mut [u8]) -> R) -> Result<R> {
         if b == 0 || b >= self.g.blocks_count { return Err(EIO); }
+        self.mwrite(self.block_pos(b), self.g.bs, f)
+    }
+
+    /// Change `len` bytes of metadata at byte `pos` (within one block): in the buffer
+    /// cache, dirty; or, journalled, held in the running transaction until it commits.
+    fn mwrite<R>(&self, pos: u64, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R> {
         self.ro_check()?;
-        self.bdev.modify(self.block_pos(b), self.g.bs, f)
+        let Some(j) = self.jnl.get() else { return self.bdev.modify(pos, len, f) };
+        let (r, part) = self.bdev.modify_held(pos, len, f)?;
+        let b = pos / self.g.bs as u64;
+        j.dirty(b, self.bdev.read(self.block_pos(b), self.g.bs)?);
+        drop(part);
+        Ok(r)
+    }
+
+    /// Block `b` becomes metadata: zeros, whatever the cache held.
+    fn mzero(&self, b: u64) -> Result<()> {
+        let Some(j) = self.jnl.get() else { return self.bdev.zero(self.block_pos(b), self.g.bs) };
+        j.dirty(b, self.bdev.zero_held(self.block_pos(b), self.g.bs)?);
+        Ok(())
+    }
+
+    /// Open a journal handle: the metadata changes until it is dropped commit together
+    /// (a no-op without a journal). Taken before any other ext2 lock or page lock.
+    fn handle(&self) -> journal::Handle<'_> {
+        let Some(j) = self.jnl.get() else { return journal::Handle::none() };
+        if !self.committer_on.load(Ordering::Relaxed) && crate::process::sched_running() {
+            if let Some(me) = self.me.get().and_then(|w| w.upgrade()) { me.start_committer(); }
+        }
+        j.begin(self)
     }
     fn ro_check(&self) -> Result<()> { if self.ro.load(Ordering::Relaxed) { Err(EROFS) } else { Ok(()) } }
 
@@ -326,13 +373,20 @@ impl Ext2Fs {
     }
 
     /// Write the superblock and group descriptors into the buffer cache.
-    fn flush_meta(&self, st: &mut State) -> Result<()> {
+    fn flush_meta(&self, st: &mut State) -> Result<()> { self.flush_meta_to(st, false) }
+
+    /// `flush_meta`; `direct`: past the journal (it is empty: mount and umount).
+    fn flush_meta_to(&self, st: &mut State, direct: bool) -> Result<()> {
         if !st.meta_dirty || self.ro.load(Ordering::Relaxed) { return Ok(()); }
         wr32(&mut st.sb, 48, crate::time::unix_seconds() as u32); // s_wtime
         let sb = st.sb.clone();
-        self.bdev.modify(1024, 1024, |b| b.copy_from_slice(&sb))?;
+        let put = |pos: u64, data: &[u8]| -> Result<()> {
+            if direct { self.bdev.modify(pos, data.len(), |b| b.copy_from_slice(data)) }
+            else { self.mwrite(pos, data.len(), |b| b.copy_from_slice(data)) }
+        };
+        put(1024, &sb)?;
         for (i, chunk) in st.gdt.clone().chunks(self.g.bs).enumerate() {
-            self.bdev.modify(self.block_pos(self.g.gdt_locs[i]), chunk.len(), |b| b.copy_from_slice(chunk))?;
+            put(self.block_pos(self.g.gdt_locs[i]), chunk)?;
         }
         st.meta_dirty = false;
         Ok(())
@@ -384,7 +438,7 @@ impl Ext2Fs {
             Self::add_gd16(st, grp, 12, -1);
             Self::add_sb32(st, 12, -1);
             let b = (g.first_data + grp * g.bpg + bit) as u64;
-            if meta { self.bdev.zero(self.block_pos(b), g.bs)?; }
+            if meta { self.mzero(b)?; }
             return Ok(b);
         }
         Err(ENOSPC)
@@ -395,8 +449,10 @@ impl Ext2Fs {
         if b < g.first_data as u64 || b >= g.blocks_count { return Err(EIO); }
         let b = b as u32;
         let (grp, bit) = ((b - g.first_data) / g.bpg, (b - g.first_data) % g.bpg);
-        // Pending writes of whatever the block held as metadata must not land later.
+        // Pending writes of whatever the block held as metadata must not land later (nor
+        // the journal's copies of it, on a replay).
         self.bdev.discard(self.block_pos(b as u64), g.bs);
+        if let Some(j) = self.jnl.get() { j.forget(b as u64); }
         if self.clear_bit(Self::gd(st, grp, 0) as u64, bit)? {
             Self::add_gd16(st, grp, 12, 1);
             Self::add_sb32(st, 12, 1);
@@ -465,7 +521,7 @@ impl Ext2Fs {
     fn store_inode(&self, ino: u32, raw: &RawInode) -> Result<()> {
         self.ro_check()?;
         let pos = self.inode_pos(ino)?;
-        self.bdev.modify(pos, self.g.inode_size, |b| b.copy_from_slice(&raw.0))
+        self.mwrite(pos, self.g.inode_size, |b| b.copy_from_slice(&raw.0))
     }
 
     // ---------------- block maps ----------------
@@ -691,7 +747,7 @@ impl Ext2Fs {
             b
         };
         // Data-path allocation doesn't initialise: a directory block is metadata.
-        self.bdev.zero(self.block_pos(b), bs)?;
+        self.mzero(b)?;
         self.modify_block(b, |blk| self.write_entry(blk, 0, bs, ino, name, ftype))?;
         dir.raw.lock().set_size((n + 1) * bs as u64);
         Ok(())
@@ -877,9 +933,13 @@ impl AddressSpaceOps for E2Aops {
         let fs = &node.fs;
         fs.ro_check()?;
         let bs = fs.bs() as u64;
+        // Left open on success: `write_end` closes it once the data is in the page and the
+        // size is set (a commit in between would find blocks past the end of the file).
+        let h = fs.handle();
         let _io = node.io.lock();
         let mut st = fs.st.lock();
         let mut fresh = 0u8;
+        let mut grew = false;
         let (first, last) = (pos / bs, (pos + len - 1) / bs);
         for idx in first..=last {
             if fs.bmap(node, idx, None)?.0 != 0 { continue; }
@@ -887,6 +947,7 @@ impl AddressSpaceOps for E2Aops {
             let prev = if idx > 0 { fs.bmap(node, idx - 1, None)?.0 } else { 0 };
             let goal = if prev != 0 { prev + 1 } else { (fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg) as u64 };
             let (_, new) = fs.bmap(node, idx, Some((&mut st, goal)))?;
+            grew = true;
             if new {
                 let off = ((idx * bs) % PAGE as u64) as usize;
                 fresh |= crate::page::sectors_for(off, off + bs as usize);
@@ -896,7 +957,23 @@ impl AddressSpaceOps for E2Aops {
         drop(st);
         let raw = node.raw();
         fs.store_inode(node.ino, &raw)?;
+        // Ordered data: the new blocks' contents reach the disk before the commit.
+        if let (true, Some(j)) = (grew, fs.jnl.get()) { j.add_data(node.ino, node.mapping.lock().clone()); }
+        core::mem::forget(h);
         Ok(fresh)
+    }
+
+    fn write_end(&self, pos: u64, len: u64) {
+        let node = &self.node;
+        let fs = &node.fs;
+        let Some(j) = fs.jnl.get() else { return };
+        // The size the VFS is about to give the file, in the same transaction as its blocks.
+        let raw = {
+            let mut r = node.raw.lock();
+            if pos + len > r.size() { r.set_size(pos + len); Some(r.clone()) } else { None }
+        };
+        if let Some(raw) = raw { let _ = fs.store_inode(node.ino, &raw); }
+        j.end();
     }
 }
 
@@ -920,6 +997,7 @@ impl Ext2Fs {
         };
         let node = Arc::new(E2Node::new(self.clone(), ino, raw));
         let mapping = vfs::is_reg(mode).then(|| AddressSpace::new(sb, Box::new(E2Aops { node: node.clone() })));
+        if let Some(m) = &mapping { *node.mapping.lock() = Arc::downgrade(m); }
         Inode::new(sb, ino as u64, meta, Box::new(E2Ops { node }), mapping)
     }
 
@@ -955,13 +1033,17 @@ impl E2Ops {
     fn sync_raw(&self, i: &Inode) -> Result<()> {
         let fs = self.fs();
         if fs.ro.load(Ordering::Relaxed) { return Ok(()); }
+        let _h = fs.handle();
         let m = i.meta.lock().clone();
         let raw = {
             let mut r = self.node.raw.lock();
             wr16(&mut r.0, 0, m.mode as u16);
             wr16(&mut r.0, 2, m.uid as u16); wr16(&mut r.0, 120, (m.uid >> 16) as u16);
             wr16(&mut r.0, 24, m.gid as u16); wr16(&mut r.0, 122, (m.gid >> 16) as u16);
-            if r.is_reg() || vfs::is_lnk(m.mode) { r.set_size(m.size); }
+            // A write grows the on-disk size first (`write_end`), the VFS's after: an
+            // older, smaller VFS size must not shrink it (truncate sets both itself).
+            let size = if fs.jnl.get().is_some() && r.is_reg() { m.size.max(r.size()) } else { m.size };
+            if r.is_reg() || vfs::is_lnk(m.mode) { r.set_size(size); }
             r.set_time(8, 140, m.atime);
             r.set_time(12, 132, m.ctime);
             r.set_time(16, 136, m.mtime);
@@ -993,18 +1075,21 @@ impl InodeOps for E2Ops {
     }
 
     fn create(&self, dir: &InodeRef, name: &str, mode: u32) -> Result<InodeRef> {
+        let _h = self.fs().handle();
         let i = self.fs().new_inode(&dir.sb, dir.ino as u32, vfs::S_IFREG | (mode & 0o7777), |_| {})?;
         if let Err(e) = self.link_into(dir, name, &i) { self.fs().abandon_inode(i); return Err(e); }
         Ok(i)
     }
 
     fn mknod(&self, dir: &InodeRef, name: &str, mode: u32, rdev: u64) -> Result<InodeRef> {
+        let _h = self.fs().handle();
         let i = self.fs().new_inode(&dir.sb, dir.ino as u32, mode, |r| r.set_rdev(rdev))?;
         if let Err(e) = self.link_into(dir, name, &i) { self.fs().abandon_inode(i); return Err(e); }
         Ok(i)
     }
 
     fn symlink(&self, dir: &InodeRef, name: &str, target: &str) -> Result<InodeRef> {
+        let _h = self.fs().handle();
         let fs = self.fs().clone();
         let bs = fs.bs();
         if target.len() >= bs { return Err(ENAMETOOLONG); }
@@ -1021,7 +1106,7 @@ impl InodeOps for E2Ops {
             let res = (|| {
                 let goal = (fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg) as u64;
                 let b = { let mut st = fs.st.lock(); let b = fs.bmap(&node, 0, Some((&mut st, goal)))?.0; fs.flush_meta(&mut st)?; b };
-                fs.bdev.zero(fs.block_pos(b), bs)?;
+                fs.mzero(b)?;
                 fs.modify_block(b, |blk| blk[..target.len()].copy_from_slice(target.as_bytes()))?;
                 fs.store_inode(node.ino, &node.raw())
             })();
@@ -1054,6 +1139,7 @@ impl InodeOps for E2Ops {
     }
 
     fn mkdir(&self, dir: &InodeRef, name: &str, mode: u32) -> Result<InodeRef> {
+        let _h = self.fs().handle();
         let fs = self.fs().clone();
         let bs = fs.bs();
         let i = fs.new_inode(&dir.sb, dir.ino as u32, vfs::S_IFDIR | (mode & 0o7777), |r| wr16(&mut r.0, 26, 2))?;
@@ -1061,7 +1147,7 @@ impl InodeOps for E2Ops {
         let res = (|| {
             let goal = (fs.g.first_data + ((node.ino - 1) / fs.g.ipg) * fs.g.bpg) as u64;
             let b = { let mut st = fs.st.lock(); let b = fs.bmap(&node, 0, Some((&mut st, goal)))?.0; fs.flush_meta(&mut st)?; b };
-            fs.bdev.zero(fs.block_pos(b), bs)?;
+            fs.mzero(b)?;
             let (me, parent) = (node.ino, dir.ino as u32);
             fs.modify_block(b, |blk| {
                 fs.write_entry(blk, 0, 12, me, ".", 2);
@@ -1079,6 +1165,7 @@ impl InodeOps for E2Ops {
     }
 
     fn unlink(&self, dir: &InodeRef, name: &str, victim: &InodeRef) -> Result<()> {
+        let _h = self.fs().handle();
         self.fs().remove_entry(&self.node, name)?;
         dir.touch_mc();
         self.sync_raw(dir)?;
@@ -1088,6 +1175,7 @@ impl InodeOps for E2Ops {
     }
 
     fn rmdir(&self, dir: &InodeRef, name: &str, victim: &InodeRef) -> Result<()> {
+        let _h = self.fs().handle();
         let fs = self.fs();
         if !fs.dir_is_empty(node_of(victim))? { return Err(ENOTEMPTY); }
         fs.remove_entry(&self.node, name)?;
@@ -1100,6 +1188,7 @@ impl InodeOps for E2Ops {
     }
 
     fn link(&self, dir: &InodeRef, name: &str, target: &InodeRef) -> Result<()> {
+        let _h = self.fs().handle();
         if target.nlink() >= 65000 { return Err(EMLINK); }
         self.link_into(dir, name, target)?;
         target.meta.lock().nlink += 1;
@@ -1108,6 +1197,7 @@ impl InodeOps for E2Ops {
     }
 
     fn rename(&self, odir: &InodeRef, oname: &str, ndir: &InodeRef, nname: &str, flags: u32) -> Result<()> {
+        let _h = self.fs().handle();
         let fs = self.fs().clone();
         let nnode = node_of(ndir).clone();
         let (src_ino, src_t) = fs.find_entry(&self.node, oname)?.ok_or(ENOENT)?;
@@ -1166,6 +1256,7 @@ impl InodeOps for E2Ops {
     }
 
     fn truncate(&self, inode: &InodeRef, size: u64) -> Result<()> {
+        let _h = self.fs().handle();
         let fs = self.fs();
         fs.ro_check()?;
         let bs = fs.bs() as u64;
@@ -1204,6 +1295,7 @@ impl InodeOps for E2Ops {
         let is_dir = inode.is_dir();
         Some(Box::new(move || {
             let fs = &node.fs;
+            let _h = fs.handle();
             let _io = node.io.lock();
             if fs.truncate_blocks(&node, 0).is_err() { crate::serial_println!("[ext2] freeing inode {} failed", node.ino); return; }
             let raw = {
@@ -1265,11 +1357,20 @@ impl FileSystem for Ext2Sb {
 
     fn sync(&self, _sb: &SuperBlock, _wait: bool) -> Result<()> {
         if self.fs.ro.load(Ordering::Relaxed) { return Ok(()); }
-        { let mut st = self.fs.st.lock(); self.fs.flush_meta(&mut st)?; }
-        self.fs.bdev.sync()
+        {
+            let _h = self.fs.handle();
+            let mut st = self.fs.st.lock();
+            self.fs.flush_meta(&mut st)?;
+        }
+        match self.fs.jnl.get() {
+            // Committed is durable; writeback takes the blocks home in its own time.
+            Some(j) => j.commit(&self.fs, false),
+            None => self.fs.bdev.sync(),
+        }
     }
 
     fn umount(&self, sb: &SuperBlock) -> Result<()> {
+        self.fs.stop_committer();
         self.sync(sb, true)?;
         self.fs.set_clean(true)
     }
@@ -1278,12 +1379,28 @@ impl FileSystem for Ext2Sb {
         let want_ro = flags & MS_RDONLY != 0;
         if want_ro == self.fs.ro.load(Ordering::Relaxed) { return Ok(()); }
         if want_ro {
+            self.fs.stop_committer();
             self.sync(sb, true)?;
             self.fs.set_clean(true)?;
             self.fs.ro.store(true, Ordering::Relaxed);
         } else {
             if let Some(why) = self.fs.ro_only { crate::serial_println!("[ext2] can't remount read-write: {}", why); return Err(EROFS); }
             if self.fs.bdev.dev.read_only() { return Err(EROFS); }
+            if self.fs.has_journal() {
+                if !self.fs.overlay.is_empty() {
+                    crate::serial_println!("[ext3] can't remount read-write: the journal was replayed into memory only (mount it read-write afresh)");
+                    return Err(EROFS);
+                }
+                if self.fs.jnl.get().is_none() {
+                    let jino = rd32(&self.fs.st.lock().sb, 0xE0);
+                    let j = journal::Journal::open(&self.fs, jino, None).map_err(|why| {
+                        crate::serial_println!("[ext3] can't remount read-write: {}", why);
+                        EROFS
+                    })?;
+                    self.fs.jnl.call_once(|| j);
+                }
+                self.fs.committer_on.store(false, Ordering::Relaxed);
+            }
             self.fs.ro.store(false, Ordering::Relaxed);
             self.fs.set_clean(false)?;
         }
@@ -1295,22 +1412,60 @@ impl FileSystem for Ext2Sb {
 
 impl Ext2Fs {
     /// Set (clean unmount) or clear (mounted read-write) the "cleanly unmounted" state.
+    /// With a journal, `needs_recovery` goes with "not clean": set while mounted
+    /// read-write, cleared after the last checkpoint. Written past the journal, which
+    /// is empty then.
     fn set_clean(&self, clean: bool) -> Result<()> {
         if self.ro.load(Ordering::Relaxed) { return Ok(()); }
+        if let Some(j) = self.jnl.get() { j.commit(self, true)?; }
         let mut st = self.st.lock();
         let s = rd16(&st.sb, 58);
         let s = if clean { s | STATE_VALID } else { s & !STATE_VALID };
         wr16(&mut st.sb, 58, s);
+        if self.jnl.get().is_some() {
+            let f = rd32(&st.sb, 96);
+            wr32(&mut st.sb, 96, if clean { f & !INCOMPAT_RECOVER } else { f | INCOMPAT_RECOVER });
+        }
         if !clean {
             let c = rd16(&st.sb, 52);
             wr16(&mut st.sb, 52, c.wrapping_add(1)); // s_mnt_count
             wr32(&mut st.sb, 44, crate::time::unix_seconds() as u32); // s_mtime
         }
         st.meta_dirty = true;
-        self.flush_meta(&mut st)?;
+        self.flush_meta_to(&mut st, true)?;
         drop(st);
-        self.bdev.sync()
+        self.bdev.sync()?;
+        self.bdev.dev.sync();
+        Ok(())
     }
+
+    /// Commit every `COMMIT_INTERVAL_MS` from a thread of our own (the flusher only
+    /// gets to filesystems after writing back all dirty file data, which can take long).
+    fn start_committer(self: &Arc<Self>) {
+        if self.committer_on.swap(true, Ordering::AcqRel) { return; }
+        let weak = Arc::downgrade(self);
+        let name = alloc::format!("jbd2/{}", self.bdev.dev.name());
+        let t = Some(crate::kthread::spawn(&name, move || {
+            loop {
+                let q = crate::sync::WaitQueue::new();
+                q.wait_event_timeout(crate::kthread::kthread_should_stop, journal::COMMIT_INTERVAL_MS * 1_000_000);
+                if crate::kthread::kthread_should_stop() { return 0; }
+                let Some(fs) = weak.upgrade() else { return 0 };
+                if fs.ro.load(Ordering::Relaxed) { continue; }
+                if let Some(j) = fs.jnl.get() {
+                    if let Err(e) = j.commit(&fs, false) { crate::serial_println!("[ext3] commit failed: {:?}", e); }
+                }
+            }
+        }));
+        *self.committer.lock() = t;
+    }
+
+    fn stop_committer(&self) {
+        let t = self.committer.lock().take();
+        if let Some(t) = t { t.stop(); }
+    }
+
+    fn has_journal(&self) -> bool { rd32(&self.st.lock().sb, 92) & COMPAT_HAS_JOURNAL != 0 }
 }
 
 /// Whether block group `g` holds a superblock backup (and so a copy of the group
@@ -1380,7 +1535,7 @@ fn open_fs(bdev: Arc<Bdev>, overlay: Overlay, ro: bool, ro_only: Option<&'static
                        huge_file: ro_compat & RO_COMPAT_HUGE_FILE != 0 };
     Ok(Ext2Fs {
         bdev, g, st: Mutex::new(State { sb, gdt, ds: desc_size, meta_dirty: false, last_dir_group: 0 }),
-        ro: AtomicBool::new(ro), ro_only, overlay,
+        ro: AtomicBool::new(ro), ro_only, overlay, jnl: spin::Once::new(), committer: SpinLockNoIrq::new(None), committer_on: AtomicBool::new(false), me: spin::Once::new(),
     })
 }
 
@@ -1415,12 +1570,14 @@ pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str) -> Result<(Ar
         crate::serial_println!("[ext2] {}: bad superblock checksum", source);
         return Err(EINVAL);
     }
-    let ro_only = if incompat & !INCOMPAT_FILETYPE != 0 {
+    let has_journal = compat & COMPAT_HAS_JOURNAL != 0;
+    let jino = if has_journal { rd32(&sb, 0xE0) } else { 0 };
+    let ro_only = if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_RECOVER) != 0 {
         Some("ext4 features (read-only here)")
     } else if ro_compat & !RO_COMPAT_SUPPORTED != 0 {
         Some("unsupported read-only-compatible features")
-    } else if compat & COMPAT_HAS_JOURNAL != 0 {
-        Some("has a journal (ext3): no journalling here")
+    } else if has_journal && jino == 0 {
+        Some("external journal (not supported)")
     } else { None };
     let ro = flags & MS_RDONLY != 0;
     if !ro {
@@ -1433,16 +1590,36 @@ pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str) -> Result<(Ar
     // A journal that needs recovery: replay it into memory, then read everything
     // (superblock included) through the replayed blocks.
     let mut overlay = Overlay::new();
+    let mut next_seq = None;
     if incompat & INCOMPAT_RECOVER != 0 {
-        let jino = rd32(&sb, 0xE0);
-        if compat & COMPAT_HAS_JOURNAL == 0 || jino == 0 {
+        if !has_journal || jino == 0 {
             crate::serial_println!("[ext2] {}: needs recovery from an external journal: not supported", source);
             return Err(EINVAL);
         }
         let plain = Arc::new(open_fs(bdev.clone(), Overlay::new(), true, ro_only)?);
-        overlay = journal::replay(&plain, jino, source)?;
+        let (o, seq) = journal::replay(&plain, jino, source)?;
+        if ro {
+            overlay = o;
+        } else {
+            // Read-write: the replayed blocks go home (Journal::open below then marks
+            // the journal empty). A crash in between just replays again.
+            let bs = plain.bs();
+            for (&b, d) in &o { bdev.modify(b * bs as u64, bs, |x| x.copy_from_slice(d))?; }
+            bdev.sync()?;
+            dev.sync();
+            next_seq = Some(seq);
+            crate::serial_println!("[ext3] {}: journal recovered ({} blocks written)", source, o.len());
+        }
     }
     let fs = Arc::new(open_fs(bdev, overlay, ro, ro_only)?);
+    if !ro && has_journal {
+        let j = journal::Journal::open(&fs, jino, next_seq).map_err(|why| {
+            crate::serial_println!("[ext3] {}: refusing read-write mount: {}", source, why);
+            EROFS
+        })?;
+        fs.jnl.call_once(|| j);
+    }
+    fs.me.call_once(|| Arc::downgrade(&fs));
     let kind = flavour(compat, incompat, ro_compat);
     let vsb = SuperBlock::new(bdev::devno_of(dev), kind, EXT2_MAGIC as u64, fs.g.bs as u32, flags & MS_RDONLY, source, Box::new(Ext2Sb { fs: fs.clone() }));
     let root = fs.iget(&vsb, ROOT_INO)?;
@@ -1734,8 +1911,8 @@ pub fn init() -> core::result::Result<String, &'static str> {
     };
     let fs = Ext2::from_sb(sb.clone(), false);
     let mb = disk.sectors() * 512 >> 20;
-    let desc = alloc::format!("{} MiB ext2 \"{}\" on {} ({:?}{}), {} KiB blocks, {} of {} blocks free",
-        mb, fs.label(), disk.name(), src, if fs.read_only() { ", read-only" } else { "" },
+    let desc = alloc::format!("{} MiB {} \"{}\" on {} ({:?}{}), {} KiB blocks, {} of {} blocks free",
+        mb, sb.fs_type, fs.label(), disk.name(), src, if fs.read_only() { ", read-only" } else { "" },
         fs.block_size() / 1024, fs.free_blocks(), fs.total_blocks());
     if vfs::mount::root_mounted() {
         let target = vfs::namei::lookup_path(&mount::root_path(), &mount::root_path(), "/disk", vfs::namei::FOLLOW)
