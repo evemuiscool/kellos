@@ -9,6 +9,8 @@
 #   tools/install-glibc.sh [image] [host-program...]      e.g. /usr/bin/ls /usr/bin/stat
 #
 # Re-running replaces those files and leaves everything else on the disk alone.
+# GLIBC_LIBS_FOR="prog..." adds the libraries those programs need without copying the
+# programs themselves (tools/install-claude.sh: Claude Code lives on the data partition).
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,11 +28,14 @@ g++ -O2 -Wall -std=c++17 -o "$tmp/gxx" "$root/user/glibc/gxx.cc"
 gcc -O2 -Wall -pthread -o "$tmp/gthreads" "$root/user/threads/threadtest.c"
 progs=("$tmp/ghello" "$tmp/gxx" "$tmp/gthreads" "$@")
 
-# Libraries: everything the programs need, plus libm (ghello dlopens it) and libgcc_s
-# (pthread_cancel dlopens it to unwind the cancelled thread).
+# Libraries: everything the programs need, plus libm (ghello dlopens it), libgcc_s
+# (pthread_cancel dlopens it to unwind the cancelled thread) and the compat stubs below.
 declare -A libs=(["$libdir/libm.so.6"]=1)
 [ -e "$libdir/libgcc_s.so.1" ] && libs["$libdir/libgcc_s.so.1"]=1
-for p in "${progs[@]}"; do
+# glibc 2.34 moved these into libc.so.6, but programs built against older glibc (Claude
+# Code, many binary releases) still name them: they are small stubs.
+for l in librt.so.1 libpthread.so.0 libdl.so.2 libutil.so.1; do [ -e "$libdir/$l" ] && libs["$libdir/$l"]=1; done
+for p in "${progs[@]}" ${GLIBC_LIBS_FOR:-}; do
     while read -r path; do libs["$path"]=1; done < <(ldd "$p" | awk '/=> \// { print $3 }')
 done
 
