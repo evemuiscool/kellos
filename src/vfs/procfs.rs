@@ -529,9 +529,12 @@ fn hardware() -> Vec<u8> {
 fn partitions() -> Vec<u8> {
     let mut s = String::from("major minor  #blocks  name        flags\n\n");
     for (i, d) in crate::block::devices().iter().enumerate() {
+        if d.is_gone() { continue; }
+        // Partitions: their table entry; disks: their model.
+        let desc = d.label().or_else(|| Some(d.model()).filter(|m| !m.is_empty()).map(|m| format!("model {}", m.trim())));
         s += &format!("{:>5} {:>5} {:>9}  {:<11} {}{}\n", super::bdev::BLOCK_MAJOR, i, d.sectors() / 2, d.name(),
             if d.read_only() { "ro" } else { "rw" },
-            d.label().map(|l| format!(" \"{}\"", l)).unwrap_or_default());
+            desc.map(|l| format!(" \"{}\"", l)).unwrap_or_default());
     }
     s.into_bytes()
 }

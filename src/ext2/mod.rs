@@ -1657,7 +1657,7 @@ impl FileSystemType for Ext2Type {
         } else {
             crate::block::find(source).ok_or(ENOENT)?
         };
-        if !matches!(mount_source(&dev), Some(_)) && !dev.read_only() && !crate::block::under_hypervisor() {
+        if !matches!(mount_source(&dev), Some(_)) && !dev.read_only() && !crate::block::under_hypervisor() && dev.role().is_none() && !dev.is_unlocked() {
             return Err(EPERM);
         }
         let name = alloc::format!("/dev/{}", dev.name());

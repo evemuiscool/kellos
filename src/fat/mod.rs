@@ -1452,7 +1452,7 @@ impl FileSystemType for FatType {
         } else {
             crate::block::find(source).ok_or(ENOENT)?
         };
-        if crate::ext2::mount_source(&dev).is_none() && !dev.read_only() && !crate::block::under_hypervisor() {
+        if crate::ext2::mount_source(&dev).is_none() && !dev.read_only() && !crate::block::under_hypervisor() && dev.role().is_none() && !dev.is_unlocked() {
             return Err(EPERM);
         }
         let name = alloc::format!("/dev/{}", dev.name());

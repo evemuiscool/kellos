@@ -116,6 +116,10 @@ if $test_mode; then
       # Kellos's data partition on an MBR disk next to Linux, plus disks whose
       # partitions must not count as Kellos's (tools/mkmbrtest.sh; made fresh).
       "$ROOT/tools/mkmbrtest.sh" make "$ROOT/target" ;;
+    installer*)
+      # kellos-install onto a disk like the NVMe, from a payload disk (tools/mkinsttest.sh).
+      "$ROOT/tools/mkinsttest.sh" make "$ROOT/target"
+      KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900} ;;
     claude*)
       # Claude Code (tests/claude.rs): glibc is on the test disk (build.rs); the program
       # goes on a USB stick's KELLOS-DATA partition by tools/install-claude.sh --image,
@@ -323,6 +327,11 @@ if $test_mode; then
       rm -f "$ROOT/target/test-sound.wav"
       q+=(-audiodev "wav,id=snd0,path=$ROOT/target/test-sound.wav" -device ich9-intel-hda,id=hda
           -device hda-output,audiodev=snd0,bus=hda.0) ;;
+    installer*)
+      for x in target payload; do
+        q+=(-drive "file=$ROOT/target/test-inst-$x.img,if=none,id=inst$x,format=raw,cache=unsafe"
+            -device "nvme,serial=kellos-inst-$x,drive=inst$x")
+      done ;;
     mbr*)
       for x in a b c; do
         q+=(-drive "file=$ROOT/target/test-mbr-$x.img,if=none,id=mbr$x,format=raw,cache=unsafe"
@@ -460,6 +469,7 @@ if [ "$rc" = 33 ]; then
       grep -q '\[serial\] kernel up' "$log" || { echo "runner: $name: the kernel built on Kellos did not boot (serial log: $log)" >&2; tail -20 "$log" >&2; exit 1; }
       echo "runner: $name: the kernel built on Kellos boots ($(stat -c %s "$k") bytes; serial log: $log)" ;;
     mbr*) "$ROOT/tools/mkmbrtest.sh" check "$ROOT/target" || { echo "runner: $name: the disks are not as they must be" >&2; exit 1; } ;;
+    installer*) "$ROOT/tools/mkinsttest.sh" check "$ROOT/target" || { echo "runner: $name: the installed disk is not as it must be" >&2; exit 1; } ;;
     persist2*)
       # The partition must be clean and hold what persist1_fresh wrote, where it belongs.
       d="$OUT/persist-data.img"

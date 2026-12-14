@@ -94,7 +94,7 @@ else
   echo "python: built"
 fi
 if $deps || [ ! -x "$pb/bash" ]; then bash tools/build-bash.sh; else echo "bash: built"; fi
-if $deps || [ ! -x "$pb/disktools/usr/sbin/resize2fs" ] || [ ! -x "$pb/disktools/usr/sbin/sfdisk" ]; then
+if $deps || [ ! -x "$pb/disktools/usr/sbin/resize2fs" ] || [ ! -x "$pb/disktools/usr/sbin/sfdisk" ] || [ ! -x "$pb/disktools/usr/sbin/kellos-blk" ] || [ tools/disktools/kellos-blk.c -nt "$pb/disktools/usr/sbin/kellos-blk" ]; then
   bash tools/build-disktools.sh >/dev/null
 fi
 echo "disk tools: $(ls "$pb/disktools/usr/sbin" | tr '\n' ' ')"

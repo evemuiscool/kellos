@@ -1,0 +1,305 @@
+#!/bin/sh
+# kellos-install: install Kellos onto a disk, from the Kellos installer USB stick
+# (tools/mkinstaller.sh). The installer window (kellos-gui's installer app) runs this;
+# it works on its own in a terminal too.
+#
+#   kellos-install list
+#       the disks and their partitions, one per line, tab-separated:
+#       disk  NAME SIZE_MIB MODEL
+#       part  NAME INDEX START SIZE_MIB TYPE FS LABEL USED_MIB MIN_MIB
+#             (sectors for START; MIN_MIB: the smallest an ext2/3/4 filesystem can
+#             shrink to, from resize2fs -P; "-" when it can't)
+#       free  DISK START SIZE_MIB        (unallocated space usable for new partitions)
+#   kellos-install plan DISK [options]       what install would do, without doing it
+#   kellos-install install DISK [options] --yes
+#
+# Options:
+#   --shrink N:MIB    first shrink partition N (an ext2/3/4 filesystem, e.g. Debian's)
+#                     to MIB MiB: e2fsck, resize2fs, then its table entry; its start
+#                     doesn't move
+#   --esp MIB         size of the EFI partition (default 1024)
+#   --data MIB|rest   size of the data partition (default: the rest of the space)
+#   --payload DIR     the installer's files (default: the KELLOS-INSTALL partition)
+#
+# What it makes, in the largest free space (after the shrink): an EFI system partition
+# (FAT32 "KELLOS": bootloader, kernel, ramdisk) and the data partition (ext3
+# "KELLOS-DATA": /root, /home, /opt with Rust, Firefox, git, Claude Code, ...). It
+# writes nothing else: other partitions, the boot code in sector 0 (GRUB) and the
+# other OS's files stay as they were. Then pick "UEFI: <disk>" in the firmware's boot
+# menu to start Kellos.
+#
+# Progress lines for the installer window: "## PERCENT TEXT".
+set -eu
+SBIN=/usr/sbin
+PAYLOAD_LABEL=KELLOS-INSTALL
+ESP_MIB=1024
+DATA_MIB=rest
+shrink=""
+payload=""
+yes=false
+
+die() { echo "kellos-install: $*" >&2; exit 1; }
+step() { echo "## $1 $2"; }
+mib_of_sectors() { echo $(( $1 / 2048 )); }
+
+is_disk() { case "$1" in *-part*|ram*) return 1 ;; *) return 0 ;; esac; }
+disks() { awk 'NR > 2 && $4 != "" { print $4 }' /proc/partitions | while read -r d; do is_disk "$d" && echo "$d"; done; }
+part_dev() { echo "/dev/$1-part$2"; }
+
+# The partition table of /dev/$1 as "INDEX START SIZE TYPE" lines, then "label X" and
+# "last LBA" (sfdisk -d).
+table() {
+  "$SBIN/sfdisk" -d "/dev/$1" 2>/dev/null | awk -v disk="$1" '
+    /^label:/ { print "label", $2 }
+    /^last-lba:/ { print "last", $2 }
+    /start=/ {
+      n = $1; sub(/^.*[^0-9]/, "", n)
+      s = $0; sub(/.*start= */, "", s); sub(/,.*/, "", s)
+      z = $0; sub(/.*size= */, "", z); sub(/,.*/, "", z)
+      t = $0; sub(/.*type= */, "", t); sub(/,.*/, "", t)
+      print n, s, z, t
+    }'
+}
+
+disk_sectors() { echo $(( $("$SBIN/kellos-blk" size "/dev/$1") / 512 )); }
+
+# Free regions of disk $1 as "START SIZE" (sectors, 1 MiB aligned), largest first.
+# Logical partitions live inside their extended partition, so only 1-4 count.
+free_regions() {
+  { table "$1"; echo "end $(disk_sectors "$1")"; } | awk '
+    $1 == "label" { label = $2; next }
+    $1 == "last" { last = $2; next }
+    $1 == "end" { end = $2; next }
+    { if (label == "dos" && $1 > 4) next; n++; st[n] = $2; en[n] = $2 + $3 }
+    END {
+      lim = (label == "gpt" && last) ? last + 1 : end
+      # sort by start
+      for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (st[j] < st[i]) { t = st[i]; st[i] = st[j]; st[j] = t; t = en[i]; en[i] = en[j]; en[j] = t }
+      pos = 2048
+      for (i = 1; i <= n + 1; i++) {
+        e = (i <= n) ? st[i] : lim
+        a = int((pos + 2047) / 2048) * 2048
+        if (e - a >= 2048) printf "%d %d\n", a, int((e - a) / 2048) * 2048
+        if (i <= n && en[i] > pos) pos = en[i]
+      }
+    }' | sort -k2 -n -r
+}
+
+fs_of() { "$SBIN/blkid" -s TYPE -o value "$1" 2>/dev/null || true; }
+label_of() { "$SBIN/blkid" -s LABEL -o value "$1" 2>/dev/null || true; }
+
+# Used and minimum MiB of an ext2/3/4 filesystem.
+ext_used() {
+  "$SBIN/dumpe2fs" -h "$1" 2>/dev/null | awk -F: '
+    /^Block count/ { c = $2 } /^Free blocks/ { f = $2 } /^Block size/ { b = $2 }
+    END { if (b) printf "%d\n", (c - f) * b / 1048576; else print "-" }'
+}
+ext_min() {
+  m=$("$SBIN/resize2fs" -P "$1" 2>/dev/null | awk -F: '/Estimated minimum size/ { print $2 }' | tr -d ' ')
+  bs=$("$SBIN/dumpe2fs" -h "$1" 2>/dev/null | awk -F: '/^Block size/ { print $2 }' | tr -d ' ')
+  [ -n "$m" ] && [ -n "$bs" ] && echo $(( m * bs / 1048576 )) || echo "-"
+}
+
+payload_dir() {
+  [ -n "$payload" ] && { echo "$payload"; return; }
+  if [ -f /run/kellos-payload/manifest ]; then echo /run/kellos-payload; return; fi
+  for d in $(awk 'NR > 2 { print $4 }' /proc/partitions); do
+    if [ "$(label_of "/dev/$d")" = "$PAYLOAD_LABEL" ]; then
+      mkdir -p /run/kellos-payload
+      mount -t ext2 -o ro "/dev/$d" /run/kellos-payload 2>/dev/null || mount -o ro "/dev/$d" /run/kellos-payload || continue
+      echo /run/kellos-payload; return
+    fi
+  done
+  return 1
+}
+
+# The disk holding the payload (the installer stick): never a target.
+payload_disk() {
+  for d in $(awk 'NR > 2 { print $4 }' /proc/partitions); do
+    [ "$(label_of "/dev/$d")" = "$PAYLOAD_LABEL" ] && { echo "${d%-part*}"; return; }
+  done
+}
+
+cmd_list() {
+  pd=$(payload_disk || true)
+  for d in $(disks); do
+    [ "$d" = "$pd" ] && continue
+    model=$(awk -v d="$d" '$4 == d { sub(/^[^"]*"?(model )?/, ""); sub(/"$/, ""); print }' /proc/partitions)
+    printf 'disk\t%s\t%s\t%s\n' "$d" "$(mib_of_sectors "$(disk_sectors "$d")")" "${model:-disk}"
+    table "$d" | while read -r n s z t; do
+      case "$n" in label|last) continue ;; esac
+      p=$(part_dev "$d" "$n")
+      fs=$(fs_of "$p"); lab=$(label_of "$p"); used="-"; min="-"
+      case "$fs" in ext2|ext3|ext4) used=$(ext_used "$p"); min=$(ext_min "$p") ;; esac
+      printf 'part\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$n" "$s" "$(mib_of_sectors "$z")" "$t" "${fs:--}" "${lab:--}" "$used" "$min"
+    done
+    free_regions "$d" | while read -r s z; do printf 'free\t%s\t%s\t%s\n' "$d" "$s" "$(mib_of_sectors "$z")"; done
+  done
+}
+
+# ---------- plan / install ----------
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  list) cmd_list; exit 0 ;;
+  plan|install) ;;
+  -h|--help|"") sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) die "unknown command $cmd (--help)" ;;
+esac
+disk=${1:-}; [ -n "$disk" ] || die "which disk? (kellos-install list)"; shift
+disk=${disk#/dev/}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --shrink) shrink=$2; shift 2 ;;
+    --esp) ESP_MIB=$2; shift 2 ;;
+    --data) DATA_MIB=$2; shift 2 ;;
+    --payload) payload=$2; shift 2 ;;
+    --yes) yes=true; shift ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+[ -b "/dev/$disk" ] && is_disk "$disk" || die "/dev/$disk is not a disk"
+[ "$disk" != "$(payload_disk || true)" ] || die "$disk is the installer stick itself"
+label=$(table "$disk" | awk '$1 == "label" { print $2 }')
+case "$label" in dos|gpt) ;; *) die "$disk has no MBR or GPT partition table (label '$label'): not supported" ;; esac
+table "$disk" | awk '$4 == "ef" || $4 == "7f" || toupper($4) == "326B31F5-4C58-4EE9-806B-4EBBC6B98DDC" { print $1 }' | while read -r n; do
+  case "$(label_of "$(part_dev "$disk" "$n")")" in KELLOS|KELLOS-DATA) die "$disk already has Kellos (partition $n): delete its partitions first" ;; esac
+done
+if [ "$label" = dos ]; then
+  used=$(table "$disk" | awk '$1 ~ /^[1-4]$/' | wc -l)
+  [ "$used" -le 2 ] || die "$disk's MBR has $used of 4 primary partitions in use: Kellos needs 2 free"
+fi
+
+# The shrink, checked.
+sn=""; smib=""
+if [ -n "$shrink" ]; then
+  sn=${shrink%%:*}; smib=${shrink#*:}
+  line=$(table "$disk" | awk -v n="$sn" '$1 == n')
+  [ -n "$line" ] || die "no partition $sn on $disk"
+  sdev=$(part_dev "$disk" "$sn")
+  case "$(fs_of "$sdev")" in ext2|ext3|ext4) ;; *) die "partition $sn isn't ext2/3/4: can't shrink it" ;; esac
+  grep -q "^$sdev " /proc/mounts && die "$sdev is mounted"
+  cur=$(mib_of_sectors "$(echo "$line" | awk '{ print $3 }')")
+  [ "$smib" -lt "$cur" ] || die "partition $sn is $cur MiB: --shrink must be smaller"
+  min=$(ext_min "$sdev")
+  [ "$min" != "-" ] || die "resize2fs can't say how small partition $sn can be (run e2fsck on it)"
+  [ "$smib" -ge $(( min + 1024 )) ] || die "partition $sn can't go below $(( min + 1024 )) MiB (its files need $min MiB, plus 1 GiB to spare)"
+fi
+
+# Where the new partitions go: the largest free region after the shrink.
+if [ -n "$sn" ]; then
+  # free_regions reads the table from the disk; for the plan, recompute with the new size.
+  reg=$( { table "$disk" | awk -v n="$sn" -v z="$(( smib * 2048 ))" '$1 == n { $3 = z } { print }'; echo "end $(disk_sectors "$disk")"; } | awk '
+    $1 == "label" { label = $2; next } $1 == "last" { last = $2; next } $1 == "end" { end = $2; next }
+    { if (label == "dos" && $1 > 4) next; n++; st[n] = $2; en[n] = $2 + $3 }
+    END {
+      lim = (label == "gpt" && last) ? last + 1 : end
+      for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (st[j] < st[i]) { t = st[i]; st[i] = st[j]; st[j] = t; t = en[i]; en[i] = en[j]; en[j] = t }
+      pos = 2048
+      for (i = 1; i <= n + 1; i++) {
+        e = (i <= n) ? st[i] : lim
+        a = int((pos + 2047) / 2048) * 2048
+        if (e - a >= 2048) printf "%d %d\n", a, int((e - a) / 2048) * 2048
+        if (i <= n && en[i] > pos) pos = en[i]
+      }
+    }' | sort -k2 -n -r | head -1)
+else
+  reg=$(free_regions "$disk" | head -1)
+fi
+[ -n "$reg" ] || die "no free space on $disk (use --shrink)"
+rstart=${reg% *}; rsize=${reg#* }
+esp_s=$(( ESP_MIB * 2048 ))
+if [ "$DATA_MIB" = rest ]; then data_s=$(( rsize - esp_s )); else data_s=$(( DATA_MIB * 2048 )); fi
+[ "$data_s" -ge $(( 8192 * 2048 )) ] || die "the free space ($(mib_of_sectors "$rsize") MiB) is too small: Kellos wants $ESP_MIB MiB EFI + at least 8 GiB data"
+[ $(( esp_s + data_s )) -le "$rsize" ] || die "EFI $ESP_MIB MiB + data $(mib_of_sectors "$data_s") MiB don't fit the free $(mib_of_sectors "$rsize") MiB"
+esp_start=$rstart; data_start=$(( rstart + esp_s ))
+
+echo "disk:    /dev/$disk ($label, $(mib_of_sectors "$(disk_sectors "$disk")") MiB)"
+[ -n "$sn" ] && echo "shrink:  partition $sn to $smib MiB (e2fsck, resize2fs; its start stays)"
+echo "EFI:     sectors $esp_start +$esp_s ($ESP_MIB MiB), FAT32 KELLOS"
+echo "data:    sectors $data_start +$data_s ($(mib_of_sectors "$data_s") MiB), ext3 KELLOS-DATA"
+[ "$cmd" = plan ] && exit 0
+$yes || die "add --yes to install (this writes to /dev/$disk)"
+
+P=$(payload_dir) || die "no installer files: no $PAYLOAD_LABEL partition found (--payload DIR)"
+for f in manifest data.img boot/kernel-x86_64 boot/ramdisk boot/boot.json boot/efi/boot/bootx64.efi; do
+  [ -f "$P/$f" ] || die "the installer files in $P lack $f"
+done
+
+step 2 "Unlocking /dev/$disk"
+"$SBIN/kellos-blk" unlock "/dev/$disk" || die "the kernel won't unlock /dev/$disk (is this the installer stick's Kellos?)"
+# A copy of the first MiB, in case something goes wrong later (only in RAM here: the
+# stick is read-only; the log says where things stood).
+dd if="/dev/$disk" of=/tmp/kellos-install-first-mib bs=1M count=1 2>/dev/null
+"$SBIN/sfdisk" -d "/dev/$disk" > /tmp/kellos-install-table-before
+
+if [ -n "$sn" ]; then
+  step 5 "Checking partition $sn (e2fsck)"
+  set +e; "$SBIN/e2fsck" -f -p "$sdev"; r=$?; set -e
+  [ "$r" -le 1 ] || die "e2fsck found problems on $sdev it won't fix by itself (exit $r): nothing changed; check it from Linux"
+  step 15 "Shrinking partition $sn's filesystem to $smib MiB (resize2fs)"
+  # 16 MiB under the new partition size, then grown back to fill it exactly.
+  "$SBIN/resize2fs" "$sdev" "$(( smib - 16 ))M" || die "resize2fs failed: the partition table is unchanged; check $sdev with e2fsck from Linux"
+  step 35 "Shrinking partition $sn's table entry"
+  echo "size=$(( smib * 2048 ))" | "$SBIN/sfdisk" -q --no-reread --no-tell-kernel -N "$sn" "/dev/$disk" \
+    || die "sfdisk could not shrink partition $sn (its filesystem is already smaller, which is harmless)"
+  "$SBIN/kellos-blk" rrpart "/dev/$disk"
+  "$SBIN/resize2fs" "$sdev" >/dev/null 2>&1 || true
+  "$SBIN/e2fsck" -f -n "$sdev" >/dev/null 2>&1 || die "e2fsck -n finds problems on $sdev after the shrink: stop and check it from Linux"
+fi
+
+step 40 "Making the EFI and data partitions"
+if [ "$label" = dos ]; then
+  printf 'start=%s, size=%s, type=ef\nstart=%s, size=%s, type=7f\n' "$esp_start" "$esp_s" "$data_start" "$data_s"
+else
+  printf 'start=%s, size=%s, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="KELLOS-ESP"\nstart=%s, size=%s, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"\n' \
+    "$esp_start" "$esp_s" "$data_start" "$data_s"
+fi | "$SBIN/sfdisk" -q --append --no-reread --no-tell-kernel "/dev/$disk" || die "sfdisk could not add the partitions"
+"$SBIN/kellos-blk" rrpart "/dev/$disk"
+nums=$(table "$disk" | awk -v a="$esp_start" -v b="$data_start" '$2 == a { e = $1 } $2 == b { d = $1 } END { print e, d }')
+esp_n=${nums% *}; data_n=${nums#* }
+[ -n "$esp_n" ] && [ -n "$data_n" ] || die "the new partitions aren't in the table"
+esp_dev=$(part_dev "$disk" "$esp_n"); data_dev=$(part_dev "$disk" "$data_n")
+[ -b "$esp_dev" ] && [ -b "$data_dev" ] || die "no $esp_dev / $data_dev after re-reading the table"
+
+step 45 "Formatting the EFI partition"
+fat_opts="-F 32 -n KELLOS"
+[ "$ESP_MIB" -lt 512 ] && fat_opts="$fat_opts -s 1"
+"$SBIN/mkfs.fat" $fat_opts "$esp_dev" >/dev/null
+
+step 50 "Writing the data partition (Rust, Firefox, git, Claude Code)"
+"$SBIN/e2image" -ra -p "$P/data.img" "$data_dev" 2>&1 | tr '\r' '\n' | tail -1
+"$SBIN/e2fsck" -f -p "$data_dev" >/dev/null 2>&1 || true
+step 80 "Growing the data filesystem to fill its partition"
+"$SBIN/resize2fs" "$data_dev" >/dev/null 2>&1 || die "resize2fs couldn't grow the data partition"
+uuid=$(cat /proc/sys/kernel/random/uuid)
+"$SBIN/tune2fs" -U "$uuid" -L KELLOS-DATA "$data_dev" >/dev/null
+"$SBIN/e2fsck" -f -n "$data_dev" >/dev/null 2>&1 || die "the data partition fails e2fsck"
+# The data partition's label is what makes it Kellos's on an MBR disk: read again.
+"$SBIN/kellos-blk" rrpart "/dev/$disk"
+
+step 85 "Copying the bootloader, kernel and ramdisk"
+m=/run/kellos-install-esp; mkdir -p "$m"
+mount -t vfat "$esp_dev" "$m"
+mkdir -p "$m/efi/boot"
+for f in boot.json kernel-x86_64 ramdisk efi/boot/bootx64.efi; do
+  cp "$P/boot/$f" "$m/$f"
+done
+# The ramdisk names the data partition by its UUID, so each Kellos finds its own.
+printf '# The data partition this boot image mounts at /data (its filesystem UUID).\nUUID=%s\n' "$uuid" > /tmp/kellos-data
+"$SBIN/debugfs" -w -R "rm /etc/kellos-data" "$m/ramdisk" >/dev/null 2>&1 || true
+"$SBIN/debugfs" -w -R "write /tmp/kellos-data /etc/kellos-data" "$m/ramdisk" >/dev/null 2>&1
+"$SBIN/debugfs" -R "cat /etc/kellos-data" "$m/ramdisk" 2>/dev/null | grep -q "UUID=$uuid" || die "couldn't write the data partition's UUID into the ramdisk"
+"$SBIN/debugfs" -R "stat /etc/kellos-installer" "$m/ramdisk" 2>/dev/null | grep -q '^Inode:' && die "the payload's ramdisk is an installer's"
+sync
+step 95 "Checking what was written"
+for f in boot.json kernel-x86_64 efi/boot/bootx64.efi; do
+  cmp -s "$P/boot/$f" "$m/$f" || die "$f did not copy onto the EFI partition"
+done
+"$SBIN/e2fsck" -fn "$m/ramdisk" >/dev/null 2>&1 || die "the installed ramdisk fails e2fsck"
+umount "$m"
+"$SBIN/fsck.fat" -n "$esp_dev" >/dev/null 2>&1 || die "the EFI partition fails fsck.fat"
+sync
+step 100 "Kellos is installed on /dev/$disk"
+echo "Restart, open the firmware's boot menu (often F8, F11 or F12) and pick the UEFI entry"
+echo "for this disk. Without a key the machine boots as before (GRUB)."

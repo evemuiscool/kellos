@@ -6,6 +6,7 @@
 #                debugfs, dumpe2fs, e2label, e2image
 #     dosfstools mkfs.fat (mkfs.vfat), fsck.fat
 #     util-linux sfdisk, blkid
+#     kellos-blk  unlock a disk for the installer, re-read a partition table
 # Needs tools/build-busybox.sh's musl (third_party/musl). Sources go into third_party/.
 set -euo pipefail
 E2=e2fsprogs-1.47.2
@@ -69,6 +70,9 @@ if [ ! -x "$out/sfdisk" ]; then
   make -j"$jobs" sfdisk.static blkid.static >make.log 2>&1 || fail "util-linux make" make.log
   for p in sfdisk blkid; do cp "$p.static" "$out/$p"; done
 fi
+
+# Kellos's own: unlock a disk for the installer, re-read a partition table.
+"$CC" $CFLAGS $LDFLAGS -o "$out/kellos-blk" "$root/tools/disktools/kellos-blk.c"
 
 strip "$out"/* 2>/dev/null || true
 for f in "$out"/*; do
