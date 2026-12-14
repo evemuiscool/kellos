@@ -7,3 +7,4 @@ user/bin/
 user/rust-hello/target/
 user/prebuilt/
 serial.log
+kellos.env

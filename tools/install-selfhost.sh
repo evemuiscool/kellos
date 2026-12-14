@@ -13,14 +13,15 @@
 #                       plus user/prebuilt), as it is now
 #
 #   tools/install-selfhost.sh <image> [work-dir]
-#       work-dir: tools/build-kellos-toolchain.sh's (default /media/joel/Joel/kellos-toolchain)
+#       work-dir: tools/build-kellos-toolchain.sh's (default KELLOS_TOOLCHAIN_DIR, kellos.env)
 #
 # The image gets KELLOS_SELFHOST_FREE (default 3 GiB) of free space for the build.
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 root=$(cd "$(dirname "$0")/.." && pwd)
 img=$1
-W=${2:-/media/joel/Joel/kellos-toolchain}
+. "$root/tools/lib/config.sh" "$root"
+W=${2:-$KELLOS_TOOLCHAIN_DIR}
 dist=$W/build/dist
 [ -x "$W/native-gcc/bin/gcc" ] || { echo "install-selfhost: no $W/native-gcc (run tools/build-kellos-gcc.sh)" >&2; exit 1; }
 src_tar=$(ls "$dist"/rust-src-*.tar.xz 2>/dev/null | head -1)

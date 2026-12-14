@@ -46,6 +46,7 @@ set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/lib/kellos-esp.sh"
+. "$ROOT/tools/lib/config.sh" "$ROOT"
 PLAN="$ROOT/tools/lib/disk-plan.py"
 GPT_DATA_TYPE=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC
 GPT_ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
@@ -245,7 +246,7 @@ sync
 
 # The native Rust toolchain onto the data partition (/opt/rust), new or replaced.
 if $toolchain; then
-  tc_dist="${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}"
+  tc_dist="$KELLOS_TOOLCHAIN_DIST"
   if ls "$tc_dist"/rustc-*-x86_64-unknown-kellos.tar.xz >/dev/null 2>&1; then
     if $image; then
       bash "$ROOT/tools/install-kellos-toolchain.sh" --data "$target" --offset $((DATA_START * 512)) "$tc_dist" | sed 's/^/rust: /'

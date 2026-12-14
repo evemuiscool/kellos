@@ -37,6 +37,7 @@ set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+. "$ROOT/tools/lib/config.sh" "$ROOT"
 netconsole="" profile=debug cargo_flags=() gui=true toolchain=false
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -134,7 +135,7 @@ fi
 # The GUI: glibc first (the compositor is a dynamic glibc program), then its own
 # installer, which also makes Kellos boot into it.
 if $gui; then
-  gui_dir="${KELLOS_GUI:-$ROOT/../kellos-gui}"
+  gui_dir="$KELLOS_GUI"
   if [ -x "$gui_dir/tools/install-kellos.sh" ]; then
     bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img" >/dev/null
     ramdisk_room 96   # install-kellos.sh writes with debugfs and doesn't grow the image
@@ -163,11 +164,11 @@ fi
 # The native Rust toolchain at /disk/rust (PATH and CARGO_HOME from
 # /disk/etc/profile.d/kellos-toolchain.sh).
 if $toolchain; then
-  dist="${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}"
+  dist="$KELLOS_TOOLCHAIN_DIST"
   if ls "$dist"/rustc-*-x86_64-unknown-kellos.tar.xz >/dev/null 2>&1; then
     bash "$ROOT/tools/install-kellos-toolchain.sh" "$out/ramdisk.img" "$dist" | sed 's/^/toolchain: /'
   else
-    echo "mkusb: no Kellos toolchain in $dist (KELLOS_TOOLCHAIN_DIST; is the Joel drive mounted?): ramdisk without rustc" >&2
+    echo "mkusb: no Kellos toolchain in $dist (KELLOS_TOOLCHAIN_DIST in kellos.env): ramdisk without rustc" >&2
   fi
 fi
 

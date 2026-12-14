@@ -183,6 +183,12 @@ Needs a nightly Rust toolchain (pinned in `rust-toolchain.toml`), QEMU, OVMF
 by `tools/image-builder` (bootloader 0.11), which `tools/runner.sh` builds and runs
 automatically; no `bootimage` needed.
 
+From a fresh clone, `tools/build.sh` builds everything in order (it downloads BusyBox,
+bash and musl, clones [kellos-gui](https://github.com/evemuiscool/kellos-gui) beside the
+tree, and makes `target/usb/kellos-usb.img`); `tools/build.sh --check` lists what the host
+is missing. Paths that differ per machine go in `kellos.env` (`kellos.env.example`).
+The steps one by one:
+
 ```sh
 tools/build-busybox.sh      # BusyBox (static musl), embedded in the kernel
 tools/build-bash.sh         # GNU bash, embedded in the kernel
@@ -197,6 +203,7 @@ tools/install-selfhost.sh img   # disk for building Kellos on Kellos (cargo test
 tools/install-rust.sh [img] # host's rustup toolchain + gcc/ld on disk.img instead (~650 MB)
 tools/install-firefox.sh [img]   # host Firefox ESR + GTK files on disk.img (rebuilds it, ~1.1 GB)
 tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/
+tools/build.sh              # all of the above that the boot image needs, then the image (--help)
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
 ./run-headless.sh           # boot without a window, save screen.png + serial.log

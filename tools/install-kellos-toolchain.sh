@@ -8,7 +8,7 @@
 #                                                       data partition, else /disk/.cargo)
 #
 #   tools/install-kellos-toolchain.sh [image] [dist-dir]
-#       dist-dir default: /media/joel/Joel/kellos-toolchain/build/dist (KELLOS_TOOLCHAIN_DIST)
+#       dist-dir default: KELLOS_TOOLCHAIN_DIST (kellos.env, tools/lib/config.sh)
 #
 # Or onto an installed Kellos's data partition (docs/persistence.md), which lasts
 # across boots and Kellos updates: /opt/rust, with /etc/profile.d/rust.sh
@@ -32,7 +32,8 @@ if [ "${1:-}" = --data ]; then
     set -- "" "${1:-}"
 fi
 img=${1:-$root/disk.img}
-dist=${2:-${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}}
+. "$root/tools/lib/config.sh" "$root"
+dist=${2:-$KELLOS_TOOLCHAIN_DIST}
 prefix=/disk/rust
 [ -n "$data" ] && prefix=/opt/rust
 target=x86_64-unknown-kellos
