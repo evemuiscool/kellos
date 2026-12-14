@@ -16,6 +16,20 @@ What it makes, in the largest free space on the disk:
 The data partition is described in [persistence.md](persistence.md). Kellos writes to
 nothing else on the disk.
 
+## The easy way: the installer stick
+
+    tools/mkinstaller.sh
+    sudo dd if=target/installer/kellos-installer.img of=/dev/sdX bs=4M conv=fsync status=progress
+
+Boot the stick (UEFI): it starts the "Install Kellos" window, which can shrink an ext4
+partition to make room, then adds the two partitions above and copies the system,
+including the Rust toolchain, Firefox, git and Claude Code on the data partition
+(`--no-toolchain`, `--no-firefox`, `--no-git`, `--no-claude` leave them out). Ctrl+Alt+T
+opens a terminal; `kellos-install` is the same installer on the command line. Back up
+first. Later updates go through [Updating Kellos](#updating-kellos).
+
+The rest of this page installs from Linux with `tools/install-disk.sh` instead.
+
 ## The steps (Debian on an MBR NVMe, booting in legacy BIOS mode)
 
 1. **Back up** what matters on the disk. Shrinking a partition is the risky part of

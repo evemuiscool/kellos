@@ -208,13 +208,17 @@ cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
 ./run-headless.sh           # boot without a window, save screen.png + serial.log
 tools/mkusb.sh [--netconsole IP:PORT]   # bootable USB image: target/usb/kellos-usb.img
-sudo tools/install-disk.sh /dev/nvme0n1 --dry-run   # dual boot: see docs/install.md
+tools/mkinstaller.sh        # installer stick: boots into the "Install Kellos" window (target/installer/kellos-installer.img)
+sudo tools/install-disk.sh /dev/nvme0n1 --dry-run   # dual boot from Linux instead: see docs/install.md
+tools/build.sh --update-disk /dev/nvme0n1   # rebuild, then put the new kernel + ramdisk on an installed system
+tools/test-desktop.sh       # QEMU check of an installed desktop (GUI, /opt/rust, Firefox)
 tools/install-claude.sh; sudo tools/install-claude.sh --to /dev/sdXN   # Claude Code: docs/claude-code.md
 tools/install-git.sh; sudo tools/install-git.sh --to /dev/sdXN         # git: docs/software.md
 ```
 
 `tools/mkusb.sh` builds a GPT disk image with an EFI system partition holding the
-bootloader, the kernel and a ramdisk (a copy of `disk.img`, 256 MiB) that becomes `/disk`
+bootloader, the kernel and a ramdisk (a copy of `disk.img`, plus the GUI from
+[kellos-gui](https://github.com/evemuiscool/kellos-gui) unless `--no-gui`) that becomes `/disk`
 on the machine, and a 16 MiB `KELLOS-LOG` partition for the kernel log. It only writes image files; copying it to a stick is up to you (this
 erases the stick, check the device name with `lsblk` first):
 
