@@ -26,7 +26,10 @@
 # AHCI disk, snapshot), fsck* (256 MiB of RAM and, instead of the test disk, a fresh
 # writable scratch ext2 image, target/test-fsck.img, checked with the host's
 # `e2fsck -fn` after QEMU exits: fsck_clean* fails unless it is clean, fsck_crash*
-# only saves the report to target/fsck_crash.log), usbstick* (an xHCI controller with
+# only saves the report to target/fsck_crash.log; fsck3* the same with an ext3 image
+# (4 KiB blocks, journal): fsck3_crash* must be clean once e2fsck has replayed the
+# journal, and leaves the unreplayed image to fsck3_replay*, where Kellos replays it
+# and it must then be clean), usbstick* (an xHCI controller with
 # a USB stick, target/test-usbstick.img, writable; afterwards the runner reads its log
 # partition with tools/usblog.py into target/<test>.usblog: usbstick_log* fails unless
 # it holds "usbstick: marker", usbstick_panic* unless the last boot panicked), mouse*
@@ -93,8 +96,18 @@ if $test_mode; then
       mem=256M
       fsck_img="$ROOT/target/test-fsck.img"
       rm -f "$fsck_img"
-      truncate -s 512M "$fsck_img"
-      PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
+      case "$name" in
+        fsck3_replay*)
+          # What fsck3_crash left (the journal not replayed): Kellos replays it.
+          [ -f "$ROOT/target/test-fsck3-crashed.img" ] || { echo "runner: $name: run fsck3_crash first" >&2; exit 1; }
+          cp "$ROOT/target/test-fsck3-crashed.img" "$fsck_img" ;;
+        fsck3*)
+          truncate -s 512M "$fsck_img"
+          PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L scratch "$fsck_img" ;;
+        *)
+          truncate -s 512M "$fsck_img"
+          PATH="$PATH:/sbin:/usr/sbin" mkfs.ext2 -q -F -b 1024 -L scratch "$fsck_img" ;;
+      esac ;;
     fat*)
       # A fresh copy of the FAT test disk: the test writes to it (tests/fat.rs).
       cp "$ROOT/target/test-fat-pristine.img" "$ROOT/target/test-fat.img" ;;
@@ -142,6 +155,7 @@ smp="${KELLOS_SMP:-4}"
 case "$name" in *_up-*|*_up) smp=1 ;; esac
 q=(qemu-system-x86_64 -m "$mem" -smp "$smp" -serial "$serial" -no-reboot)
 [ "${use_kvm:-0}" = 1 ] && q+=(-accel kvm -cpu host)
+[ -n "${KELLOS_MONITOR:-}" ] && monitor_sock="$KELLOS_MONITOR" # a QEMU monitor socket (an NMI dumps the tasks)
 [ -n "${monitor_sock:-}" ] && { rm -f "$monitor_sock"; q+=(-monitor "unix:$monitor_sock,server,nowait"); }
 case "$MACHINE" in
   q35) q+=(-machine q35) ;;
@@ -162,7 +176,11 @@ q+=(-drive "format=raw,file=$img,if=ide,index=0")
 qmp=""
 qmp_tool=() # what drives QEMU over $qmp during the test (default: tools/qmp-keys.py)
 if $test_mode; then
-  if [ -n "$fsck_img" ]; then data="file=$fsck_img,format=raw,if=ide,index=1"
+  # cache=unsafe: Kellos flushes the disk cache after every write, and each flush would
+  # be an fsync of the image on the host (the fsck tests then take far longer than the
+  # timeout on a hard disk). Crash tests are unaffected: QEMU exits normally, so every
+  # write the guest made is in the image, and none it didn't make.
+  if [ -n "$fsck_img" ]; then data="file=$fsck_img,format=raw,if=ide,index=1,cache=unsafe"
   elif [ -n "${rust_img:-}" ]; then data="file=$rust_img,format=raw,if=ide,index=1$([ -n "${rust_img_writable:-}" ] && echo ,cache=unsafe || echo ,snapshot=on)"
   else data="file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"; fi
   q+=(-device isa-debug-exit,iobase=0xf4,iosize=0x04 -display none
@@ -303,7 +321,21 @@ if [ "$rc" = 33 ] && [ -n "$fsck_img" ]; then
   echo "runner: e2fsck -fn exit code $frc (report: $log)"
   cat "$log"
   case "$name" in
-    fsck_clean*) [ "$frc" = 0 ] || { echo "runner: $name: e2fsck found problems" >&2; exit 1; } ;;
+    fsck_clean*|fsck3_clean*|fsck3_replay*) [ "$frc" = 0 ] || { echo "runner: $name: e2fsck found problems" >&2; exit 1; } ;;
+    fsck3_crash*)
+      # Kept for fsck3_replay (Kellos replays it); here the host's e2fsck replays the
+      # journal of a copy, and then it must be clean.
+      cp "$fsck_img" "$ROOT/target/test-fsck3-crashed.img"
+      cp "$fsck_img" "$fsck_img.host"
+      set +e
+      PATH="$PATH:/sbin:/usr/sbin" e2fsck -E journal_only -y "$fsck_img.host" >> "$log" 2>&1
+      PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$fsck_img.host" > "$log.replayed" 2>&1
+      frc=$?
+      set -e
+      echo "runner: after replaying the journal, e2fsck -fn exit code $frc"
+      cat "$log.replayed"
+      rm -f "$fsck_img.host"
+      [ "$frc" = 0 ] || { echo "runner: $name: inconsistent after journal replay" >&2; exit 1; } ;;
   esac
 fi
 if [ "$rc" = 33 ]; then

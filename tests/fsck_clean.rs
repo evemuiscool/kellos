@@ -1,4 +1,5 @@
-//! Filesystem integrity, clean shutdown: stress a fresh scratch ext2 image (not a
+//! Filesystem integrity, clean shutdown: stress a fresh scratch ext2 image (ext3 as
+//! fsck3_clean, the same file; not a
 //! snapshot: tools/runner.sh attaches target/test-fsck.img and boots with -m 256M),
 //! sync, unmount, and power off. The runner then runs the host's `e2fsck -fn` on the
 //! image and fails the test unless it is clean.
@@ -67,6 +68,6 @@ fn a_stress_the_scratch_filesystem_under_memory_pressure() {
 fn z_sync_unmount_and_shut_down_cleanly() {
     vfs::mount::sync_all().expect("sync");
     vfs::mount::shutdown();
-    assert!(!vfs::mount::mounts().iter().any(|m| m.sb.fs_type == "ext2"), "ext2 still mounted after shutdown");
+    assert!(!vfs::mount::mounts().iter().any(|m| m.sb.fs_type.starts_with("ext")), "ext2/3 still mounted after shutdown");
     serial_println!("[fsck] filesystems unmounted; the runner checks the image with e2fsck");
 }

@@ -60,6 +60,15 @@ path = "tests/kernel_c.rs"
 opt-level = 2
 
 # The SMP tests again on one CPU (the runner gives tests named *_up a single CPU).
+# The clean-shutdown integrity test again on ext3 (journalled; tools/runner.sh).
+[[test]]
+name = "fsck3_clean"
+path = "tests/fsck_clean.rs"
+
+[[test]]
+name = "fsck_clean"
+path = "tests/fsck_clean.rs"
+
 [[test]]
 name = "smp_up"
 path = "tests/smp.rs"
