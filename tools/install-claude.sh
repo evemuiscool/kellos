@@ -57,7 +57,8 @@ if [ -z "$to" ] && [ -z "$image" ]; then
   part="$(lsblk -nrpo NAME,LABEL 2>/dev/null | awk '$2 == "KELLOS-DATA" { print $1; exit }')"
   echo
   echo "Next, as root (Kellos not running; the boot image first, then the program):"
-  echo "  sudo tools/install-disk.sh /dev/<disk> --update"
+  disk="$( [ -n "$part" ] && lsblk -nrpo PKNAME "$part" 2>/dev/null | head -1 || true)"
+  echo "  sudo tools/install-disk.sh ${disk:-/dev/<disk>} --update"
   echo "  sudo tools/install-claude.sh --to ${part:-/dev/<data partition>} [--with-login]"
   exit 0
 fi
