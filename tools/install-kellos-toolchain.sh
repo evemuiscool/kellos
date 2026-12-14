@@ -9,9 +9,10 @@
 #   tools/install-kellos-toolchain.sh [image] [dist-dir]
 #       dist-dir default: /media/joel/Joel/kellos-toolchain/build/dist (KELLOS_TOOLCHAIN_DIST)
 #
-# Needs nothing else on the disk: the compiler is dynamically linked against musl (whose
-# dynamic linker, /lib/ld-musl-x86_64.so.1, is in the kernel image), and links programs
-# with its own rust-lld and the musl startup files and libc.a it ships.
+# Needs nothing else on the disk: the compiler is dynamically linked against the Kellos
+# libc (whose dynamic linker, /lib/ld-kellos-x86_64.so.1, is in the kernel image), and
+# links programs with its own rust-lld and the Kellos libc startup files, libc.a and
+# libc.so it ships.
 # Re-running replaces those files and leaves everything else on the disk alone.
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
@@ -36,10 +37,10 @@ for comp in "$stage"/unpack/*/*/; do
     [ -d "$comp" ] || continue
     cp -a "$comp". "$stage/rust/"
 done
-# rust-lld (C++) wants libgcc_s.so.1: from the musl cross compiler it was built with.
+# rust-lld (C++) wants libgcc_s.so.1: from the cross compiler it was built with.
 lld=$stage/rust/lib/rustlib/$target/bin/rust-lld
 if readelf -d "$lld" 2>/dev/null | grep -q 'libgcc_s.so.1'; then
-    gcc_s=$(cd "$dist/../.." && pwd)/cross/x86_64-linux-musl/lib/libgcc_s.so.1
+    gcc_s=$(cd "$dist/../.." && pwd)/cross-kellos/x86_64-linux-musl/lib/libgcc_s.so.1
     [ -f "$gcc_s" ] || { echo "install-kellos-toolchain: rust-lld needs libgcc_s.so.1 ($gcc_s missing)" >&2; exit 1; }
     cp -L "$gcc_s" "$stage/rust/lib/rustlib/$target/lib/"
 fi

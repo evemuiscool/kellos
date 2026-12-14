@@ -7,10 +7,11 @@
 #
 # Steps (each skipped when already done, so it can be re-run after a failure):
 #   1. Rust 1.95.0 source tarball (checked against its published SHA-256)
-#   2. a musl GCC cross compiler (musl-cross-make): C/C++ compiler for LLVM on Kellos
+#   2. a musl GCC cross compiler (musl-cross-make): C/C++ compiler for LLVM on Kellos,
+#      then a copy of it using the Kellos C library (tools/build-kellos-libc.sh)
 #   3. CMake (Kitware's release binary; LLVM needs it)
 #   4. tools/kellos-toolchain/rewrite-cfgs.py: target_os = "kellos" gets the Linux code
-#      in std, libc and every vendored crate
+#      in std and every vendored crate but libc (ported in the patch: src/unix/kellos)
 #   5. tools/kellos-toolchain/rust-1.95.0-kellos.patch (on top of that; regenerate it with
 #      make-patch.sh): the x86_64-unknown-kellos target, `kellos` as an OS in LLVM's
 #      Triple, std::env::consts::OS, bootstrap support
@@ -53,6 +54,31 @@ EOF
     run make -C musl-cross-make -j"$jobs" install
 fi
 
+# 2b. The Kellos C library (tools/build-kellos-libc.sh) in a copy of that compiler,
+#     cross-kellos, whose sysroot it replaces musl in, and whose gcc names its dynamic
+#     linker (a specs file): C and C++ code built for Kellos (LLVM, rust-lld, rustc's C
+#     parts and every Rust executable linked through it) links against the Kellos libc,
+#     gets its branded start files and the interpreter /lib/ld-kellos-x86_64.so.1. The
+#     same libc.a, libc.so and crt*.o ship as the Rust target's self-contained objects
+#     (musl-root in bootstrap.toml). GCC's own libraries (libgcc_s, libstdc++) stay as
+#     built against musl 1.2.5: the Kellos libc has the same C ABI.
+kc=$W/cross-kellos
+CC="$W/cross/bin/x86_64-linux-musl-gcc" CROSS_COMPILE="$W/cross/bin/x86_64-linux-musl-" JOBS=$jobs \
+    run bash "$here/build-kellos-libc.sh" "$W/kellos-libc"
+if ! cmp -s "$W/kellos-libc/.kellos-libc-stamp" "$kc/.kellos-libc-stamp"; then
+    rm -rf "$kc.tmp" && cp -a "$W/cross" "$kc.tmp"
+    sr=$kc.tmp/x86_64-linux-musl
+    cp -a "$W/kellos-libc/include/." "$sr/include/"
+    cp -a "$W"/kellos-libc/lib/*.[ao] "$W/kellos-libc/lib/libc.so" "$sr/lib/"
+    rm -f "$sr/lib/ld-musl-x86_64.so.1"
+    ln -s libc.so "$sr/lib/ld-kellos-x86_64.so.1"
+    kgcc=$kc.tmp/bin/x86_64-linux-musl-gcc
+    "$kgcc" -dumpspecs | sed 's|/lib/ld-musl-x86_64\.so\.1|/lib/ld-kellos-x86_64.so.1|g' \
+        > "$(dirname "$("$kgcc" -print-libgcc-file-name)")/specs"
+    cp "$W/kellos-libc/.kellos-libc-stamp" "$kc.tmp/"
+    rm -rf "$kc" && mv "$kc.tmp" "$kc"
+fi
+
 # 3. CMake
 if [ ! -x "$W/cmake/bin/cmake" ]; then
     t=cmake-$CMAKE_VER-linux-x86_64
@@ -65,6 +91,7 @@ fi
 if [ ! -f "$src/.kellos-patched" ]; then
     python3 -I "$here/kellos-toolchain/rewrite-cfgs.py" "$src"
     patch -d "$src" -p1 --forward < "$here/kellos-toolchain/rust-$RUST_VER-kellos.patch"
+    python3 -I "$here/kellos-toolchain/fix-checksums.py" "$src"
     touch "$src/.kellos-patched"
 fi
 sed "s|@WORK@|$W|g; s|@JOBS@|$jobs|g" "$here/kellos-toolchain/bootstrap.toml.in" > "$src/bootstrap.toml"

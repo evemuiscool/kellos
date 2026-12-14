@@ -104,19 +104,27 @@ fn main() {{
     let v: Vec<u64> = (1..=10).map(|x| x * x).collect();
     println!("hello from rustc on {{}}: {{}}", std::env::consts::OS, v.iter().sum::<u64>());
     println!("hello abi={{}}", abi_of("self"));
+    // The dynamic linker mapped into this process, if any.
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let ld = maps.lines().find_map(|l| l.find("/lib/ld-").map(|i| &l[i..])).unwrap_or("none");
+    println!("hello interp={{}}", ld);
 }}
 RS
 rustc hello.rs && ./hello
 {}
 exit $?
 "#, ABI_OF, if toolchain() == Some(Toolchain::Native) {
-        // Dynamically linked (musl's dynamic linker): branded too.
-        "rustc -C target-feature=-crt-static -o hello-dyn hello.rs && ./hello-dyn | sed s/hello/dyn/"
+        // Dynamically linked (the Kellos libc's dynamic linker), and static non-PIE (no
+        // interpreter): branded too.
+        "rustc -C target-feature=-crt-static -o hello-dyn hello.rs && ./hello-dyn | sed s/hello/dyn/ &&\n\
+         rustc -C relocation-model=static -o hello-static hello.rs && ./hello-static | sed s/hello/static/"
     } else { "" }));
     let os = if toolchain() == Some(Toolchain::Native) { "kellos" } else { "linux" };
     expect(&out, &[&format!("hello from rustc on {}: 385", os), &format!("hello abi={}", abi())]);
     if toolchain() == Some(Toolchain::Native) {
-        expect(&out, &["dyn from rustc on kellos: 385", "dyn abi=kellos"]);
+        expect(&out, &["hello interp=none", "dyn from rustc on kellos: 385", "dyn abi=kellos",
+                       "dyn interp=/lib/ld-kellos-x86_64.so.1", "static from rustc on kellos: 385",
+                       "static abi=kellos", "static interp=none"]);
     }
     assert_eq!(st, exited(0), "{}", out);
 }

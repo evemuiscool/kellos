@@ -54,16 +54,25 @@ Rules:
 ## Rust: the `x86_64-unknown-kellos` toolchain brands automatically
 
 Every executable linked for the `x86_64-unknown-kellos` Rust target carries the note,
-with nothing to add to the program or its build: the target ships `kellos-abi-note.o`
-(the note above, assembled by Rust's bootstrap from `library/rtstartup/kellos-abi-note.S`)
-in `lib/rustlib/x86_64-unknown-kellos/lib/`, and the target spec lists it among the
-pre-link objects of every executable kind (static or dynamic, PIE or not, with
-self-contained linking or through a C compiler driver). Shared libraries, `cdylib`s and
-proc macros do not get it: only the main executable decides a process's ABI.
+with nothing to add to the program or its build. The target's self-contained C runtime
+(`lib/rustlib/x86_64-unknown-kellos/lib/self-contained/`: `crt1.o`, `Scrt1.o`, `rcrt1.o`,
+`libc.a`, `libc.so`) is the Kellos C library's (below), whose start files carry it; links
+through a C compiler driver instead also get `kellos-abi-note.o` (assembled by Rust's
+bootstrap from `library/rtstartup/kellos-abi-note.S`), in the same COMDAT group, so a
+program ends up with one note either way. Dynamically linked programs
+(`-C target-feature=-crt-static`) get the interpreter `/lib/ld-kellos-x86_64.so.1`;
+static ones (static PIE by default, or `-C relocation-model=static`) get none. Shared
+libraries, `cdylib`s and proc macros are not branded: only the main executable decides
+a process's ABI.
+
+The toolchain itself is built with a copy of the musl-cross-make GCC whose sysroot holds
+the Kellos libc instead of musl (`cross-kellos`, see tools/build-kellos-toolchain.sh), so
+`rustc`, `cargo`, `rustdoc`, `rustfmt` and `rust-lld` are Kellos programs using
+`/lib/ld-kellos-x86_64.so.1`.
 
 So Rust programs built with the native toolchain (on Kellos, or with it as a cross
 compiler on Linux) run as Kellos programs, and so do the toolchain's own `rustc`,
-`cargo`, `rustdoc` and `rustfmt`. Programs built for `x86_64-unknown-linux-musl` or
+`cargo`, `rustdoc`, `rustfmt` and `rust-lld`. Programs built for `x86_64-unknown-linux-musl` or
 `-gnu` stay Linux binaries. The change lives in
 [tools/kellos-toolchain/rust-1.95.0-kellos.patch](../tools/kellos-toolchain/rust-1.95.0-kellos.patch)
 (`compiler/rustc_target/src/spec/base/kellos.rs`, `src/bootstrap/.../compile.rs`).
