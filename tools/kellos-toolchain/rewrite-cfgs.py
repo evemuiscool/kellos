@@ -11,6 +11,10 @@ hand, every cfg predicate `target_os = "linux"` in .rs files and Cargo.toml beco
 CARGO_CFG_TARGET_OS with "linux" are handled by rewrite_build_scripts below. Vendored
 crates get their .cargo-checksum.json updated, so cargo still verifies them.
 
+The libc crates are the exception: they are not rewritten but ported (src/unix/kellos/,
+with target_os = "kellos" added only where Kellos shares Linux's definitions), in
+rust-<version>-kellos.patch (made with port-libc.py).
+
 Idempotent: text already rewritten is left alone.
 """
 import hashlib, json, os, re, sys
@@ -91,7 +95,8 @@ for d in DIRS:
     for dirpath, dirnames, filenames in os.walk(top):
         # Skip VCS data and build output (bootstrap's build/ at the top), not source dirs
         # that happen to be called target/ or build/ (cc's src/target, openssl-sys's build/).
-        dirnames[:] = [x for x in dirnames if x != ".git" and not (dirpath == root and x in ("build", "target"))]
+        dirnames[:] = [x for x in dirnames if x != ".git" and not (dirpath == root and x in ("build", "target"))
+                       and not (os.path.basename(dirpath) == "vendor" and x.startswith("libc-"))]
         for f in filenames:
             if not (f.endswith(".rs") or f == "Cargo.toml"):
                 continue

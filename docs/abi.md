@@ -85,6 +85,19 @@ Displaying notes found in: .note.kellos.abi
    description data: 01 00 00 00
 ```
 
+### The `libc` crate
+
+The vendored `libc` crates the toolchain builds for Kellos (0.2.177 for the compiler,
+0.2.178 for std, 0.2.180 for cargo) have their own `src/unix/kellos/` module, which
+`target_os = "kellos"` dispatches to. For now it compiles `linux_like` (Linux's
+definitions, musl's userland ABI) inside itself and re-exports it; Kellos-only items go
+next to that re-export. Elsewhere in the crate `target_os = "kellos"` is listed
+explicitly where Kellos shares Linux's definitions (not glibc/uClibc-only ones). The
+port is in rust-1.95.0-kellos.patch, made by tools/kellos-toolchain/port-libc.py; it
+exports exactly the items and link names the earlier blanket `target_os = "linux"`
+rewrite gave. Every other crate (std included) still gets that rewrite
+(tools/kellos-toolchain/rewrite-cfgs.py).
+
 ## The syscall table: `src/abi/kellos.tbl`
 
 Kellos system call numbers are defined in one place, [src/abi/kellos.tbl](../src/abi/kellos.tbl),

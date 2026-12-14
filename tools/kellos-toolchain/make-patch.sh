@@ -15,7 +15,8 @@ pristine=$(git -C "$src" rev-list --max-parents=0 HEAD)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-git -C "$src" diff --name-only "$pristine" -- . ':!bootstrap.toml' ':!.kellos-patched' > "$tmp/files"
+# Vendored crates' .cargo-checksum.json are left out: fix-checksums.py redoes them.
+git -C "$src" diff --name-only "$pristine" -- . ':!bootstrap.toml' ':!.kellos-patched' ':!vendor/*/.cargo-checksum.json' > "$tmp/files"
 git -C "$src" ls-files --others --exclude-standard -- . ':!bootstrap.toml' ':!build' ':!rustc-ice-*' >> "$tmp/files"
 mkdir "$tmp/base"
 # The pristine versions of the changed files that existed (new files are absent).

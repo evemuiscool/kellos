@@ -434,3 +434,1110 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
        .StartsWith("netbsd", Triple::NetBSD)
        .StartsWith("openbsd", Triple::OpenBSD)
        .StartsWith("solaris", Triple::Solaris)
+--- a/vendor/libc-0.2.177/src/new/mod.rs
++++ b/vendor/libc-0.2.177/src/new/mod.rs
+@@ -5,7 +5,7 @@
+ //! level in `src`.
+ 
+ cfg_if! {
+-    if #[cfg(target_os = "linux")] {
++    if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         mod linux_uapi;
+         pub use linux_uapi::*;
+     } else if #[cfg(target_os = "android")] {
+--- /dev/null
++++ b/vendor/libc-0.2.177/src/unix/kellos/mod.rs
+@@ -0,0 +1,14 @@
++//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
++//!
++//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
++//! the Linux x86_64 one, and whose C library is a musl fork (the Kellos libc): the
++//! C types, constants and functions programs use are Linux's with musl's userland
++//! ABI. So for now this module compiles the `linux_like` definitions inside itself
++//! and re-exports them (`target_env = "musl"`). Kellos-specific definitions go here,
++//! next to that re-export (local items take precedence over the glob), as the Kellos
++//! ABI diverges from Linux's.
++
++#[path = "../linux_like/mod.rs"]
++mod linux_like;
++
++pub use self::linux_like::*;
+--- a/vendor/libc-0.2.177/src/unix/linux_like/mod.rs
++++ b/vendor/libc-0.2.177/src/unix/linux_like/mod.rs
+@@ -64,7 +64,7 @@
+         pub ai_protocol: c_int,
+         pub ai_addrlen: socklen_t,
+ 
+-        #[cfg(any(target_os = "linux", target_os = "emscripten"))]
++        #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "emscripten"))]
+         pub ai_addr: *mut crate::sockaddr,
+ 
+         pub ai_canonname: *mut c_char,
+@@ -1020,7 +1020,7 @@
+ pub const TCP_MD5SIG: c_int = 14;
+ cfg_if! {
+     if #[cfg(all(
+-        target_os = "linux",
++        any(target_os = "linux", target_os = "kellos"),
+         any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+     ))] {
+         // WARN: deprecated
+@@ -2199,7 +2199,7 @@
+     if #[cfg(target_os = "emscripten")] {
+         mod emscripten;
+         pub use self::emscripten::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         mod linux;
+         pub use self::linux::*;
+     } else if #[cfg(target_os = "l4re")] {
+--- a/vendor/libc-0.2.177/src/unix/mod.rs
++++ b/vendor/libc-0.2.177/src/unix/mod.rs
+@@ -741,17 +741,17 @@
+     pub fn snprintf(s: *mut c_char, n: size_t, format: *const c_char, ...) -> c_int;
+     pub fn sprintf(s: *mut c_char, format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_fscanf"
+     )]
+     pub fn fscanf(stream: *mut crate::FILE, format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_scanf"
+     )]
+     pub fn scanf(format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_sscanf"
+     )]
+     pub fn sscanf(s: *const c_char, format: *const c_char, ...) -> c_int;
+@@ -1391,7 +1391,7 @@
+     #[cfg_attr(
+         any(
+             all(
+-                target_os = "linux",
++                any(target_os = "linux", target_os = "kellos"),
+                 not(any(target_env = "musl", target_env = "ohos"))
+             ),
+             target_os = "freebsd",
+@@ -1850,6 +1850,9 @@
+     if #[cfg(target_env = "newlib")] {
+         mod newlib;
+         pub use self::newlib::*;
++    } else if #[cfg(target_os = "kellos")] {
++        mod kellos;
++        pub use self::kellos::*;
+     } else if #[cfg(any(
+         target_os = "linux",
+         target_os = "l4re",
+--- a/vendor/libc-0.2.178/src/new/common/linux_like/mod.rs
++++ b/vendor/libc-0.2.178/src/new/common/linux_like/mod.rs
+@@ -4,6 +4,7 @@
+     target_os = "android",
+     target_os = "emscripten",
+     target_os = "l4re",
+-    target_os = "linux"
++    target_os = "linux",
++    target_os = "kellos"
+ ))]
+ pub(crate) mod pthread;
+--- a/vendor/libc-0.2.178/src/new/common/linux_like/pthread.rs
++++ b/vendor/libc-0.2.178/src/new/common/linux_like/pthread.rs
+@@ -1,7 +1,7 @@
+ use crate::prelude::*;
+ 
+ extern "C" {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_getaffinity_np(
+         thread: crate::pthread_t,
+         cpusetsize: size_t,
+@@ -10,16 +10,16 @@
+ 
+     pub fn pthread_getattr_np(native: crate::pthread_t, attr: *mut crate::pthread_attr_t) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_getname_np(thread: crate::pthread_t, name: *mut c_char, len: size_t) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_setaffinity_np(
+         thread: crate::pthread_t,
+         cpusetsize: size_t,
+         cpuset: *const crate::cpu_set_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_setname_np(thread: crate::pthread_t, name: *const c_char) -> c_int;
+ }
+--- a/vendor/libc-0.2.178/src/new/common/mod.rs
++++ b/vendor/libc-0.2.178/src/new/common/mod.rs
+@@ -23,6 +23,7 @@
+     target_os = "emscripten",
+     target_os = "l4re",
+     target_os = "linux",
++    target_os = "kellos",
+ ))]
+ pub(crate) mod linux_like;
+ 
+--- a/vendor/libc-0.2.178/src/new/common/posix/mod.rs
++++ b/vendor/libc-0.2.178/src/new/common/posix/mod.rs
+@@ -8,6 +8,7 @@
+     target_os = "emscripten",
+     target_os = "l4re",
+     target_os = "linux",
++    target_os = "kellos",
+     target_vendor = "apple",
+ ))]
+ pub(crate) mod pthread;
+--- a/vendor/libc-0.2.178/src/new/common/posix/pthread.rs
++++ b/vendor/libc-0.2.178/src/new/common/posix/pthread.rs
+@@ -5,14 +5,14 @@
+ use crate::prelude::*;
+ 
+ extern "C" {
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_atfork(
+         prepare: Option<unsafe extern "C" fn()>,
+         parent: Option<unsafe extern "C" fn()>,
+         child: Option<unsafe extern "C" fn()>,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_attr_getguardsize(
+         attr: *const crate::pthread_attr_t,
+         guardsize: *mut size_t,
+@@ -22,6 +22,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_attr_getinheritsched(
+@@ -29,13 +30,13 @@
+         inheritsched: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_getschedparam(
+         attr: *const crate::pthread_attr_t,
+         param: *mut crate::sched_param,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_getschedpolicy(
+         attr: *const crate::pthread_attr_t,
+         policy: *mut c_int,
+@@ -45,6 +46,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re"
+     ))]
+     pub fn pthread_attr_getstack(
+@@ -53,13 +55,14 @@
+         stacksize: *mut size_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_attr_setguardsize(attr: *mut crate::pthread_attr_t, guardsize: size_t) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple"
+     ))]
+     pub fn pthread_attr_setinheritsched(
+@@ -67,19 +70,20 @@
+         inheritsched: c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_setschedparam(
+         attr: *mut crate::pthread_attr_t,
+         param: *const crate::sched_param,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_setschedpolicy(attr: *mut crate::pthread_attr_t, policy: c_int) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re"
+     ))]
+     pub fn pthread_attr_setstack(
+@@ -88,44 +92,45 @@
+         stacksize: size_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrier_destroy(barrier: *mut crate::pthread_barrier_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrier_init(
+         barrier: *mut crate::pthread_barrier_t,
+         attr: *const crate::pthread_barrierattr_t,
+         count: c_uint,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrier_wait(barrier: *mut crate::pthread_barrier_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_destroy(attr: *mut crate::pthread_barrierattr_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_getpshared(
+         attr: *const crate::pthread_barrierattr_t,
+         shared: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_init(attr: *mut crate::pthread_barrierattr_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_setpshared(
+         attr: *mut crate::pthread_barrierattr_t,
+         shared: c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", all(target_os = "linux", not(target_env = "ohos"))))]
++    #[cfg(any(target_os = "l4re", all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos"))))]
+     pub fn pthread_cancel(thread: crate::pthread_t) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+     ))]
+     pub fn pthread_condattr_getclock(
+@@ -137,6 +142,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_condattr_getpshared(
+@@ -148,6 +154,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+     ))]
+     pub fn pthread_condattr_setclock(
+@@ -159,6 +166,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -172,6 +180,7 @@
+         target_os = "emscripten",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+     ))]
+     pub fn pthread_create(
+         native: *mut crate::pthread_t,
+@@ -180,13 +189,14 @@
+         value: *mut c_void,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_getcpuclockid(thread: crate::pthread_t, clk_id: *mut crate::clockid_t) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_getschedparam(
+@@ -197,20 +207,20 @@
+ 
+     // FIXME(reorg): In recent POSIX versions, this is a signal.h function and not required
+     // in pthread.
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_kill(thread: crate::pthread_t, sig: c_int) -> c_int;
+ 
+-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++    #[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos")))]
+     pub fn pthread_mutex_consistent(mutex: *mut crate::pthread_mutex_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     #[cfg_attr(gnu_time_bits64, link_name = "__pthread_mutex_timedlock64")]
+     pub fn pthread_mutex_timedlock(
+         lock: *mut crate::pthread_mutex_t,
+         abstime: *const crate::timespec,
+     ) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_mutexattr_getprotocol(
+         attr: *const crate::pthread_mutexattr_t,
+         protocol: *mut c_int,
+@@ -220,6 +230,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_mutexattr_getpshared(
+@@ -227,13 +238,13 @@
+         pshared: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++    #[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos")))]
+     pub fn pthread_mutexattr_getrobust(
+         attr: *const crate::pthread_mutexattr_t,
+         robustness: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_mutexattr_setprotocol(
+         attr: *mut crate::pthread_mutexattr_t,
+         protocol: c_int,
+@@ -243,6 +254,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -251,7 +263,7 @@
+         pshared: c_int,
+     ) -> c_int;
+ 
+-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++    #[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos")))]
+     pub fn pthread_mutexattr_setrobust(
+         attr: *mut crate::pthread_mutexattr_t,
+         robustness: c_int,
+@@ -261,6 +273,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -273,6 +286,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -282,7 +296,7 @@
+     ) -> c_int;
+ 
+     // FIXME(1.0): These shoul be combined to the version that takes an optional unsafe function.
+-    #[cfg(any(target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_once(control: *mut crate::pthread_once_t, routine: extern "C" fn()) -> c_int;
+     #[cfg(target_vendor = "apple")]
+     pub fn pthread_once(
+@@ -294,6 +308,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_setschedparam(
+@@ -302,30 +317,30 @@
+         param: *const crate::sched_param,
+     ) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_setschedprio(native: crate::pthread_t, priority: c_int) -> c_int;
+ 
+     // FIXME(reorg): In recent POSIX versions, this is a signal.h function and not required
+     // in pthread.
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_sigmask(
+         how: c_int,
+         set: *const crate::sigset_t,
+         oldset: *mut crate::sigset_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_destroy(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_init(lock: *mut crate::pthread_spinlock_t, pshared: c_int) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_lock(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_trylock(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_unlock(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ }
+--- a/vendor/libc-0.2.178/src/new/mod.rs
++++ b/vendor/libc-0.2.178/src/new/mod.rs
+@@ -86,7 +86,7 @@
+     } else if #[cfg(target_os = "l4re")] {
+         mod l4re;
+         // pub(crate) use l4re::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         mod linux_uapi;
+         pub(crate) use linux_uapi::*;
+     } else if #[cfg(target_os = "netbsd")] {
+@@ -170,7 +170,7 @@
+ cfg_if! {
+     if #[cfg(target_os = "android")] {
+         pub use sys::socket::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         pub use linux::can::bcm::*;
+         pub use linux::can::j1939::*;
+         pub use linux::can::raw::*;
+@@ -214,7 +214,8 @@
+             target_os = "android",
+             target_os = "emscripten",
+             target_os = "l4re",
+-            target_os = "linux"
++            target_os = "linux",
++            target_os = "kellos"
+         ))]
+         pub use pthread::*;
+         pub use unistd::*;
+--- /dev/null
++++ b/vendor/libc-0.2.178/src/unix/kellos/mod.rs
+@@ -0,0 +1,14 @@
++//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
++//!
++//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
++//! the Linux x86_64 one, and whose C library is a musl fork (the Kellos libc): the
++//! C types, constants and functions programs use are Linux's with musl's userland
++//! ABI. So for now this module compiles the `linux_like` definitions inside itself
++//! and re-exports them (`target_env = "musl"`). Kellos-specific definitions go here,
++//! next to that re-export (local items take precedence over the glob), as the Kellos
++//! ABI diverges from Linux's.
++
++#[path = "../linux_like/mod.rs"]
++mod linux_like;
++
++pub use self::linux_like::*;
+--- a/vendor/libc-0.2.178/src/unix/linux_like/mod.rs
++++ b/vendor/libc-0.2.178/src/unix/linux_like/mod.rs
+@@ -63,7 +63,7 @@
+         pub ai_protocol: c_int,
+         pub ai_addrlen: socklen_t,
+ 
+-        #[cfg(any(target_os = "linux", target_os = "emscripten"))]
++        #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "emscripten"))]
+         pub ai_addr: *mut crate::sockaddr,
+ 
+         pub ai_canonname: *mut c_char,
+@@ -931,7 +931,7 @@
+ pub const TCP_MD5SIG: c_int = 14;
+ cfg_if! {
+     if #[cfg(all(
+-        target_os = "linux",
++        any(target_os = "linux", target_os = "kellos"),
+         any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+     ))] {
+         // WARN: deprecated
+@@ -2090,7 +2090,7 @@
+     if #[cfg(target_os = "emscripten")] {
+         mod emscripten;
+         pub use self::emscripten::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         mod linux;
+         pub use self::linux::*;
+     } else if #[cfg(target_os = "l4re")] {
+--- a/vendor/libc-0.2.178/src/unix/mod.rs
++++ b/vendor/libc-0.2.178/src/unix/mod.rs
+@@ -748,17 +748,17 @@
+     pub fn snprintf(s: *mut c_char, n: size_t, format: *const c_char, ...) -> c_int;
+     pub fn sprintf(s: *mut c_char, format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_fscanf"
+     )]
+     pub fn fscanf(stream: *mut crate::FILE, format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_scanf"
+     )]
+     pub fn scanf(format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_sscanf"
+     )]
+     pub fn sscanf(s: *const c_char, format: *const c_char, ...) -> c_int;
+@@ -1404,7 +1404,7 @@
+     #[cfg_attr(
+         any(
+             all(
+-                target_os = "linux",
++                any(target_os = "linux", target_os = "kellos"),
+                 not(any(target_env = "musl", target_env = "ohos"))
+             ),
+             target_os = "freebsd",
+@@ -1878,6 +1878,9 @@
+     if #[cfg(target_env = "newlib")] {
+         mod newlib;
+         pub use self::newlib::*;
++    } else if #[cfg(target_os = "kellos")] {
++        mod kellos;
++        pub use self::kellos::*;
+     } else if #[cfg(any(
+         target_os = "linux",
+         target_os = "l4re",
+--- a/vendor/libc-0.2.180/src/new/common/linux_like/mod.rs
++++ b/vendor/libc-0.2.180/src/new/common/linux_like/mod.rs
+@@ -4,6 +4,7 @@
+     target_os = "android",
+     target_os = "emscripten",
+     target_os = "l4re",
+-    target_os = "linux"
++    target_os = "linux",
++    target_os = "kellos"
+ ))]
+ pub(crate) mod pthread;
+--- a/vendor/libc-0.2.180/src/new/common/linux_like/pthread.rs
++++ b/vendor/libc-0.2.180/src/new/common/linux_like/pthread.rs
+@@ -1,7 +1,7 @@
+ use crate::prelude::*;
+ 
+ extern "C" {
+-    #[cfg(any(target_os = "linux", target_os = "l4re"))]
++    #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "l4re"))]
+     pub fn pthread_getaffinity_np(
+         thread: crate::pthread_t,
+         cpusetsize: size_t,
+@@ -10,16 +10,16 @@
+ 
+     pub fn pthread_getattr_np(native: crate::pthread_t, attr: *mut crate::pthread_attr_t) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_getname_np(thread: crate::pthread_t, name: *mut c_char, len: size_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "linux", target_os = "l4re"))]
++    #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "l4re"))]
+     pub fn pthread_setaffinity_np(
+         thread: crate::pthread_t,
+         cpusetsize: size_t,
+         cpuset: *const crate::cpu_set_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_setname_np(thread: crate::pthread_t, name: *const c_char) -> c_int;
+ }
+--- a/vendor/libc-0.2.180/src/new/common/mod.rs
++++ b/vendor/libc-0.2.180/src/new/common/mod.rs
+@@ -23,6 +23,7 @@
+     target_os = "emscripten",
+     target_os = "l4re",
+     target_os = "linux",
++    target_os = "kellos",
+ ))]
+ pub(crate) mod linux_like;
+ 
+--- a/vendor/libc-0.2.180/src/new/common/posix/mod.rs
++++ b/vendor/libc-0.2.180/src/new/common/posix/mod.rs
+@@ -8,6 +8,7 @@
+     target_os = "emscripten",
+     target_os = "l4re",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "qurt",
+     target_vendor = "apple",
+ ))]
+--- a/vendor/libc-0.2.180/src/new/common/posix/pthread.rs
++++ b/vendor/libc-0.2.180/src/new/common/posix/pthread.rs
+@@ -5,14 +5,14 @@
+ use crate::prelude::*;
+ 
+ extern "C" {
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_atfork(
+         prepare: Option<unsafe extern "C" fn()>,
+         parent: Option<unsafe extern "C" fn()>,
+         child: Option<unsafe extern "C" fn()>,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_attr_getguardsize(
+         attr: *const crate::pthread_attr_t,
+         guardsize: *mut size_t,
+@@ -22,6 +22,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_attr_getinheritsched(
+@@ -29,13 +30,13 @@
+         inheritsched: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_getschedparam(
+         attr: *const crate::pthread_attr_t,
+         param: *mut crate::sched_param,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_getschedpolicy(
+         attr: *const crate::pthread_attr_t,
+         policy: *mut c_int,
+@@ -45,6 +46,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re"
+     ))]
+     pub fn pthread_attr_getstack(
+@@ -53,13 +55,14 @@
+         stacksize: *mut size_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_attr_setguardsize(attr: *mut crate::pthread_attr_t, guardsize: size_t) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple"
+     ))]
+     pub fn pthread_attr_setinheritsched(
+@@ -67,19 +70,20 @@
+         inheritsched: c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_setschedparam(
+         attr: *mut crate::pthread_attr_t,
+         param: *const crate::sched_param,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+     pub fn pthread_attr_setschedpolicy(attr: *mut crate::pthread_attr_t, policy: c_int) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re"
+     ))]
+     pub fn pthread_attr_setstack(
+@@ -88,41 +92,41 @@
+         stacksize: size_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrier_destroy(barrier: *mut crate::pthread_barrier_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrier_init(
+         barrier: *mut crate::pthread_barrier_t,
+         attr: *const crate::pthread_barrierattr_t,
+         count: c_uint,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrier_wait(barrier: *mut crate::pthread_barrier_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_destroy(attr: *mut crate::pthread_barrierattr_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_getpshared(
+         attr: *const crate::pthread_barrierattr_t,
+         shared: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_init(attr: *mut crate::pthread_barrierattr_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_barrierattr_setpshared(
+         attr: *mut crate::pthread_barrierattr_t,
+         shared: c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "l4re", all(target_os = "linux", not(target_env = "ohos"))))]
++    #[cfg(any(target_os = "l4re", all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos"))))]
+     pub fn pthread_cancel(thread: crate::pthread_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "emscripten", target_os = "linux",))]
++    #[cfg(any(target_os = "android", target_os = "emscripten", target_os = "linux", target_os = "kellos",))]
+     pub fn pthread_condattr_getclock(
+         attr: *const crate::pthread_condattr_t,
+         clock_id: *mut crate::clockid_t,
+@@ -132,6 +136,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_condattr_getpshared(
+@@ -139,7 +144,7 @@
+         pshared: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "emscripten", target_os = "linux",))]
++    #[cfg(any(target_os = "android", target_os = "emscripten", target_os = "linux", target_os = "kellos",))]
+     pub fn pthread_condattr_setclock(
+         attr: *mut crate::pthread_condattr_t,
+         clock_id: crate::clockid_t,
+@@ -149,6 +154,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -162,6 +168,7 @@
+         target_os = "emscripten",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+     ))]
+     pub fn pthread_create(
+         native: *mut crate::pthread_t,
+@@ -170,13 +177,14 @@
+         value: *mut c_void,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_getcpuclockid(thread: crate::pthread_t, clk_id: *mut crate::clockid_t) -> c_int;
+ 
+     #[cfg(any(
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_getschedparam(
+@@ -187,13 +195,13 @@
+ 
+     // FIXME(reorg): In recent POSIX versions, this is a signal.h function and not required
+     // in pthread.
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_kill(thread: crate::pthread_t, sig: c_int) -> c_int;
+ 
+-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++    #[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos")))]
+     pub fn pthread_mutex_consistent(mutex: *mut crate::pthread_mutex_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     #[cfg_attr(gnu_time_bits64, link_name = "__pthread_mutex_timedlock64")]
+     #[cfg_attr(musl32_time64, link_name = "__pthread_mutex_timedlock_time64")]
+     pub fn pthread_mutex_timedlock(
+@@ -201,7 +209,7 @@
+         abstime: *const crate::timespec,
+     ) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_mutexattr_getprotocol(
+         attr: *const crate::pthread_mutexattr_t,
+         protocol: *mut c_int,
+@@ -211,6 +219,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_mutexattr_getpshared(
+@@ -218,13 +227,13 @@
+         pshared: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++    #[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos")))]
+     pub fn pthread_mutexattr_getrobust(
+         attr: *const crate::pthread_mutexattr_t,
+         robustness: *mut c_int,
+     ) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_mutexattr_setprotocol(
+         attr: *mut crate::pthread_mutexattr_t,
+         protocol: c_int,
+@@ -234,6 +243,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -242,7 +252,7 @@
+         pshared: c_int,
+     ) -> c_int;
+ 
+-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++    #[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_env = "ohos")))]
+     pub fn pthread_mutexattr_setrobust(
+         attr: *mut crate::pthread_mutexattr_t,
+         robustness: c_int,
+@@ -252,6 +262,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -264,6 +275,7 @@
+         target_os = "android",
+         target_os = "emscripten",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re",
+         target_vendor = "apple",
+     ))]
+@@ -273,7 +285,7 @@
+     ) -> c_int;
+ 
+     // FIXME(1.0): These shoul be combined to the version that takes an optional unsafe function.
+-    #[cfg(any(target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_once(control: *mut crate::pthread_once_t, routine: extern "C" fn()) -> c_int;
+     #[cfg(target_vendor = "apple")]
+     pub fn pthread_once(
+@@ -285,6 +297,7 @@
+         target_os = "android",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_vendor = "apple",
+     ))]
+     pub fn pthread_setschedparam(
+@@ -293,30 +306,30 @@
+         param: *const crate::sched_param,
+     ) -> c_int;
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_setschedprio(native: crate::pthread_t, priority: c_int) -> c_int;
+ 
+     // FIXME(reorg): In recent POSIX versions, this is a signal.h function and not required
+     // in pthread.
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_sigmask(
+         how: c_int,
+         set: *const crate::sigset_t,
+         oldset: *mut crate::sigset_t,
+     ) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_destroy(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_init(lock: *mut crate::pthread_spinlock_t, pshared: c_int) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_lock(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_trylock(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ 
+-    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux"))]
++    #[cfg(any(target_os = "android", target_os = "l4re", target_os = "linux", target_os = "kellos"))]
+     pub fn pthread_spin_unlock(lock: *mut crate::pthread_spinlock_t) -> c_int;
+ }
+--- a/vendor/libc-0.2.180/src/new/mod.rs
++++ b/vendor/libc-0.2.180/src/new/mod.rs
+@@ -87,7 +87,7 @@
+     } else if #[cfg(target_os = "l4re")] {
+         mod l4re;
+         // pub(crate) use l4re::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         mod linux_uapi;
+         pub(crate) use linux_uapi::*;
+     } else if #[cfg(target_os = "netbsd")] {
+@@ -175,7 +175,7 @@
+ cfg_if! {
+     if #[cfg(target_os = "android")] {
+         pub use sys::socket::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         pub use linux::can::bcm::*;
+         pub use linux::can::j1939::*;
+         pub use linux::can::raw::*;
+@@ -224,7 +224,8 @@
+             target_os = "android",
+             target_os = "emscripten",
+             target_os = "l4re",
+-            target_os = "linux"
++            target_os = "linux",
++            target_os = "kellos"
+         ))]
+         pub use pthread::*;
+         pub use unistd::*;
+--- /dev/null
++++ b/vendor/libc-0.2.180/src/unix/kellos/mod.rs
+@@ -0,0 +1,14 @@
++//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
++//!
++//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
++//! the Linux x86_64 one, and whose C library is a musl fork (the Kellos libc): the
++//! C types, constants and functions programs use are Linux's with musl's userland
++//! ABI. So for now this module compiles the `linux_like` definitions inside itself
++//! and re-exports them (`target_env = "musl"`). Kellos-specific definitions go here,
++//! next to that re-export (local items take precedence over the glob), as the Kellos
++//! ABI diverges from Linux's.
++
++#[path = "../linux_like/mod.rs"]
++mod linux_like;
++
++pub use self::linux_like::*;
+--- a/vendor/libc-0.2.180/src/unix/linux_like/mod.rs
++++ b/vendor/libc-0.2.180/src/unix/linux_like/mod.rs
+@@ -948,7 +948,7 @@
+ pub const TCP_MD5SIG: c_int = 14;
+ cfg_if! {
+     if #[cfg(all(
+-        target_os = "linux",
++        any(target_os = "linux", target_os = "kellos"),
+         any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+     ))] {
+         // WARN: deprecated
+@@ -2186,7 +2186,7 @@
+     if #[cfg(target_os = "emscripten")] {
+         mod emscripten;
+         pub use self::emscripten::*;
+-    } else if #[cfg(target_os = "linux")] {
++    } else if #[cfg(any(target_os = "linux", target_os = "kellos"))] {
+         mod linux;
+         pub use self::linux::*;
+         mod linux_l4re_shared;
+--- a/vendor/libc-0.2.180/src/unix/mod.rs
++++ b/vendor/libc-0.2.180/src/unix/mod.rs
+@@ -753,17 +753,17 @@
+     pub fn snprintf(s: *mut c_char, n: size_t, format: *const c_char, ...) -> c_int;
+     pub fn sprintf(s: *mut c_char, format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_fscanf"
+     )]
+     pub fn fscanf(stream: *mut crate::FILE, format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_scanf"
+     )]
+     pub fn scanf(format: *const c_char, ...) -> c_int;
+     #[cfg_attr(
+-        all(target_os = "linux", not(target_env = "uclibc")),
++        all(any(target_os = "linux", target_os = "kellos"), not(target_env = "uclibc")),
+         link_name = "__isoc99_sscanf"
+     )]
+     pub fn sscanf(s: *const c_char, format: *const c_char, ...) -> c_int;
+@@ -1424,7 +1424,7 @@
+     #[cfg_attr(
+         any(
+             all(
+-                target_os = "linux",
++                any(target_os = "linux", target_os = "kellos"),
+                 not(any(target_env = "musl", target_env = "ohos"))
+             ),
+             target_os = "freebsd",
+@@ -2367,6 +2367,9 @@
+     if #[cfg(target_env = "newlib")] {
+         mod newlib;
+         pub use self::newlib::*;
++    } else if #[cfg(target_os = "kellos")] {
++        mod kellos;
++        pub use self::kellos::*;
+     } else if #[cfg(any(
+         target_os = "linux",
+         target_os = "l4re",
