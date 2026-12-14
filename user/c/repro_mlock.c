@@ -4,9 +4,10 @@
  * rescanned the whole page-cache LRU (shared anonymous pages live there) with
  * interrupts off: the machine froze for minutes and SIGKILL had no effect.
  * Passes if the child dies promptly on SIGKILL (and the kernel doesn't panic freeing
- * that much memory when none is left). The longest stall of the parent's 10 ms sleeps is
- * printed but not checked: CPU 0's timers still run seconds late while the child
- * populates (open, fuzz/bugs/trinity "timer softirq late during populate"). */
+ * that much memory when none is left), and if the parent's 10 ms sleeps never stall
+ * for long meanwhile: system calls run with interrupts off, and the populate let none
+ * in, so with the child on CPU 0 (which runs the kernel timers) every sleep's wakeup
+ * waited ~5 s for the populate to end (fuzz/bugs/trinity 6a18be250f). */
 #include "sys.h"
 
 #define SYS_mlock 149
@@ -58,7 +59,8 @@ int main(int argc, char **argv) {
     long dt = now_ms() - t0;
     munmap(p, len);
     print("repro_mlock: killed after "); print_num(dt); print(" ms, longest stall "); print_num(worst); print(" ms\n");
-    if (dt > 2000) { print("repro_mlock: FAILED\n"); return 1; }
+    if (dt > 2000) { print("repro_mlock: FAILED (kill)\n"); return 1; }
+    if (worst > 500) { print("repro_mlock: FAILED (timers late)\n"); return 1; }
     print("repro_mlock: ok\n");
     return 0;
 }

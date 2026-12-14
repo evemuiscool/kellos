@@ -825,8 +825,19 @@ pub fn fatal_signal_pending() -> bool {
 
 /// The kernel isn't preemptible: a loop that can run for long calls this to let other
 /// tasks have the CPU when the timer or a wakeup asked for it (Linux's cond_resched).
+///
+/// System calls run with interrupts off, so a long one never sees its own CPU's timer
+/// interrupt: the tick that would ask for the reschedule, and, on CPU 0, every kernel
+/// timer (sleep wakeups), waited until the call slept or returned (seconds for a big
+/// mlock populate). This is a point where sleeping is allowed, so interrupts are too:
+/// let pending ones in (they run their softirqs on the way out, nothing being held).
 pub fn cond_resched() {
-    if crate::sync::percpu::need_resched() && !crate::sync::percpu::in_atomic() && sched_running() { schedule(); }
+    if crate::sync::percpu::in_atomic() { return; }
+    if !interrupts::are_enabled() {
+        // STI's one-instruction shadow: pending interrupts are taken after the NOP.
+        unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack)); }
+    }
+    if crate::sync::percpu::need_resched() && sched_running() { schedule(); }
 }
 
 /// Is anything waiting to run? (The idle loop.)

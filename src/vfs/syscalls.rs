@@ -249,14 +249,27 @@ fn put(ptr: u64, bytes: &[u8]) -> SysResult {
 /// reads and writes go through a kernel buffer of at most this much at a time.
 const CHUNK: usize = 256 * 1024;
 
+/// The most one read/write/sendfile moves (Linux's MAX_RW_COUNT: 2 GiB less a page);
+/// asking for more is not an error, the call is just short.
+pub(crate) const MAX_RW_COUNT: u64 = 0x7fff_f000;
+
+/// Between chunks of a long copy: give up the CPU if asked to, and stop (with what is
+/// done so far) if the task is being killed: /dev/zero -> /dev/null moves 2 GiB a call.
+fn copy_should_stop() -> bool {
+    crate::process::cond_resched();
+    crate::process::fatal_signal_pending()
+}
+
 /// Read up to `len` bytes to user memory at `buf` by calling `read(kbuf, done)` a
 /// chunk at a time. Only `more` files (regular files and block devices, where reading
 /// again can't block) are read past a first full chunk; others return short.
 pub(crate) fn read_to_user(buf: u64, len: u64, more: bool, mut read: impl FnMut(&mut [u8], u64) -> Result<usize>) -> SysResult {
+    let len = len.min(MAX_RW_COUNT);
     check_user(buf, len, true)?;
     let mut k = alloc::vec![0u8; (len as usize).min(CHUNK)];
     let mut done = 0u64;
     loop {
+        if done > 0 && copy_should_stop() { break; }
         let want = ((len - done) as usize).min(k.len());
         let n = match read(&mut k[..want], done) { Ok(n) => n, Err(e) if done == 0 => return Err(e), Err(_) => break };
         if let Err(e) = copy_to_user(buf + done, &k[..n]) { return if done == 0 { Err(e) } else { Ok(done) }; }
@@ -269,10 +282,12 @@ pub(crate) fn read_to_user(buf: u64, len: u64, more: bool, mut read: impl FnMut(
 /// Write `len` bytes of user memory at `buf` by calling `write(kbuf, done)` a chunk
 /// at a time, stopping at a short write.
 pub(crate) fn write_from_user(buf: u64, len: u64, mut write: impl FnMut(&[u8], u64) -> Result<usize>) -> SysResult {
+    let len = len.min(MAX_RW_COUNT);
     check_user(buf, len, false)?;
     let mut k = alloc::vec![0u8; (len as usize).min(CHUNK)];
     let mut done = 0u64;
     loop {
+        if done > 0 && copy_should_stop() { break; }
         let want = ((len - done) as usize).min(k.len());
         if let Err(e) = copy_from_user(&mut k[..want], buf + done) { return if done == 0 { Err(e) } else { Ok(done) }; }
         let n = match write(&k[..want], done) { Ok(n) => n, Err(e) if done == 0 => return Err(e), Err(_) => break };
@@ -353,9 +368,11 @@ fn sys_sendfile(out_fd: u64, in_fd: u64, offp: u64, count: u64) -> SysResult {
     let input = get_file(in_fd)?;
     let output = get_file(out_fd)?;
     let mut off = if offp != 0 { Some(read_user::<u64>(offp)?) } else { None };
+    let count = count.min(MAX_RW_COUNT);
     let mut buf = alloc::vec![0u8; 64 * 1024];
     let mut done = 0u64;
     while done < count {
+        if done > 0 && copy_should_stop() { break; }
         let want = ((count - done) as usize).min(buf.len());
         let r = match off { Some(o) => input.pread(&mut buf[..want], o), None => input.read(&mut buf[..want]) };
         let n = match r { Ok(n) => n, Err(e) if done == 0 => return Err(e), Err(_) => break };

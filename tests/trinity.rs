@@ -69,3 +69,8 @@ fn huge_times_and_lengths_do_not_overflow() { expect_ok(&["repro_timeouts"]); }
 /// refired forever, so the CPU never returned to user mode and SIGKILL had no effect.
 #[test_case]
 fn tiny_periodic_timers_do_not_starve_the_cpu() { expect_ok(&["repro_timerstorm"]); }
+
+/// sendfile /dev/zero -> /dev/null with a huge count, and big reads: the copy loops ran
+/// until the count was done (forever for 2^62) without yielding or checking SIGKILL.
+#[test_case]
+fn huge_copies_are_killable() { expect_ok(&["repro_sendfile"]); }
