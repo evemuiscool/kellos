@@ -86,7 +86,7 @@ fn c_install_shrinking_debian() {
     let script = alloc::format!(
         "mkdir -p /disk/etc && echo test > /disk/etc/kellos-installer\n\
          kellos-install plan {d} --shrink 1:2048 2>&1\n\
-         kellos-install install {d} --shrink 1:2048 2>&1 && echo INSTALL-OK\n\
+         kellos-install install {d} --shrink 1:2048 --yes 2>&1 && echo INSTALL-OK\n\
          rm -f /disk/etc/kellos-installer\n\
          cat /proc/partitions\n\
          exit 0\n", d = t.name());
