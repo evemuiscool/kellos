@@ -98,7 +98,7 @@ pub fn exited(code: u64) -> i32 { ((code & 0xff) << 8) as i32 }
 /// Linux wait status for death by signal.
 pub fn signaled(sig: u8) -> i32 { (sig & 0x7f) as i32 }
 
-pub const DEFAULT_ENV: &[&str] = &["HOME=/root", "PATH=/bin:/usr/bin:/disk/bin", "TERM=linux", "OS=kellos", "SHELL=/bin/sh", "USER=root"];
+pub const DEFAULT_ENV: &[&str] = &["HOME=/root", "PATH=/usr/local/sbin:/usr/local/bin:/bin:/usr/bin:/disk/bin", "TERM=linux", "OS=kellos", "SHELL=/bin/sh", "USER=root"];
 
 pub type Pid = u64;
 
