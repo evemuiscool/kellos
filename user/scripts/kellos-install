@@ -269,9 +269,9 @@ fat_opts="-F 32 -n KELLOS"
 
 step 50 "Writing the data partition (Rust, Firefox, git, Claude Code)"
 "$SBIN/e2image" -ra -p "$P/data.img" "$data_dev" 2>&1 | tr '\r' '\n' | tail -1
-"$SBIN/e2fsck" -f -p "$data_dev" >/dev/null 2>&1 || true
+"$SBIN/e2fsck" -f -p "$data_dev" >&2 || true
 step 80 "Growing the data filesystem to fill its partition"
-"$SBIN/resize2fs" "$data_dev" >/dev/null 2>&1 || die "resize2fs couldn't grow the data partition"
+"$SBIN/resize2fs" "$data_dev" >&2 || die "resize2fs couldn't grow the data partition"
 uuid=$(cat /proc/sys/kernel/random/uuid)
 "$SBIN/tune2fs" -U "$uuid" -L KELLOS-DATA "$data_dev" >/dev/null
 "$SBIN/e2fsck" -f -n "$data_dev" >/dev/null 2>&1 || die "the data partition fails e2fsck"
