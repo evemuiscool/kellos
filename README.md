@@ -157,6 +157,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - std::os::kellos + Kellos-only syscalls (kellos_abi_info) ✅
 - Rust std ported with explicit Kellos cfgs (no blanket Linux rewrite) ✅
 - Rust toolchain makes no raw Linux syscalls (rustix via libc) ✅
+- Native GCC 14.2 + binutils 2.44 (on the Kellos libc) ✅
+- Self-hosting: Kellos builds its own kernel, which boots ✅
 - Persistent bash history ✅
 - GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
@@ -180,6 +182,8 @@ tools/install-glibc.sh [img] [/usr/bin/prog...]   # host glibc (+ those programs
 tools/install-python.sh     # put Python on disk.img
 tools/build-kellos-toolchain.sh DIR   # native rustc/cargo for x86_64-unknown-kellos (~60 GB, hours)
 tools/install-kellos-toolchain.sh [img]   # put it on disk.img (/disk/rust)
+tools/build-kellos-gcc.sh DIR   # native GCC + binutils for Kellos (in the toolchain's DIR)
+tools/install-selfhost.sh img   # disk for building Kellos on Kellos (cargo test --test selfhost)
 tools/install-rust.sh [img] # host's rustup toolchain + gcc/ld on disk.img instead (~650 MB)
 tools/install-firefox.sh [img]   # host Firefox ESR + GTK files on disk.img (rebuilds it, ~1.1 GB)
 tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/

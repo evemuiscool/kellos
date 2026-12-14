@@ -42,7 +42,11 @@
 # IOMMU, plus an NVMe disk, an xHCI controller with a hub, and HD Audio behind it),
 # rustc* (3 GiB of RAM and, instead of the test disk, target/test-rust.img with a Rust
 # toolchain: the native one from tools/install-kellos-toolchain.sh if it has been built,
-# else the host's from tools/install-rust.sh; made when missing, used as a snapshot).
+# else the host's from tools/install-rust.sh; made when missing, used as a snapshot),
+# selfhost* (Kellos building itself, tests/selfhost.rs: 6 GiB of RAM, 8 CPUs, KVM when
+# /dev/kvm is usable, an hour, and instead of the test disk a fresh writable
+# target/test-selfhost.img from tools/install-selfhost.sh; afterwards the kernel it built
+# is taken off that disk and booted, and must reach "[serial] kernel up").
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exe="$1"; shift
@@ -110,6 +114,23 @@ if $test_mode; then
         bash "$installer" "$rust_img" >/dev/null || { echo "runner: $installer failed" >&2; exit 1; }
         echo "$installer" > "$rust_img.installer"
       fi ;;
+    selfhost*)
+      # Kellos builds itself (tests/selfhost.rs) on a disk with the native Rust toolchain,
+      # GCC, vendored crates and this source tree, written to (the runner reads the
+      # result back afterwards): made fresh every run. cache=unsafe: Kellos flushes the
+      # disk's write cache after every write, and each flush would be an fsync of this
+      # image on the host (minutes of waiting on a slow disk); the image is thrown away
+      # unless QEMU exits normally, so nothing needs those flushes.
+      mem=${KELLOS_MEM:-6G}
+      KELLOS_SMP=${KELLOS_SMP:-8}
+      KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-3600}
+      rust_img="$ROOT/target/test-selfhost.img"
+      rust_img_writable=1
+      bash "$ROOT/tools/install-selfhost.sh" "$rust_img" >/dev/null || { echo "runner: tools/install-selfhost.sh failed" >&2; exit 1; }
+      [ -w /dev/kvm ] && use_kvm=1
+      # `echo nmi | socat - UNIX-CONNECT:target/boot/selfhost-monitor.sock` dumps the
+      # tasks to the serial log if the build hangs (smp::nmi).
+      monitor_sock="$OUT/selfhost-monitor.sock" ;;
     swap*)
       # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
       mem=256M
@@ -120,6 +141,8 @@ fi
 smp="${KELLOS_SMP:-4}"
 case "$name" in *_up-*|*_up) smp=1 ;; esac
 q=(qemu-system-x86_64 -m "$mem" -smp "$smp" -serial "$serial" -no-reboot)
+[ "${use_kvm:-0}" = 1 ] && q+=(-accel kvm -cpu host)
+[ -n "${monitor_sock:-}" ] && { rm -f "$monitor_sock"; q+=(-monitor "unix:$monitor_sock,server,nowait"); }
 case "$MACHINE" in
   q35) q+=(-machine q35) ;;
   pc)  q+=(-machine pc) ;;
@@ -140,7 +163,7 @@ qmp=""
 qmp_tool=() # what drives QEMU over $qmp during the test (default: tools/qmp-keys.py)
 if $test_mode; then
   if [ -n "$fsck_img" ]; then data="file=$fsck_img,format=raw,if=ide,index=1"
-  elif [ -n "${rust_img:-}" ]; then data="file=$rust_img,format=raw,if=ide,index=1,snapshot=on"
+  elif [ -n "${rust_img:-}" ]; then data="file=$rust_img,format=raw,if=ide,index=1$([ -n "${rust_img_writable:-}" ] && echo ,cache=unsafe || echo ,snapshot=on)"
   else data="file=$ROOT/target/test-disk.img,format=raw,if=ide,index=1,snapshot=on"; fi
   q+=(-device isa-debug-exit,iobase=0xf4,iosize=0x04 -display none
       -drive "$data"
@@ -288,6 +311,28 @@ if [ "$rc" = 33 ]; then
     sound*) python3 "$ROOT/tools/wavcheck.py" "$ROOT/target/test-sound.wav" 1000:600 1500:600 2500:600 \
               || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
     fat*) "$ROOT/tools/fatcheck.sh" "$ROOT/target/test-fat.img" || { echo "runner: $name: the FAT partitions are not as the test left them" >&2; exit 1; } ;;
+    selfhost*)
+      # The kernel Kellos built: off the disk, into a boot image, and booted.
+      k="$ROOT/target/selfhost-kernel"
+      rm -f "$k"
+      PATH="$PATH:/sbin:/usr/sbin" debugfs -R "dump /src/kellos/target/x86_64-kellos/debug/kellos $k" "$rust_img" >/dev/null 2>&1
+      [ -s "$k" ] || { echo "runner: $name: no kernel at /disk/src/kellos/target/x86_64-kellos/debug/kellos" >&2; exit 1; }
+      "$IB" "$k" --uefi "$OUT/selfhost-kernel-uefi.img"
+      cp /usr/share/OVMF/OVMF_VARS_4M.fd "$OUT/selfhost-kernel-OVMF_VARS_4M.fd"
+      log="$ROOT/target/selfhost-kernel.log"
+      set +e
+      timeout --foreground 120 qemu-system-x86_64 -m 1G -smp 2 -machine q35 -no-reboot -display none \
+        $([ "${use_kvm:-0}" = 1 ] && echo "-accel kvm -cpu host") \
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" \
+        -drive "if=pflash,format=raw,unit=1,file=$OUT/selfhost-kernel-OVMF_VARS_4M.fd" \
+        -drive "format=raw,file=$OUT/selfhost-kernel-uefi.img,if=ide,index=0" \
+        -serial "file:$log" &
+      qpid=$!
+      for _ in $(seq 1 110); do grep -q 'kernel up' "$log" 2>/dev/null && break; sleep 1; done
+      kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
+      set -e
+      grep -q '\[serial\] kernel up' "$log" || { echo "runner: $name: the kernel built on Kellos did not boot (serial log: $log)" >&2; tail -20 "$log" >&2; exit 1; }
+      echo "runner: $name: the kernel built on Kellos boots ($(stat -c %s "$k") bytes; serial log: $log)" ;;
     usbstick*)
       log="$ROOT/target/${name%%-*}.usblog"
       python3 "$ROOT/tools/usblog.py" --all "$ROOT/target/test-usbstick.img" > "$log" 2>&1 || true

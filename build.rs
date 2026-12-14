@@ -19,6 +19,8 @@ fn main() {
         .env_clear()
         .env("PATH", env::var("PATH").unwrap_or_default())
         .env("HOME", env::var("HOME").unwrap_or_default())
+        // Where its cargo finds crates (offline, vendored, when Kellos builds itself).
+        .envs(env::var("CARGO_HOME").ok().map(|h| ("CARGO_HOME", h)))
         .status()
         .expect("failed to run user/build.sh");
     assert!(status.success(), "building user programs failed");
@@ -204,6 +206,9 @@ fn build_kernel_c(root: &std::path::Path) {
         "-mcmodel=kernel", "-mno-red-zone", "-mgeneral-regs-only", "-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-80387",
         "-fno-pic", "-fno-pie", "-fno-common", "-fno-strict-aliasing", "-fno-delete-null-pointer-checks",
         "-fno-omit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fcf-protection=none",
+        // Uncompressed debug info: rust-lld links these, and the native Kellos one has no
+        // zlib (GNU as compresses by default on some systems, Kellos's included).
+        "-gz=none",
         "-fno-stack-clash-protection",
         // Stack canaries against one global guard (the default is %fs:0x28, i.e. TLS).
         "-fstack-protector-strong", "-mstack-protector-guard=global",

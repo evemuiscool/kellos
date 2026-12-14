@@ -31,6 +31,11 @@ for c in rustc rust-std cargo rustfmt; do
     [ -n "$t" ] || { [ "$c" = rustfmt ] && continue; echo "install-kellos-toolchain: missing $c" >&2; exit 1; }
     tar -xJf "$t" -C "$stage/unpack"
 done
+# Optional, for building Kellos itself on Kellos (tests/selfhost.rs): the standard
+# library's source (-Zbuild-std) and core/alloc for x86_64-unknown-none.
+for t in "$dist"/rust-src-*.tar.xz "$dist"/rust-std-*-x86_64-unknown-none.tar.xz; do
+    [ -f "$t" ] && tar -xJf "$t" -C "$stage/unpack"
+done
 # Each tarball is <name>/<component>/{bin,lib,...} plus installer files: merge the
 # components into one prefix, as their install.sh would.
 for comp in "$stage"/unpack/*/*/; do

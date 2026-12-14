@@ -6,7 +6,9 @@ license = "GPL-2.0-only"
 
 [dependencies]
 bootloader_api = "0.11.17"
-x86_64 = "0.15"
+# Not the "step_trait" feature (in "nightly"): its Step impls track nightly's trait and
+# break on the native Kellos toolchain (Rust 1.95), and the kernel does not use Step.
+x86_64 = { version = "0.15", default-features = false, features = ["instructions", "abi_x86_interrupt", "asm_const", "const_fn"] }
 spin = "0.9"
 pic8259 = "0.11"
 pc-keyboard = "0.8"

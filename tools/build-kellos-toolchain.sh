@@ -21,7 +21,9 @@
 #   6. x.py dist: LLVM + stage 1 rustc for this machine, then LLVM, rustc, cargo, rustfmt,
 #      rust-lld cross-compiled for Kellos, and std for Kellos
 #
-# The result is <work-dir>/build/dist/{rustc,rust-std,cargo,rustfmt}-*-x86_64-unknown-kellos.tar.xz;
+# The result is <work-dir>/build/dist/{rustc,rust-std,cargo,rustfmt}-*-x86_64-unknown-kellos.tar.xz,
+# rust-std-*-x86_64-unknown-none.tar.xz and rust-src-*.tar.xz (for -Zbuild-std: the
+# kernel builds on Kellos with them);
 # tools/install-kellos-toolchain.sh puts them on a disk image.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -101,5 +103,5 @@ sed "s|@WORK@|$W|g; s|@JOBS@|$jobs|g" "$here/kellos-toolchain/bootstrap.toml.in"
 
 # 6. Build
 cd "$src"
-PATH=$W/cmake/bin:$PATH run python3 x.py dist rustc rust-std cargo rustfmt
+PATH=$W/cmake/bin:$PATH run python3 x.py dist rustc rust-std cargo rustfmt rust-src
 ls -la "$W"/build/dist/*kellos*
