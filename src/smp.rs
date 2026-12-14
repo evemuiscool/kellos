@@ -96,7 +96,9 @@ pub fn nmi() {
     // `nmi` in the QEMU monitor reaches every CPU: CPU 0 dumps the tasks (hung-task
     // debugging), every CPU says where it was.
     serial_println!("[nmi] cpu {}: NMI", cpu_id());
-    if cpu_id() == 0 { process::dump_tasks(); }
+    crate::lapic::dump_state();
+    // The timer state first: the task list takes a while to print.
+    if cpu_id() == 0 { crate::timer::dump_state(); process::dump_tasks(); }
 }
 
 // ---------------- AP startup ----------------

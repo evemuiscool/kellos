@@ -285,3 +285,17 @@ pub fn arm_oneshot_ns(ns: u64) {
 pub fn max_oneshot_ns() -> u64 {
     match timer_hz() { 0 => 1_000_000_000, hz => (u32::MAX as u128 * 1_000_000_000 / hz as u128) as u64 }
 }
+
+/// Hung-task debugging (the NMI dump, smp::nmi): this CPU's in-service and pending
+/// vectors, priority and timer state. A vector stuck in service (a missed EOI) blocks
+/// every vector of its priority class and below on this CPU.
+pub fn dump_state() {
+    let vecs = |base: u32| -> alloc::vec::Vec<u32> {
+        (0..8u32).flat_map(|i| { let w = read(base + i * 0x10); (0..32u32).filter(move |b| w & (1 << b) != 0).map(move |b| i * 32 + b) }).collect()
+    };
+    let deadline = unsafe { x86_64::registers::model_specific::Msr::new(IA32_TSC_DEADLINE).read() };
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    crate::serial_println!("[lapic] cpu {} isr {:?} irr {:?} tpr {:#x} lvt_timer {:#x} tsc_deadline {} ({:+} tsc ticks from now)",
+        crate::sync::percpu::cpu_id(), vecs(0x100), vecs(0x200), read(TPR), read(LVT_TIMER),
+        deadline, if deadline == 0 { 0 } else { deadline as i128 - tsc as i128 });
+}

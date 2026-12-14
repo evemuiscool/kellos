@@ -391,3 +391,21 @@ pub fn irq_enter_hook() {
     TICKS.fetch_max(due, Ordering::Relaxed);
     program_next();
 }
+
+/// Hung-task debugging (the NMI dump, smp::nmi): the clock-event and timer state.
+/// Locks are only tried.
+pub fn dump_state() {
+    let now = monotonic_ns();
+    let rel = |t: u64| if t == u64::MAX { alloc::string::String::from("none") } else { alloc::format!("{:+} us", (t as i128 - now as i128) / 1000) };
+    crate::serial_println!("[timer] mode {} fired {} now {} ns", mode_name(), FIRED.load(Ordering::Relaxed), now);
+    for i in (0..64).filter(|&i| percpu::is_online(i)) {
+        let c = percpu::cpu(i);
+        crate::serial_println!("[timer] cpu {} next_event {} tick_stopped {} last_tick {} softirq_pending {:#x}", i,
+            rel(c.next_event.load(Ordering::Relaxed)), c.tick_stopped.load(Ordering::Relaxed) as u8,
+            c.last_tick.load(Ordering::Relaxed), c.softirq_pending.load(Ordering::Relaxed));
+    }
+    match BASE.try_lock() {
+        Some(mut b) => { let live = b.live; let e = earliest(&mut b); crate::serial_println!("[timer] live {} earliest {}", live, rel(e.unwrap_or(u64::MAX))); }
+        None => crate::serial_println!("[timer] base lock busy"),
+    }
+}
