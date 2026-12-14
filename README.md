@@ -68,8 +68,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - `/proc/sys` (incl. `vm/drop_caches`) ✅
 - `/dev` ✅
 - ext2 read/write ✅
+- ext3 read/write, journalled (ordered data, jbd2 format; survives power cuts) ✅
 - ext3 / ext4 read-only (journal replayed in memory) ✅
-- ext3 / ext4 writing ❌
+- ext4 writing ❌
 - FAT12 / FAT16 / FAT32 read/write (`vfat`, `msdos`) ✅
 - Long file names on FAT ✅
 - exFAT, NTFS ❌
@@ -235,7 +236,10 @@ scratch disks from `tools/mktestdisks.sh`, a 4 KiB-sector namespace, a GPT disk)
 `ramdisk`, `xhci` (two USB keyboards, one behind a hub, typed on by `tools/qmp-keys.py`; also read through evdev),
 `mouse` (the PS/2 mouse and two USB mice, one behind a hub, moved by `tools/qmp-mouse.py`; `mousetest` reads them),
 `igb`, `iommu` (QEMU's AMD IOMMU, with NVMe, xHCI and HD Audio behind it), `nohw_q35` (no 8042, PIT, HPET, VGA or NIC), `ext4_ro` (a GPT disk of ext3/ext4
-filesystems from `tools/mkexttest.sh`, one with a journal to replay), `fat` (FAT12/16/32 partitions from
+filesystems from `tools/mkexttest.sh`, one with a journal to replay), `fsck*` (a fresh
+ext2 scratch disk, checked with `e2fsck -fn` afterwards; `fsck3*` the same on ext3: `fsck3_crash`
+pulls the plug mid-stress and must be clean once e2fsck replays the journal, `fsck3_replay` has
+Kellos replay it instead), `fat` (FAT12/16/32 partitions from
 `tools/mkfattest.sh`, written to, then checked with `fsck.fat -n` and mtools by `tools/fatcheck.sh`;
 mtools comes from `tools/get-mtools.sh` if it is not installed), `usbstick*` (a USB
 stick with a log partition; the runner reads it back with `tools/usblog.py`).
