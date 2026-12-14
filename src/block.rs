@@ -15,14 +15,23 @@
 //! - `register` decides that flag; the driver's `write_sectors` is only reachable
 //!   through `BlockDevice::write`, which refuses before any driver code runs. (The
 //!   AHCI/NVMe drivers check a copy of the flag as well, as a second line of defence.)
-//! - A USB disk (`DiskKind::Usb`) is read-only the same way, with two exceptions, both
-//!   GPT partitions matched by name *and* our own type GUID:
-//!   - `KELLOS-LOG` (`GUID_KELLOS_LOG`), which tools/mkusb.sh puts on the boot stick
-//!     for the kernel log (logdisk.rs), and
-//!   - `KELLOS-DATA` (`GUID_KELLOS_DATA`), which tools/flashusb.sh adds to the stick:
-//!     the ext2 filesystem that keeps /root between boots (ext2::mount_data).
+//! - A USB disk (`DiskKind::Usb`) is read-only the same way.
+//! - On either kind, Kellos's own partitions are the exceptions (`identify`):
+//!   - GPT: `KELLOS-LOG` (`GUID_KELLOS_LOG`), which tools/mkusb.sh puts on the boot
+//!     stick for the kernel log (logdisk.rs), and `KELLOS-DATA` (`GUID_KELLOS_DATA`),
+//!     the ext2/ext3 filesystem persist.rs mounts at /data. Name *and* our own type
+//!     GUID must match.
+//!   - MBR (the internal NVMe, where Debian's GRUB needs the MBR): a primary or
+//!     logical partition of type `MBR_KELLOS_DATA` (0x7F, the "alternative OS
+//!     development" type no Linux or Windows tool makes by itself) *and* holding ext2
+//!     magic with the volume label `KELLOS-DATA`, not overlapping any other partition
+//!     or sector 0. MBR has no room for names, so the label stands in for one. No log
+//!     partition on MBR (the disk has four primaries at most; the log stays on the
+//!     USB stick).
 //!   Their sectors become the disk's *write windows*; nothing outside them is ever
-//!   written. Only the first partition of each kind on a disk counts.
+//!   written: not the MBR, the partition table, the other OS's partitions or swap.
+//!   Only the first partition of each kind on a disk counts. The drivers get the same
+//!   windows (`BlockDriver::set_write_windows`) and check them again.
 //! - Partitions inherit their disk's flag and write through the disk's `BlockDevice`.
 //! - The RAM disk (`DiskKind::Ram`) is always writable: it is a copy in memory.
 //!
@@ -66,6 +75,12 @@ pub trait BlockDriver: Send + Sync {
     fn gpt_name(&self) -> Option<String> { None }
     /// For partitions: the GPT partition type GUID (as stored).
     fn gpt_type(&self) -> Option<[u8; 16]> { None }
+    /// For partitions: the MBR partition type byte.
+    fn mbr_type(&self) -> Option<u8> { None }
+    /// The disk's write windows (see the module docs), given once by `wrap` when the
+    /// disk itself is read-only: drivers of real disks refuse writes outside them as a
+    /// second line of defence. The default ignores them (RAM disk, partitions).
+    fn set_write_windows(&self, _windows: &[(u64, u64)]) {}
     /// Make completed writes durable: flush the device's volatile write cache (ATA
     /// FLUSH CACHE, NVMe FLUSH, SCSI SYNCHRONIZE CACHE). Writes themselves don't
     /// flush; the block layer calls this only where durability is promised (fsync,
@@ -83,6 +98,34 @@ pub struct BlockDevice {
     write_windows: spin::Once<Vec<(u64, u64)>>,
     /// Written to since the last flush began: a flush of a clean device is skipped.
     dirty: AtomicBool,
+    /// For partitions: which of Kellos's own partitions this is, if any (`identify`).
+    role: Option<Role>,
+}
+
+/// A driver's copy of its disk's write windows (`BlockDriver::set_write_windows`),
+/// for the drivers' own check: a write to a read-only disk must lie inside one.
+pub struct DriverWindows(spin::Once<Vec<(u64, u64)>>);
+
+impl DriverWindows {
+    pub const fn new() -> Self { DriverWindows(spin::Once::new()) }
+    pub fn set(&self, w: &[(u64, u64)]) { self.0.call_once(|| w.to_vec()); }
+    /// Does `[lba, lba + sectors)` lie inside one window?
+    pub fn allows(&self, lba: u64, sectors: u64) -> bool {
+        self.0.get().is_some_and(|v| v.iter().any(|&(f, c)| lba >= f && lba.checked_add(sectors).is_some_and(|e| e <= f + c)))
+    }
+    /// Any windows at all (then flushes are allowed: they write nothing themselves).
+    pub fn any(&self) -> bool { self.0.get().is_some_and(|v| !v.is_empty()) }
+}
+
+impl Default for DriverWindows { fn default() -> Self { Self::new() } }
+
+/// Kellos's own partitions: the only ones written on real hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The kernel log (logdisk.rs).
+    KellosLog,
+    /// The persistent data filesystem (persist.rs mounts it at /data).
+    KellosData,
 }
 
 impl BlockDevice {
@@ -95,8 +138,12 @@ impl BlockDevice {
             DiskKind::Ram => false,
             DiskKind::Partition => parent_ro,
         };
-        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new(), dirty: AtomicBool::new(false) }
+        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new(), dirty: AtomicBool::new(false), role: None }
     }
+
+    /// Which of Kellos's own partitions this is (log or data), if any. Decided by
+    /// `wrap` from the partition table and, on MBR, the filesystem label.
+    pub fn role(&self) -> Option<Role> { self.role }
 
     pub fn name(&self) -> String { self.drv.name() }
     pub fn sectors(&self) -> u64 { self.drv.sectors() }
@@ -105,6 +152,7 @@ impl BlockDevice {
     pub fn label(&self) -> Option<String> { self.drv.label() }
     pub fn gpt_name(&self) -> Option<String> { self.drv.gpt_name() }
     pub fn gpt_type(&self) -> Option<[u8; 16]> { self.drv.gpt_type() }
+    pub fn mbr_type(&self) -> Option<u8> { self.drv.mbr_type() }
     /// Writes refused (see the module docs), apart from the write window.
     pub fn read_only(&self) -> bool { self.read_only }
     /// The write windows of a read-only disk (empty for most).
@@ -242,23 +290,74 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
     if d.kind() != DiskKind::Partition {
         match scan_partitions(&d) {
             Ok(parts) => {
+                let ranges: Vec<(u32, u64, u64)> = parts.iter().map(|p| (p.index, p.start, p.count)).collect();
                 let (mut log, mut data) = (false, false);
                 let mut windows = Vec::new();
                 for p in parts {
-                    let usb = d.kind() == DiskKind::Usb;
-                    let w = if usb && !log && is_log_partition(&p.scheme) { log = true; true }
-                        else if usb && !data && is_data_partition(&p.scheme) { data = true; true }
-                        else { false };
-                    if w { windows.push((p.start, p.count)); }
-                    out.push(Arc::new(BlockDevice::new(Arc::new(p), d.read_only() && !w)));
+                    let role = match identify(&d, &p, &ranges) {
+                        Some(Role::KellosLog) if !log => { log = true; Some(Role::KellosLog) }
+                        Some(Role::KellosData) if !data => { data = true; Some(Role::KellosData) }
+                        Some(r) => {
+                            crate::serial_println!("[block] {}-part{}: a second {:?} partition, ignored", d.name(), p.index, r);
+                            None
+                        }
+                        None => None,
+                    };
+                    if role.is_some() { windows.push((p.start, p.count)); }
+                    let mut pd = BlockDevice::new(Arc::new(p), d.read_only() && role.is_none());
+                    pd.role = role;
+                    out.push(Arc::new(pd));
                 }
-                if !windows.is_empty() { d.write_windows.call_once(|| windows); }
+                if !windows.is_empty() {
+                    if d.read_only() { d.drv.set_write_windows(&windows); }
+                    d.write_windows.call_once(|| windows);
+                }
             }
             Err(e) => crate::serial_println!("[block] {}: partition table unreadable ({})", d.name(), e),
         }
     }
     (d, out)
 }
+
+/// Is partition `p` of disk `d` one of Kellos's own (see the module docs)? `all` is
+/// every partition of the disk as (index, start, count), for the overlap check.
+pub fn identify(d: &BlockDevice, p: &Partition, all: &[(u32, u64, u64)]) -> Option<Role> {
+    if is_log_partition(&p.scheme) { return Some(Role::KellosLog); }
+    if is_data_partition(&p.scheme) { return Some(Role::KellosData); }
+    let Scheme::Mbr { ty: MBR_KELLOS_DATA } = p.scheme else { return None };
+    let end = p.start.checked_add(p.count)?;
+    if p.start == 0 || end > d.sectors() { return None; }
+    // An extended partition contains its logicals; any other overlap is a broken table.
+    let overlaps = all.iter().any(|&(i, s, c)| i != p.index && s < end && p.start < s + c
+        && !(is_extended_index(all, i) && s <= p.start && end <= s + c));
+    if overlaps {
+        crate::serial_println!("[block] {}-part{}: type {:#04x} overlaps another partition: not writable", d.name(), p.index, MBR_KELLOS_DATA);
+        return None;
+    }
+    // The ext2 superblock: magic and the volume label.
+    let mut sb = alloc::vec![0u8; 1024];
+    d.read(p.start + 2, &mut sb).ok()?;
+    let magic = le16(&sb, 56);
+    let label = &sb[120..136];
+    let want = DATA_PARTITION_NAME.as_bytes();
+    let label_ok = &label[..want.len()] == want && label[want.len()..].iter().all(|&b| b == 0);
+    if magic == 0xEF53 && label_ok { return Some(Role::KellosData) }
+    crate::serial_println!("[block] {}-part{}: type {:#04x} but no ext2 labelled {}: not writable", d.name(), p.index, MBR_KELLOS_DATA, DATA_PARTITION_NAME);
+    None
+}
+
+/// Is entry `i` an extended partition (one that holds logicals: index 5 and up)?
+fn is_extended_index(all: &[(u32, u64, u64)], i: u32) -> bool {
+    i <= 4 && all.iter().any(|&(j, ..)| j >= 5) && {
+        let (_, s, c) = *all.iter().find(|&&(j, ..)| j == i).unwrap();
+        all.iter().filter(|&&(j, ..)| j >= 5).all(|&(_, ls, lc)| s <= ls && ls + lc <= s + c)
+    }
+}
+
+/// The MBR partition type of a Kellos data partition: 0x7F, listed as "reserved for
+/// individual or local use and temporary or experimental projects" (Alternative OS
+/// Development Partition Standard). `sfdisk --part-type DISK N 7f` sets it.
+pub const MBR_KELLOS_DATA: u8 = 0x7F;
 
 /// The kernel-log partition tools/mkusb.sh makes: name and type must both match.
 pub fn is_log_partition(s: &Scheme) -> bool {
@@ -334,6 +433,7 @@ impl BlockDriver for Partition {
     fn label(&self) -> Option<String> {
         Some(match &self.scheme {
             Scheme::Gpt { type_guid, name } => alloc::format!("gpt \"{}\" {}", name, guid_type_name(type_guid)),
+            Scheme::Mbr { ty } if *ty == MBR_KELLOS_DATA => alloc::format!("mbr type {:#04x} (kellos data?)", ty),
             Scheme::Mbr { ty } => alloc::format!("mbr type {:#04x}", ty),
         })
     }
@@ -342,6 +442,9 @@ impl BlockDriver for Partition {
     }
     fn gpt_type(&self) -> Option<[u8; 16]> {
         match &self.scheme { Scheme::Gpt { type_guid, .. } => Some(*type_guid), _ => None }
+    }
+    fn mbr_type(&self) -> Option<u8> {
+        match &self.scheme { Scheme::Mbr { ty } => Some(*ty), _ => None }
     }
     fn flush(&self) -> Result<(), &'static str> { self.disk.flush() }
 }
@@ -405,18 +508,46 @@ pub fn parse_table(sectors: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<
         if protective { return Err("protective MBR but no valid GPT header"); }
         return Ok(Vec::new());
     }
-    // MBR primaries (extended partitions are listed but not followed).
+    // MBR primaries, then the logical partitions in the first extended one (numbered
+    // from 5, as Linux does).
     let mut v = Vec::new();
+    let mut extended = None;
     for i in 0..4 {
         let e = &mbr[446 + 16 * i..446 + 16 * i + 16];
         let (ty, start, count) = (e[4], le32(e, 8) as u64, le32(e, 12) as u64);
         if ty == 0 || count == 0 { continue; }
         if e[0] & 0x7F != 0 { return Ok(Vec::new()); } // boot flag must be 0x00/0x80: not an MBR (a VBR/filesystem)
-        if start + count > sectors { continue; }
+        if start == 0 || start + count > sectors { continue; }
+        if is_extended_type(ty) && extended.is_none() { extended = Some((start, count)); }
         v.push(Entry { index: i as u32 + 1, start, count, scheme: Scheme::Mbr { ty } });
+    }
+    if let Some((ext_start, ext_count)) = extended {
+        // Each EBR: entry 0 is the logical (relative to the EBR), entry 1 links to the
+        // next EBR (relative to the extended partition). Bounded, and loops are cut.
+        let mut ebr = ext_start;
+        let mut index = 5;
+        let mut seen = Vec::new();
+        while index < 5 + 128 && !seen.contains(&ebr) {
+            seen.push(ebr);
+            let b = read(ebr, 1)?;
+            if b[510] != 0x55 || b[511] != 0xAA { break; }
+            let (e0, e1) = (&b[446..462], &b[462..478]);
+            let (ty, rel, count) = (e0[4], le32(e0, 8) as u64, le32(e0, 12) as u64);
+            if ty != 0 && count != 0 {
+                let start = ebr + rel;
+                if rel != 0 && start + count <= ext_start + ext_count { v.push(Entry { index, start, count, scheme: Scheme::Mbr { ty } }); }
+                index += 1;
+            }
+            let (nty, next) = (e1[4], le32(e1, 8) as u64);
+            if nty == 0 || !is_extended_type(nty) || next == 0 || next >= ext_count { break; }
+            ebr = ext_start + next;
+        }
     }
     Ok(v)
 }
+
+/// DOS extended, Windows extended (LBA), Linux extended.
+fn is_extended_type(ty: u8) -> bool { matches!(ty, 0x05 | 0x0F | 0x85) }
 
 fn parse_gpt(hdr_lba: u64, sectors: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, &'static str>) -> Result<Option<Vec<Entry>>, &'static str> {
     let h = read(hdr_lba, 1)?;
@@ -511,6 +642,34 @@ fn gpt_and_mbr_tables_parse() {
     m[510] = 0x55; m[511] = 0xAA;
     let mut rd = |lba: u64, n: usize| Ok(m[lba as usize * SECTOR..(lba as usize + n) * SECTOR].to_vec());
     assert_eq!(parse_table(4096, &mut rd).unwrap(), alloc::vec![Entry { index: 1, start: 2048, count: 1000, scheme: Scheme::Mbr { ty: 0x83 } }]);
+    // The extended chain: a primary, an extended partition holding two logicals
+    // (EBRs linked relative to the extended start), and a loop that must be cut.
+    let mut m = alloc::vec![0u8; 8192 * SECTOR];
+    let put = |m: &mut Vec<u8>, sec: usize, slot: usize, ty: u8, start: u32, count: u32| {
+        let o = sec * SECTOR + 446 + 16 * slot;
+        m[o + 4] = ty;
+        m[o + 8..o + 12].copy_from_slice(&start.to_le_bytes());
+        m[o + 12..o + 16].copy_from_slice(&count.to_le_bytes());
+        m[sec * SECTOR + 510] = 0x55; m[sec * SECTOR + 511] = 0xAA;
+    };
+    put(&mut m, 0, 0, 0x83, 2048, 2048);
+    put(&mut m, 0, 1, 0x05, 4096, 4096);
+    put(&mut m, 0, 2, 0x7F, 1024, 1024);
+    put(&mut m, 4096, 0, 0x82, 2048, 1024); // logical 5 at 4096 + 2048
+    put(&mut m, 4096, 1, 0x05, 1024, 2048); // next EBR at 4096 + 1024
+    put(&mut m, 5120, 0, 0x83, 64, 512);    // logical 6 at 5120 + 64
+    put(&mut m, 5120, 1, 0x05, 0x10000, 1); // next EBR past the extended partition: end
+    let mut rd = |lba: u64, n: usize| Ok(m[lba as usize * SECTOR..(lba as usize + n) * SECTOR].to_vec());
+    let v = parse_table(8192, &mut rd).unwrap();
+    let got: Vec<(u32, u64, u64, Scheme)> = v.into_iter().map(|e| (e.index, e.start, e.count, e.scheme)).collect();
+    assert_eq!(got, alloc::vec![
+        (1, 2048, 2048, Scheme::Mbr { ty: 0x83 }), (2, 4096, 4096, Scheme::Mbr { ty: 0x05 }),
+        (3, 1024, 1024, Scheme::Mbr { ty: 0x7F }), (5, 6144, 1024, Scheme::Mbr { ty: 0x82 }),
+        (6, 5184, 512, Scheme::Mbr { ty: 0x83 })]);
+    put(&mut m, 5120, 1, 0x05, 0, 1); // links back to the first EBR: a loop, cut
+    put(&mut m, 5120, 1, 0x05, 1024, 1); // links to itself
+    let mut rd = |lba: u64, n: usize| Ok(m[lba as usize * SECTOR..(lba as usize + n) * SECTOR].to_vec());
+    assert_eq!(parse_table(8192, &mut rd).unwrap().len(), 5);
     // A bare ext2 filesystem (no 55AA at 510): no partitions.
     let z = alloc::vec![0u8; 4096 * SECTOR];
     let mut rd = |lba: u64, n: usize| Ok(z[lba as usize * SECTOR..(lba as usize + n) * SECTOR].to_vec());

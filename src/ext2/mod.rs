@@ -1935,22 +1935,63 @@ static KEEP: SpinLockNoIrq<Option<(Arc<SuperBlock>, InodeRef)>> = SpinLockNoIrq:
 
 // ---------------- /root (the stick's data partition) ----------------
 
-/// The partition that may be mounted at /root: GPT name `KELLOS-DATA` with our data
-/// type GUID (`block::is_data_partition`), writable (on real hardware the block layer
-/// makes it writable only on a USB disk), holding ext2.
+/// A partition that may be mounted at /data: one the block layer identified as
+/// Kellos's data partition (`block::identify`: GPT `KELLOS-DATA` with our data type
+/// GUID, or MBR type 0x7F holding ext2 labelled `KELLOS-DATA`), writable (on real
+/// hardware only its own sectors are), holding ext2.
 pub fn is_data_device(d: &BlockDevice) -> bool {
-    d.kind() == DiskKind::Partition
-        && d.gpt_name().as_deref() == Some(crate::block::DATA_PARTITION_NAME)
-        && d.gpt_type() == Some(crate::block::GUID_KELLOS_DATA)
-        && !d.read_only()
-        && has_ext2(d)
+    d.kind() == DiskKind::Partition && d.role() == Some(crate::block::Role::KellosData) && !d.read_only() && has_ext2(d)
 }
 
-/// Mount the boot stick's data partition (tools/flashusb.sh makes it) at `target`
-/// (/data at boot, persist.rs), so the home directory and the rest survive a reboot. `None` when there is
-/// no such partition.
+/// The filesystem UUID in `d`'s ext2 superblock, as the usual text form.
+pub fn fs_uuid(d: &BlockDevice) -> Option<String> {
+    let mut sb = vec![0u8; 1024];
+    d.read(2, &mut sb).ok()?;
+    if rd16(&sb, 56) != EXT2_MAGIC { return None; }
+    let u = &sb[104..120];
+    let mut s = String::new();
+    for (i, b) in u.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) { s.push('-'); }
+        s.push_str(&alloc::format!("{:02x}", b));
+    }
+    Some(s)
+}
+
+/// Where the boot image says its data partition is: /etc/kellos-data on the
+/// filesystem at /disk (on real hardware the RAM disk, which came from the same EFI
+/// partition as the kernel), holding the data filesystem's UUID. The installer writes
+/// it, so with several data partitions attached (an internal install and a USB stick)
+/// each boot image picks its own.
+pub const DATA_HINT: &str = "/disk/etc/kellos-data";
+
+fn data_hint() -> Option<String> {
+    let buf = crate::persist::read(DATA_HINT)?;
+    let text = core::str::from_utf8(&buf).ok()?;
+    // "UUID=..." or the bare UUID; comments and blank lines ignored.
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.strip_prefix("UUID=").unwrap_or(l).to_ascii_lowercase()).next()
+}
+
+/// Pick the data partition among `cands`: the one whose UUID `hint` names, else the
+/// only one, else the first (internal disks are found before USB ones), with a warning.
+pub fn choose_data(cands: &[Arc<BlockDevice>], hint: Option<&str>) -> Option<Arc<BlockDevice>> {
+    if let Some(h) = hint {
+        if let Some(d) = cands.iter().find(|d| fs_uuid(d).as_deref() == Some(h)) { return Some(d.clone()); }
+        crate::serial_println!("[ext2] {} names {}, which isn't attached", DATA_HINT, h);
+    }
+    if cands.len() > 1 {
+        let names: Vec<String> = cands.iter().map(|d| d.name()).collect();
+        crate::serial_println!("[ext2] several data partitions ({}): using {}", names.join(", "), names[0]);
+    }
+    cands.first().cloned()
+}
+
+/// Mount the data partition (`is_data_device`, chosen by `choose_data`) at `target`
+/// (/data at boot, persist.rs), so the home directory and the rest survive a reboot.
+/// `None` when there is no such partition.
 pub fn mount_data(target: &str) -> Option<core::result::Result<String, &'static str>> {
-    let disk = crate::block::devices().into_iter().find(|d| is_data_device(d))?;
+    let cands: Vec<Arc<BlockDevice>> = crate::block::devices().into_iter().filter(|d| is_data_device(d)).collect();
+    let disk = choose_data(&cands, data_hint().as_deref())?;
     Some((|| {
         let source = alloc::format!("/dev/{}", disk.name());
         let (sb, root) = mount_dev(&disk, 0, &source).map_err(|_| "cannot mount ext2")?;

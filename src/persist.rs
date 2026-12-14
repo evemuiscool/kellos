@@ -92,7 +92,7 @@ This file is rewritten by Kellos at every boot.
 
 fn root() -> vfs::Path { mount::root_path() }
 
-fn read(path: &str) -> Option<Vec<u8>> {
+pub(crate) fn read(path: &str) -> Option<Vec<u8>> {
     let r = root();
     let f = namei::open(&r, &r, path, O_RDONLY, 0).ok()?;
     if f.inode.is_dir() { return None; }

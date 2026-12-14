@@ -25,6 +25,8 @@ pub struct Ata {
     pub sectors: u32,
     pub model: [u8; 40],
     dma: Option<BusMaster>,
+    /// On bare metal: the sectors that may still be written (block.rs).
+    windows: crate::block::DriverWindows,
 }
 
 /// The channel's bus-master registers and its PRDT.
@@ -88,7 +90,7 @@ impl Ata {
     }
 
     fn probe(io: u16, ctrl: u16, slave: bool) -> Option<Ata> {
-        let mut d = Ata { io, ctrl, slave, sectors: 0, model: [b' '; 40], dma: None };
+        let mut d = Ata { io, ctrl, slave, sectors: 0, model: [b' '; 40], dma: None, windows: crate::block::DriverWindows::new() };
         if d.status() == 0xFF { return None; } // floating bus: no controller
         outb(ctrl, 0x02); // nIEN: no interrupts
         d.select(0);
@@ -248,11 +250,12 @@ impl crate::block::BlockDriver for Ata {
     }
     fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
         // block.rs already refuses writes to physical disks on bare metal; re-check.
-        if !crate::block::real_disk_writes_allowed() { return Err("device is read-only"); }
+        if !crate::block::real_disk_writes_allowed() && !self.windows.allows(lba, (data.len() / 512) as u64) { return Err("device is read-only"); }
         Ata::write(self, u32::try_from(lba).map_err(|_| "LBA beyond LBA28")?, data)
     }
+    fn set_write_windows(&self, w: &[(u64, u64)]) { self.windows.set(w) }
     fn flush(&self) -> Result<(), &'static str> {
-        if !crate::block::real_disk_writes_allowed() { return Ok(()); }
+        if !crate::block::real_disk_writes_allowed() && !self.windows.any() { return Ok(()); }
         Ata::flush(self)
     }
     fn model(&self) -> alloc::string::String { alloc::string::String::from_utf8_lossy(&self.model).trim().into() }

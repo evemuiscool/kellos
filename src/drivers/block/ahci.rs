@@ -124,6 +124,8 @@ pub struct AhciDisk {
     sectors: u64,
     model: String,
     read_only: bool,
+    /// On a read-only disk: the sectors that may still be written (block.rs).
+    windows: block::DriverWindows,
     mem: Mutex<PortMem>,
 }
 
@@ -272,6 +274,7 @@ fn init_port(c: &Arc<Controller>, p: u8, cap: u32) -> Result<Option<AhciDisk>, &
     let mut d = AhciDisk {
         ctrl: c.clone(), port: p, sectors: 0, model: String::new(),
         read_only: !block::real_disk_writes_allowed(),
+        windows: block::DriverWindows::new(),
         mem: Mutex::new(PortMem { clb, _fis: fis, table, bounce: None }),
     };
     let mut id = alloc::vec![0u8; 512];
@@ -431,12 +434,13 @@ impl BlockDriver for AhciDisk {
     }
     fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
         // Second line of defence: block.rs refuses writes to read-only disks first.
-        if self.read_only { return Err("device is read-only"); }
         if data.len() % SECTOR != 0 { return Err("length is not a multiple of 512"); }
+        if self.read_only && !self.windows.allows(lba, (data.len() / SECTOR) as u64) { return Err("device is read-only"); }
         self.rw(lba, data.as_ptr() as *mut u8, data.len(), true)
     }
+    fn set_write_windows(&self, w: &[(u64, u64)]) { self.windows.set(w) }
     fn flush(&self) -> Result<(), &'static str> {
-        if self.read_only { return Ok(()); }
+        if self.read_only && !self.windows.any() { return Ok(()); }
         FLUSHES.fetch_add(1, Ordering::Relaxed);
         self.command(ATA_FLUSH_EXT, 0, 0, core::ptr::null_mut(), 0, Direction::ToDevice)
     }

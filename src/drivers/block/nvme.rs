@@ -124,6 +124,8 @@ pub struct Namespace {
     blocks: u64,
     lba_shift: u32,
     writes_allowed: bool,
+    /// When writes aren't allowed: the sectors that may still be written (block.rs).
+    windows: block::DriverWindows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +349,7 @@ pub fn attach(pdev: Device, index: usize) -> Result<Vec<Arc<block::BlockDevice>>
             serial_println!("[nvme] {}: namespace {} has {}-byte blocks with metadata {}: skipped", index, nsid, 1u64 << lba_shift, lbaf & 0xFFFF);
             continue;
         }
-        let ns = Namespace { ctrl: ctrl.clone(), nsid, blocks: nsze, lba_shift, writes_allowed: block::real_disk_writes_allowed() };
+        let ns = Namespace { ctrl: ctrl.clone(), nsid, blocks: nsze, lba_shift, writes_allowed: block::real_disk_writes_allowed(), windows: block::DriverWindows::new() };
         out.push(block::register(Arc::new(ns)));
     }
     if out.is_empty() {
@@ -512,12 +514,13 @@ impl BlockDriver for Namespace {
     }
     fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
         // Second line of defence: block.rs refuses writes to read-only disks first.
-        if !self.writes_allowed { return Err("device is read-only"); }
         if data.len() % SECTOR != 0 { return Err("length is not a multiple of 512"); }
+        if !self.writes_allowed && !self.windows.allows(lba, (data.len() / SECTOR) as u64) { return Err("device is read-only"); }
         self.rw(true, lba, data.as_ptr() as *mut u8, data.len())
     }
+    fn set_write_windows(&self, w: &[(u64, u64)]) { self.windows.set(w) }
     fn flush(&self) -> Result<(), &'static str> {
-        if !self.writes_allowed { return Ok(()); }
+        if !self.writes_allowed && !self.windows.any() { return Ok(()); }
         FLUSHES.fetch_add(1, Ordering::Relaxed);
         self.flush_cmd()
     }

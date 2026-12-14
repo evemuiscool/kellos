@@ -65,7 +65,7 @@ fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().u
 /// The log partition, if a stick with one is attached.
 pub fn find() -> Option<Arc<BlockDevice>> {
     block::devices().into_iter().find(|d| {
-        d.gpt_name().as_deref() == Some(block::LOG_PARTITION_NAME) && d.gpt_type() == Some(block::GUID_KELLOS_LOG) && !d.read_only()
+        d.role() == Some(block::Role::KellosLog) && !d.read_only()
     })
 }
 
