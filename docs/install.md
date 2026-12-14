@@ -58,6 +58,9 @@ nothing else on the disk.
    `/media/joel/Joel/kellos-toolchain/build/dist`, so mount that drive first);
    `--no-toolchain` skips it. It goes there, not in the ramdisk, because it's ~670 MiB:
    too big for the EFI partition, and the ramdisk is held in RAM.
+   For the same reason Firefox goes there too: the host's Firefox ESR
+   (`apt install firefox-esr`) as `/opt/firefox`, ~430 MiB, started from the
+   taskbar's Firefox entry or `firefox` in a terminal; `--no-firefox` skips it.
    It saves the first MiB of the disk to `/var/backups/kellos/` before writing anything.
 
 7. **Boot Kellos.** Restart and press the firmware's boot-menu key (often F8, F11 or
@@ -84,11 +87,14 @@ after a power cut, but the last few seconds of changes may be lost.
 
 `--update` rewrites the EFI partition (bootloader, kernel, ramdisk) and replaces
 `/opt/rust` on the data partition with the current toolchain build (`--no-toolchain`:
-leave it). Nothing else in `/data` is touched. The toolchain alone:
-`sudo tools/install-kellos-toolchain.sh --data /dev/sda4`.
+leave it) and `/opt/firefox` with the host's Firefox (`--no-firefox`: leave it).
+Nothing else in `/data` is touched. The toolchain alone:
+`sudo tools/install-kellos-toolchain.sh --data /dev/sda4`; Firefox alone:
+`sudo tools/install-firefox.sh --data /dev/sda4`.
 
 `tools/test-desktop.sh` checks all this on a disk image: install, boot in QEMU, cargo
-builds and runs a program from `/opt/rust` in `/root`, and the GUI comes up.
+builds and runs a program from `/opt/rust` in `/root`, the GUI comes up, and the
+taskbar's Firefox entry starts Firefox from `/opt/firefox`.
 
 ## Recovery
 

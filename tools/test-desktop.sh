@@ -2,11 +2,14 @@
 # Test an installed Kellos as a desktop, on a disk image (no root, no real disk touched):
 # tools/install-disk.sh with the default boot image (target/usb/kellos-usb.img from
 # tools/mkusb.sh: the GUI in the ramdisk) and the native Rust toolchain on the data
-# partition (/opt/rust), then a UEFI boot in QEMU (NVMe) that checks:
+# partition (/opt/rust) and Firefox there too (/opt/firefox), then a UEFI boot in
+# QEMU (NVMe) that checks:
 #   - rustc and cargo are on a login shell's PATH from the data partition, and cargo
 #     builds and runs a program (in /root, which is on the data partition);
 #   - Kellos boots into the GUI: the compositor and the terminal run (and a screenshot,
-#     target/desktop-test/screen.ppm).
+#     target/desktop-test/screen.ppm);
+#   - the taskbar's Firefox entry (/disk/gui/firefox) starts Firefox from /opt/firefox,
+#     under wlbridge, and it is still running a minute later.
 #
 #   tools/test-desktop.sh            (tools/mkusb.sh first, as for a real install)
 set -euo pipefail
@@ -29,12 +32,14 @@ printf 'label: gpt\nstart=2048, size=204800, type=0FC63DAF-8483-4772-8E79-3D69D8
 out="$(tools/install-disk.sh "$img" --yes --esp-size 1G --backup-dir "$W" 2>&1)" || { echo "$out" >&2; fail "install failed"; }
 echo "$out" | grep -q "^rust: installed" || { echo "$out" >&2; fail "the toolchain was not installed"; }
 ok "installed: $(echo "$out" | grep '^rust:')"
+echo "$out" | grep -q "^firefox: installed" || { echo "$out" >&2; fail "Firefox was not installed"; }
+ok "installed: $(echo "$out" | grep '^firefox:')"
 part() { sfdisk -J "$img" | python3 -I -c 'import json,sys
 for p in json.load(sys.stdin)["partitiontable"]["partitions"]:
     if p.get("name") == sys.argv[1]: print(p["start"])' "$1"; }
 esp=$(part KELLOS-ESP); data=$(part KELLOS-DATA)
 ext="$img?offset=$((data * 512))"
-for f in /opt/rust/bin/rustc /opt/rust/bin/cargo /etc/profile.d/rust.sh; do
+for f in /opt/rust/bin/rustc /opt/rust/bin/cargo /etc/profile.d/rust.sh /opt/firefox/bin/firefox /opt/firefox/lib/firefox-esr/libxul.so; do
   debugfs -R "stat $f" "$ext" 2>/dev/null | grep -q '^Inode:' || fail "$f not on the data partition"
 done
 
@@ -53,7 +58,9 @@ if [ ! -e /tmp/.desktop-test ]; then
   } > /root/desktop-test.log 2>&1
   sync
   echo "DESKTOP-TEST: toolchain done" > /dev/console
-  ( sleep 40; ps > /root/desktop-ps.log 2>&1; ls /tmp >> /root/desktop-ps.log; sync
+  ( sleep 40; /disk/gui/firefox > /root/desktop-firefox.log 2>&1 &
+    sleep 60; ps > /root/desktop-ps.log 2>&1; ls /tmp >> /root/desktop-ps.log
+    cat /tmp/firefox.log >> /root/desktop-firefox.log 2>&1; sync
     echo "DESKTOP-TEST: screenshot now" > /dev/console; sleep 8; poweroff -f ) &
 fi
 EOF
@@ -73,7 +80,7 @@ qemu-system-x86_64 -m 4G -smp 4 -machine q35 -no-reboot -display none "${kvm[@]}
   -drive "if=none,id=nv,format=raw,file=$img,cache=unsafe" -device nvme,drive=nv,serial=kellos-desktop \
   -monitor "unix:$mon,server,nowait" -serial "file:$log" >/dev/null 2>&1 &
 qpid=$!
-for _ in $(seq 600); do
+for _ in $(seq 900); do
   grep -q "DESKTOP-TEST: screenshot now" "$log" 2>/dev/null && break
   kill -0 $qpid 2>/dev/null || break
   sleep 1
@@ -98,5 +105,8 @@ debugfs -R "cat /root/desktop-ps.log" "$ext" 2>/dev/null > "$W/ps.log"
 grep -q "compositor" "$W/ps.log" || { cat "$W/ps.log"; fail "no compositor running (above)"; }
 grep -q "term" "$W/ps.log" || { cat "$W/ps.log"; fail "no terminal running (above)"; }
 ok "booted into the GUI: compositor and terminal running"
+grep -q "/opt/firefox/lib/firefox-esr/firefox-esr" "$W/ps.log" && grep -q "wlbridge" "$W/ps.log" \
+  || { cat "$W/ps.log"; debugfs -R "cat /root/desktop-firefox.log" "$ext" 2>/dev/null | tail -30; fail "Firefox not running from /opt/firefox under wlbridge (above)"; }
+ok "Firefox from /opt/firefox running under wlbridge ($(grep -c firefox-esr "$W/ps.log") processes)"
 [ -s "$W/screen.ppm" ] && ok "screenshot: $W/screen.ppm"
 echo "PASS"

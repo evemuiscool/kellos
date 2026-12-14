@@ -139,6 +139,22 @@ if $gui; then
     bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img" >/dev/null
     ramdisk_room 96   # install-kellos.sh writes with debugfs and doesn't grow the image
     bash "$gui_dir/tools/install-kellos.sh" "$out/ramdisk.img" | sed 's/^install-kellos: /gui: /'
+    # The taskbar's Firefox entry (it lists /disk/gui's programs). Firefox itself is on
+    # the data partition (tools/install-disk.sh, or tools/install-firefox.sh --data).
+    ff_launcher="$out/gui-firefox"
+    cat > "$ff_launcher" <<'SH'
+#!/bin/sh
+# The taskbar's Firefox: /opt/firefox on the data partition (tools/install-firefox.sh --data).
+[ -x /opt/firefox/bin/firefox ] && exec /opt/firefox/bin/firefox "$@"
+echo "firefox: not installed (/opt/firefox): sudo tools/install-firefox.sh --data <KELLOS-DATA partition>" >&2
+exit 1
+SH
+    debugfs -w -R "rm /gui/firefox" "$out/ramdisk.img" >/dev/null 2>&1 || true
+    printf 'write %s /gui/firefox\nsif /gui/firefox mode 0100755\n' "$ff_launcher" \
+      | debugfs -w -f - "$out/ramdisk.img" >/dev/null 2>&1
+    debugfs -R "stat /gui/firefox" "$out/ramdisk.img" 2>/dev/null | grep -q '^Inode:' \
+      || { echo "mkusb: can't write /gui/firefox into the ramdisk" >&2; exit 1; }
+    rm -f "$ff_launcher"
   else
     echo "mkusb: no GUI tree at $gui_dir (KELLOS_GUI): ramdisk without the GUI" >&2
   fi

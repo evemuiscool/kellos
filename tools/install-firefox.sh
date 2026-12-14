@@ -20,14 +20,29 @@
 # mkfs.ext2 -d, keeping the label. Needs glibc on the image (install-glibc.sh) first.
 #
 #   tools/install-firefox.sh [image]
+#
+# Or onto an installed Kellos's data partition (docs/persistence.md), where it lasts
+# across boots and updates and doesn't take RAM or room on the EFI partition:
+# everything under /opt/firefox, started by /opt/firefox/bin/firefox (on PATH; it runs
+# itself under wlbridge when it's not already under one). The GUI's taskbar entry is
+# /disk/gui/firefox (tools/mkusb.sh). tools/install-disk.sh does this by default.
+#
+#   sudo tools/install-firefox.sh --data /dev/sdXN              (not mounted)
+#   tools/install-firefox.sh --data IMG --offset BYTES           (image; tests)
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 root=$(cd "$(dirname "$0")/.." && pwd)
-img=${1:-$root/disk.img}
 ff=/usr/lib/firefox-esr
 libdir=/lib/x86_64-linux-gnu
 pixbuf=/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0
 [ -x "$ff/firefox-esr" ] || { echo "install-firefox: no $ff (apt install firefox-esr)" >&2; exit 1; }
+if [ "${1:-}" = --data ]; then
+    data=${2:-}; offset=0
+    [ -n "$data" ] || { echo "install-firefox: --data needs a partition or image" >&2; exit 1; }
+    [ "${3:-}" = --offset ] && offset=${4:?--offset needs a number}
+    exec bash "$root/tools/lib/firefox-data.sh" "$data" "$offset"
+fi
+img=${1:-$root/disk.img}
 [ -f "$img" ] || { echo "install-firefox: no $img" >&2; exit 1; }
 debugfs -R "stat lib64/ld-linux-x86-64.so.2" "$img" 2>/dev/null | grep -q "^Inode:" ||
     { echo "install-firefox: $img has no glibc: run tools/install-glibc.sh first" >&2; exit 1; }

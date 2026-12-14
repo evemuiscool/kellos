@@ -36,6 +36,9 @@
 #                default it goes there, as /opt/rust (tools/install-kellos-toolchain.sh
 #                --data; replaced on --update), when its build is found
 #                (KELLOS_TOOLCHAIN_DIST)
+#   --no-firefox  don't put Firefox on the data partition. By default the host's Firefox
+#                ESR goes there, as /opt/firefox (tools/install-firefox.sh --data;
+#                replaced on --update), when the host has it (apt install firefox-esr)
 #
 # TARGET can also be a disk image file (no root needed): how tools/test-install-disk.sh
 # tests it.
@@ -47,7 +50,7 @@ PLAN="$ROOT/tools/lib/disk-plan.py"
 GPT_DATA_TYPE=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC
 GPT_ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 
-target="" esp_size=1G data_size=rest dry=false yes=false update=false backup_dir="" toolchain=true
+target="" esp_size=1G data_size=rest dry=false yes=false update=false backup_dir="" toolchain=true firefox=true
 usb_img="$ROOT/target/usb/kellos-usb.img"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -59,7 +62,8 @@ while [ $# -gt 0 ]; do
     --backup-dir) backup_dir="$2"; shift 2 ;;
     --usb-image) usb_img="$2"; shift 2 ;;
     --no-toolchain) toolchain=false; shift ;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    --no-firefox) firefox=false; shift ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     -*) echo "install-disk: unknown option $1" >&2; exit 1 ;;
     *) [ -z "$target" ] || { echo "install-disk: one disk only" >&2; exit 1; }; target="$1"; shift ;;
   esac
@@ -250,6 +254,19 @@ if $toolchain; then
     fi
   else
     echo "rust: no Kellos toolchain build in $tc_dist (KELLOS_TOOLCHAIN_DIST): /opt/rust not installed" >&2
+  fi
+fi
+
+# Firefox onto the data partition (/opt/firefox), new or replaced.
+if $firefox; then
+  if [ -x /usr/lib/firefox-esr/firefox-esr ]; then
+    if $image; then
+      bash "$ROOT/tools/install-firefox.sh" --data "$target" --offset $((DATA_START * 512)) | sed 's/^install-firefox: //; s/^/firefox: /'
+    else
+      bash "$ROOT/tools/install-firefox.sh" --data "$data_dev" | sed 's/^install-firefox: //; s/^/firefox: /'
+    fi
+  else
+    echo "firefox: no Firefox ESR on this host (apt install firefox-esr): /opt/firefox not installed" >&2
   fi
 fi
 
