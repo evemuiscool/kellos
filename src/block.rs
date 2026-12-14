@@ -66,8 +66,11 @@ pub trait BlockDriver: Send + Sync {
     fn gpt_name(&self) -> Option<String> { None }
     /// For partitions: the GPT partition type GUID (as stored).
     fn gpt_type(&self) -> Option<[u8; 16]> { None }
-    /// Make written data durable (flush the device's write cache).
-    fn sync(&self) {}
+    /// Make completed writes durable: flush the device's volatile write cache (ATA
+    /// FLUSH CACHE, NVMe FLUSH, SCSI SYNCHRONIZE CACHE). Writes themselves don't
+    /// flush; the block layer calls this only where durability is promised (fsync,
+    /// sync, unmount, shutdown, journal commit barriers).
+    fn flush(&self) -> Result<(), &'static str> { Ok(()) }
 }
 
 /// A registered block device. Every read and write goes through here.
@@ -78,6 +81,8 @@ pub struct BlockDevice {
     /// Sectors writable even though the device is read-only: (first, count) each. Set
     /// once, by `wrap`, for a USB disk's log and data partitions.
     write_windows: spin::Once<Vec<(u64, u64)>>,
+    /// Written to since the last flush began: a flush of a clean device is skipped.
+    dirty: AtomicBool,
 }
 
 impl BlockDevice {
@@ -90,7 +95,7 @@ impl BlockDevice {
             DiskKind::Ram => false,
             DiskKind::Partition => parent_ro,
         };
-        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new() }
+        BlockDevice { drv, read_only, kind, write_windows: spin::Once::new(), dirty: AtomicBool::new(false) }
     }
 
     pub fn name(&self) -> String { self.drv.name() }
@@ -104,7 +109,24 @@ impl BlockDevice {
     pub fn read_only(&self) -> bool { self.read_only }
     /// The write windows of a read-only disk (empty for most).
     pub fn write_windows(&self) -> &[(u64, u64)] { self.write_windows.get().map(|v| v.as_slice()).unwrap_or(&[]) }
-    pub fn sync(&self) { if !self.read_only || !self.write_windows().is_empty() { self.drv.sync() } }
+    /// Flush the device's write cache if anything was written since the last flush.
+    /// Every write before this call is durable when it returns Ok. (Writes are
+    /// synchronous: a write that has returned is in the device, maybe in its cache.)
+    pub fn flush(&self) -> Result<(), &'static str> {
+        if self.read_only && self.write_windows().is_empty() { return Ok(()); }
+        // Cleared before the command: a write racing with it marks the device again.
+        if !self.dirty.swap(false, Ordering::AcqRel) { return Ok(()); }
+        FLUSHES.fetch_add(1, Ordering::Relaxed);
+        trace(self, Event::Flush);
+        let r = self.drv.flush();
+        if r.is_err() { self.dirty.store(true, Ordering::Release); }
+        r
+    }
+
+    /// `flush`, logging (rather than returning) a failure.
+    pub fn sync(&self) {
+        if let Err(e) = self.flush() { crate::serial_println!("[block] {}: cache flush failed: {}", self.name(), e); }
+    }
 
     /// Read `buf.len() / 512` sectors at `lba`.
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
@@ -126,8 +148,58 @@ impl BlockDevice {
             return Err("device is read-only");
         }
         check(self.sectors(), lba, data.len())?;
-        self.drv.write_sectors(lba, data)
+        WRITES.fetch_add(1, Ordering::Relaxed);
+        let r = self.drv.write_sectors(lba, data);
+        if TRACING.load(Ordering::Relaxed) {
+            for (i, s) in data.chunks(SECTOR).enumerate() {
+                let mut head = [0u8; 32];
+                head.copy_from_slice(&s[..32]);
+                trace(self, Event::Write { lba: lba + i as u64, head });
+            }
+        }
+        // Marked after the write: a flush that began before it finished needn't cover it.
+        self.dirty.store(true, Ordering::Release);
+        r
     }
+}
+
+/// Write calls and cache flushes passed to drivers, all devices (tests compare them).
+/// A partition's write or flush counts twice: once for it, once for its disk.
+pub static WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A write (one per sector, with its first 32 bytes) or a cache flush, as passed to
+/// a device's driver: tests check the order of barriers against the data (`trace_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event { Write { lba: u64, head: [u8; 32] }, Flush }
+
+static TRACING: AtomicBool = AtomicBool::new(false);
+static TRACE: SpinLock<Vec<(String, Event)>> = SpinLock::new(Vec::new());
+
+fn trace(d: &BlockDevice, e: Event) {
+    if TRACING.load(Ordering::Relaxed) {
+        let name = d.name();
+        x86_64::instructions::interrupts::without_interrupts(|| { let mut t = TRACE.lock(); if t.len() < 1 << 18 { t.push((name, e)) } });
+    }
+}
+
+/// Tests: start recording every device's writes and flushes (from empty).
+pub fn trace_start() {
+    x86_64::instructions::interrupts::without_interrupts(|| TRACE.lock().clear());
+    TRACING.store(true, Ordering::Relaxed);
+}
+
+/// Tests: stop recording; the events of device `name`, in order.
+pub fn trace_stop(name: &str) -> Vec<Event> {
+    TRACING.store(false, Ordering::Relaxed);
+    let all = x86_64::instructions::interrupts::without_interrupts(|| core::mem::take(&mut *TRACE.lock()));
+    all.into_iter().filter(|(n, _)| n == name).map(|(_, e)| e).collect()
+}
+
+/// Flush every registered device (sync(2) and shutdown, after the filesystems).
+pub fn flush_all() {
+    let devs: Vec<Arc<BlockDevice>> = DEVICES.lock().clone();
+    for d in devs { d.sync(); }
 }
 
 /// Writes refused by the read-only policy (tests check it).
@@ -271,7 +343,7 @@ impl BlockDriver for Partition {
     fn gpt_type(&self) -> Option<[u8; 16]> {
         match &self.scheme { Scheme::Gpt { type_guid, .. } => Some(*type_guid), _ => None }
     }
-    fn sync(&self) { self.disk.sync() }
+    fn flush(&self) -> Result<(), &'static str> { self.disk.flush() }
 }
 
 /// EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (as stored on disk).

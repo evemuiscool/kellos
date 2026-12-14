@@ -203,7 +203,7 @@ impl Ata {
         Ok(())
     }
 
-    /// Write `data.len() / 512` sectors starting at `lba`, then flush the drive cache.
+    /// Write `data.len() / 512` sectors starting at `lba` (into the drive cache: see `flush`).
     pub fn write(&self, mut lba: u32, data: &[u8]) -> Result<(), &'static str> {
         assert!(data.len() % 512 == 0);
         let mut port = Port::<u16>::new(self.io);
@@ -225,8 +225,15 @@ impl Ata {
             }
             lba += n as u32;
         }
-        outb(self.io + 7, 0xE7); // FLUSH CACHE
         self.wait_not_busy()?;
+        Ok(())
+    }
+
+    /// FLUSH CACHE: the drive's write cache to the media.
+    pub fn flush(&self) -> Result<(), &'static str> {
+        self.command(0, 0, 0xE7)?;
+        let s = self.wait_not_busy()?;
+        if s & (ERR | DF) != 0 { return Err("ATA flush failed"); }
         Ok(())
     }
 }
@@ -243,6 +250,10 @@ impl crate::block::BlockDriver for Ata {
         // block.rs already refuses writes to physical disks on bare metal; re-check.
         if !crate::block::real_disk_writes_allowed() { return Err("device is read-only"); }
         Ata::write(self, u32::try_from(lba).map_err(|_| "LBA beyond LBA28")?, data)
+    }
+    fn flush(&self) -> Result<(), &'static str> {
+        if !crate::block::real_disk_writes_allowed() { return Ok(()); }
+        Ata::flush(self)
     }
     fn model(&self) -> alloc::string::String { alloc::string::String::from_utf8_lossy(&self.model).trim().into() }
 }

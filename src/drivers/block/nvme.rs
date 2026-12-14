@@ -14,7 +14,7 @@
 //! 5. IDENTIFY the active namespace list, IDENTIFY each namespace (size, LBA format) and
 //!    register it as a block device "nvme<c>n<nsid>".
 //!
-//! I/O: READ/WRITE (and FLUSH after writes) through the one I/O queue pair, one command
+//! I/O: READ/WRITE (and FLUSH when the block layer asks) through the one I/O queue pair, one command
 //! at a time (the controller lock serialises them). Data pointers are PRPs built from
 //! the DMA API's scatter-gather list: PRP1 is the first segment (any dword-aligned
 //! offset), PRP2 the second page or a PRP list page; every segment but the first must
@@ -70,6 +70,8 @@ const MAX_XFER: usize = 512 * 1024;
 pub static IRQS: AtomicU64 = AtomicU64::new(0);
 pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
 pub static BOUNCED: AtomicU64 = AtomicU64::new(0);
+/// FLUSH commands sent.
+pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
 /// Top half: MSI-X needs no acknowledgement; the bottom half wakes the waiters.
 fn irq_handler() -> u8 { IRQS.fetch_add(1, Ordering::Relaxed); COMPLETION_TASKLET.schedule(); crate::interrupts::IRQ_NONE }
@@ -424,7 +426,7 @@ impl Namespace {
         Ok(())
     }
 
-    fn flush(&self) -> Result<(), &'static str> {
+    fn flush_cmd(&self) -> Result<(), &'static str> {
         let c = &*self.ctrl;
         let mut st = c.st.lock();
         let mut cmd = [0u32; 16];
@@ -512,8 +514,12 @@ impl BlockDriver for Namespace {
         // Second line of defence: block.rs refuses writes to read-only disks first.
         if !self.writes_allowed { return Err("device is read-only"); }
         if data.len() % SECTOR != 0 { return Err("length is not a multiple of 512"); }
-        self.rw(true, lba, data.as_ptr() as *mut u8, data.len())?;
-        self.flush()
+        self.rw(true, lba, data.as_ptr() as *mut u8, data.len())
+    }
+    fn flush(&self) -> Result<(), &'static str> {
+        if !self.writes_allowed { return Ok(()); }
+        FLUSHES.fetch_add(1, Ordering::Relaxed);
+        self.flush_cmd()
     }
 }
 

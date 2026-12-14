@@ -88,6 +88,8 @@ pub static IRQS: AtomicU64 = AtomicU64::new(0);
 /// Commands completed, and how many needed the bounce buffer.
 pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
 pub static BOUNCED: AtomicU64 = AtomicU64::new(0);
+/// FLUSH CACHE EXT commands sent.
+pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
 /// MMIO bases of controllers whose MSI is live (for the interrupt handler).
 static IRQ_HBAS: SpinLock<Vec<u64>> = SpinLock::new(Vec::new());
@@ -431,7 +433,11 @@ impl BlockDriver for AhciDisk {
         // Second line of defence: block.rs refuses writes to read-only disks first.
         if self.read_only { return Err("device is read-only"); }
         if data.len() % SECTOR != 0 { return Err("length is not a multiple of 512"); }
-        self.rw(lba, data.as_ptr() as *mut u8, data.len(), true)?;
+        self.rw(lba, data.as_ptr() as *mut u8, data.len(), true)
+    }
+    fn flush(&self) -> Result<(), &'static str> {
+        if self.read_only { return Ok(()); }
+        FLUSHES.fetch_add(1, Ordering::Relaxed);
         self.command(ATA_FLUSH_EXT, 0, 0, core::ptr::null_mut(), 0, Direction::ToDevice)
     }
 }

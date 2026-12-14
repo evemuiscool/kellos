@@ -353,10 +353,11 @@ impl Xhci {
 
     /// SYNCHRONIZE CACHE(10): push the device's write cache to flash. Devices without a
     /// cache may refuse it, which is fine.
-    fn disk_sync(&mut self, slot: u8) {
+    fn disk_sync(&mut self, slot: u8) -> Result<(), &'static str> {
         if let Some(di) = self.device_index(slot) {
             if self.devices[di].msc.is_some() { let _ = self.bot(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0); }
         }
+        Ok(())
     }
 
     /// (sectors, model) of the disk in `slot`.
@@ -387,5 +388,5 @@ impl BlockDriver for UsbDisk {
     fn write_sectors(&self, lba: u64, data: &[u8]) -> Result<(), &'static str> {
         self.ctrl.lock().disk_io(self.slot, lba, data.as_ptr() as *mut u8, data.len() / SECTOR, true)
     }
-    fn sync(&self) { self.ctrl.lock().disk_sync(self.slot) }
+    fn flush(&self) -> Result<(), &'static str> { self.ctrl.lock().disk_sync(self.slot) }
 }
