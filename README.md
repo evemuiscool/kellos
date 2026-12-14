@@ -96,6 +96,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - ATA/IDE disks ✅
 - AHCI SATA ✅
 - NVMe ✅
+- Disk write cache flushed only on sync/fsync/unmount and journal commits ✅
 - RAM disk ✅
 - Real disks read-only unless built with `real-disk-writes` ✅
 - virtio-blk ❌
