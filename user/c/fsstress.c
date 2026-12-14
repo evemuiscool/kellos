@@ -92,6 +92,14 @@ int main(int argc, char **argv) {
         path(q, top, "dir1/hl", i); syscall3(SYS_link, p, q, 0);
         path(q, top, "dir2/sl", i); syscall3(SYS_symlink, p, q, 0);
         if (i % 2) unlink(p);
+        /* And deleted again: every third fast symlink (target in the inode itself),
+           and a slow one (target in a block) each time. */
+        if (i % 3 == 0) { if ((r = unlink(q)) < 0) die("unlink symlink", q, r); }
+        static char longt[200];
+        if (!longt[0]) { for (int k = 0; k < 199; k++) longt[k] = 'a' + k % 26; }
+        path(q, top, "dir2/slow", i);
+        if ((r = syscall3(SYS_symlink, (long)longt, (long)q, 0)) < 0) die("symlink slow", q, r);
+        if ((r = unlink(q)) < 0) die("unlink slow symlink", q, r);
     }
     print("fsstress: 4000 random operations done\n");
 

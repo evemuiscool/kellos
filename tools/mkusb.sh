@@ -8,7 +8,18 @@
 #                                log to (the last 8 boots; src/logdisk.rs). Read it back
 #                                on Linux with: sudo tools/usblog.py
 #
-#   tools/mkusb.sh [--netconsole IP:PORT] [--release]
+#   tools/mkusb.sh [--netconsole IP:PORT] [--release] [--no-gui] [--toolchain]
+#
+# By default the ramdisk also gets:
+#   - the GUI (compositor, terminal, editor, file manager, wlbridge) from the kellos-gui
+#     tree (KELLOS_GUI, default ../kellos-gui) by its tools/install-kellos.sh, which
+#     makes Kellos boot into the GUI (/disk/etc/profile.d/gui.sh). Not found: a warning.
+# --no-gui leaves it out.
+#
+# --toolchain also puts the native Rust toolchain in the ramdisk, at /disk/rust
+# (tools/install-kellos-toolchain.sh, KELLOS_TOOLCHAIN_DIST). That's ~0.7 GiB more,
+# in RAM on every boot and too big for install-disk.sh's 1 GiB EFI partition: an
+# installed Kellos gets it on its data partition instead (/opt/rust, install-disk.sh).
 #
 # With KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o in the environment the kernel has
 # the NVIDIA driver, and the ramdisk gets its GSP firmware under /lib/firmware.
@@ -26,12 +37,14 @@ set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-netconsole="" profile=debug cargo_flags=()
+netconsole="" profile=debug cargo_flags=() gui=true toolchain=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --netconsole) netconsole="$2"; shift 2 ;;
     --release) profile=release; cargo_flags+=(--release); shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --no-gui) gui=false; shift ;;
+    --toolchain) toolchain=true; shift ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "mkusb: unknown argument $1" >&2; exit 1 ;;
   esac
 done
@@ -41,11 +54,21 @@ fi
 
 cargo build "${cargo_flags[@]}"   # also (re)creates disk.img if it's missing (build.rs)
 kernel="$ROOT/target/x86_64-kellos/$profile/kellos"
-out="$ROOT/target/usb"
+out="${KELLOS_USB_OUT:-$ROOT/target/usb}"   # (tests build theirs elsewhere)
 mkdir -p "$out"
 
 # The ramdisk: a copy of disk.img, so the stick boots with the same /disk.
 cp disk.img "$out/ramdisk.img"
+# Make sure the ramdisk has MiB free (debugfs writes don't grow it).
+ramdisk_room() { # MiB
+  local img="$out/ramdisk.img" free
+  free=$(( $(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Free blocks/ { print $2 + 0 }') \
+         * $(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Block size/ { print $2 + 0 }') ))
+  [ "$free" -ge $(( $1 << 20 )) ] && return 0
+  e2fsck -fy "$img" >/dev/null 2>&1 || true
+  truncate -s $(( $(stat -c %s "$img") + ($1 << 20) - free + (16 << 20) )) "$img"
+  resize2fs -f "$img" >/dev/null 2>&1
+}
 if [ -n "$netconsole" ]; then
   printf '%s\n' "$netconsole" > "$out/netconsole.conf"
   # debugfs's mkdir on an existing directory corrupts nothing but fails; only make /etc
@@ -74,6 +97,7 @@ if [ -n "${KELLOS_NVIDIA:-}" ]; then
       debugfs -w -R "mkdir $d" "$out/ramdisk.img" >/dev/null 2>&1
     fi
   done
+  ramdisk_room 64
   shopt -s nullglob
   fws=("$ROOT"/target/nvidia/gsp_*.bin "$ROOT"/target/nvidia/ucodes_*.bin)
   shopt -u nullglob
@@ -104,6 +128,30 @@ if [ -n "${KELLOS_NVIDIA:-}" ]; then
     bash "$ROOT/tools/install-vulkan.sh" "$out/ramdisk.img" || echo "mkusb: no Vulkan on the ramdisk (see above)"
   else
     echo "mkusb: no NVIDIA $ver .debs (NVIDIA_DEB_DIR): ramdisk without nvidia-smi"
+  fi
+fi
+
+# The GUI: glibc first (the compositor is a dynamic glibc program), then its own
+# installer, which also makes Kellos boot into it.
+if $gui; then
+  gui_dir="${KELLOS_GUI:-$ROOT/../kellos-gui}"
+  if [ -x "$gui_dir/tools/install-kellos.sh" ]; then
+    bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img" >/dev/null
+    ramdisk_room 96   # install-kellos.sh writes with debugfs and doesn't grow the image
+    bash "$gui_dir/tools/install-kellos.sh" "$out/ramdisk.img" | sed 's/^install-kellos: /gui: /'
+  else
+    echo "mkusb: no GUI tree at $gui_dir (KELLOS_GUI): ramdisk without the GUI" >&2
+  fi
+fi
+
+# The native Rust toolchain at /disk/rust (PATH and CARGO_HOME from
+# /disk/etc/profile.d/kellos-toolchain.sh).
+if $toolchain; then
+  dist="${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}"
+  if ls "$dist"/rustc-*-x86_64-unknown-kellos.tar.xz >/dev/null 2>&1; then
+    bash "$ROOT/tools/install-kellos-toolchain.sh" "$out/ramdisk.img" "$dist" | sed 's/^/toolchain: /'
+  else
+    echo "mkusb: no Kellos toolchain in $dist (KELLOS_TOOLCHAIN_DIST; is the Joel drive mounted?): ramdisk without rustc" >&2
   fi
 fi
 

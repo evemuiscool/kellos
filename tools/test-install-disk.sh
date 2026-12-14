@@ -13,7 +13,7 @@
 #    --update (a new boot image) must keep the data, and a third boot must see it.
 # 2. GPT: a Linux partition and free space; install, two boots, the same checks.
 #
-# Needs target/usb/kellos-usb.img (made with tools/mkusb.sh when missing). The boots
+# Builds its own boot image, target/install-test-usb/kellos-usb.img (mkusb.sh --no-gui). The boots
 # put a test script into the installed ramdisk's /etc/profile.d (read by the login
 # shell) that counts boots in /root, writes a file into /etc once, and powers off.
 set -euo pipefail
@@ -26,9 +26,13 @@ boot=true
 [ "${1:-}" = --no-boot ] && boot=false
 W="$ROOT/target/install-test"
 rm -rf "$W"; mkdir -p "$W"
-USB="$ROOT/target/usb/kellos-usb.img"
-[ -f "$USB" ] || tools/mkusb.sh >/dev/null
-INSTALL="$ROOT/tools/install-disk.sh"
+# Its own boot image: no GUI (its autostart would hold the test's login shell) and
+# small enough for the 128 MiB EFI partitions here.
+USB="$ROOT/target/install-test-usb/kellos-usb.img"
+KELLOS_USB_OUT="$(dirname "$USB")" tools/mkusb.sh --no-gui >/dev/null
+INSTALL=install_disk   # with this test's boot image (a later --usb-image wins)
+install_disk() { local t="$1"; shift; "$ROOT/tools/install-disk.sh" "$t" --usb-image "$USB" "$@"; }
+export KELLOS_TOOLCHAIN_DIST=/nonexistent   # the toolchain step: tools/test-desktop.sh
 PLAN="$ROOT/tools/lib/disk-plan.py"
 pass=0
 ok() { echo "ok: $*"; pass=$((pass + 1)); }

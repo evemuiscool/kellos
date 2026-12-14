@@ -27,7 +27,12 @@ nothing else on the disk.
 
 3. **Build the boot image**, as yourself (not root), from the Kellos tree:
 
-       tools/mkusb.sh
+       KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o tools/mkusb.sh
+
+   It has the GUI in its ramdisk (from `../kellos-gui`, or `KELLOS_GUI`), so Kellos
+   boots into it; `--no-gui` leaves it out. With `KELLOS_NVIDIA` the kernel has the
+   NVIDIA driver and the ramdisk NVIDIA's Vulkan, which the compositor uses; without it
+   the GUI draws to the UEFI framebuffer.
 
 4. **Shrink Debian's partition from a live USB.** A mounted ext4 can't be shrunk, so
    boot GParted Live (or any live Linux with GParted) from a USB stick:
@@ -47,6 +52,12 @@ nothing else on the disk.
 
    It prints the plan and asks you to type the disk's name. Options: `--esp-size 1G`
    (default), `--data-size 80G` (default: the rest of the free space).
+   It also puts the native Rust toolchain (`rustc`, `cargo`, `rustfmt`, `rustdoc` for
+   `x86_64-unknown-kellos`, with `rust-src` and `x86_64-unknown-none`) on the data
+   partition as `/opt/rust`, from `KELLOS_TOOLCHAIN_DIST` (default
+   `/media/joel/Joel/kellos-toolchain/build/dist`, so mount that drive first);
+   `--no-toolchain` skips it. It goes there, not in the ramdisk, because it's ~670 MiB:
+   too big for the EFI partition, and the ramdisk is held in RAM.
    It saves the first MiB of the disk to `/var/backups/kellos/` before writing anything.
 
 7. **Boot Kellos.** Restart and press the firmware's boot-menu key (often F8, F11 or
@@ -71,8 +82,13 @@ after a power cut, but the last few seconds of changes may be lost.
     tools/mkusb.sh
     sudo tools/install-disk.sh /dev/nvme0n1 --update
 
-`--update` rewrites only the EFI partition (bootloader, kernel, ramdisk). The data
-partition, and with it everything in `/data`, isn't touched.
+`--update` rewrites the EFI partition (bootloader, kernel, ramdisk) and replaces
+`/opt/rust` on the data partition with the current toolchain build (`--no-toolchain`:
+leave it). Nothing else in `/data` is touched. The toolchain alone:
+`sudo tools/install-kellos-toolchain.sh --data /dev/sda4`.
+
+`tools/test-desktop.sh` checks all this on a disk image: install, boot in QEMU, cargo
+builds and runs a program from `/opt/rust` in `/root`, and the GUI comes up.
 
 ## Recovery
 

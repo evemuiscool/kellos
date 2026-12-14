@@ -1300,9 +1300,16 @@ impl InodeOps for E2Ops {
             let fs = &node.fs;
             let _h = fs.handle();
             let _io = node.io.lock();
-            if fs.truncate_blocks(&node, 0).is_err() { crate::serial_println!("[ext2] freeing inode {} failed", node.ino); return; }
+            // A fast symlink's target and an inline-data inode's bytes are in i_block:
+            // no blocks to free (read as block pointers, they'd fail or free others').
+            let blockless = {
+                let r = node.raw.lock();
+                r.inline_data() || (rd16(&r.0, 0) & 0xf000 == 0xa000 && r.fast_symlink(fs.bs()))
+            };
+            if !blockless && fs.truncate_blocks(&node, 0).is_err() { crate::serial_println!("[ext2] freeing inode {} failed", node.ino); return; }
             let raw = {
                 let mut r = node.raw.lock();
+                if blockless { for slot in 0..15 { r.set_ptr(slot, 0); } }
                 wr16(&mut r.0, 26, 0);
                 r.set_size(0);
                 wr32(&mut r.0, 20, crate::time::unix_seconds() as u32); // dtime

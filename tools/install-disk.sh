@@ -32,6 +32,10 @@
 #   --dry-run    print the plan and stop
 #   --yes        don't ask (otherwise you type the disk's name to go ahead)
 #   --usb-image  the boot image to install (default target/usb/kellos-usb.img)
+#   --no-toolchain  don't put the native Rust toolchain on the data partition. By
+#                default it goes there, as /opt/rust (tools/install-kellos-toolchain.sh
+#                --data; replaced on --update), when its build is found
+#                (KELLOS_TOOLCHAIN_DIST)
 #
 # TARGET can also be a disk image file (no root needed): how tools/test-install-disk.sh
 # tests it.
@@ -43,7 +47,7 @@ PLAN="$ROOT/tools/lib/disk-plan.py"
 GPT_DATA_TYPE=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC
 GPT_ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 
-target="" esp_size=1G data_size=rest dry=false yes=false update=false backup_dir=""
+target="" esp_size=1G data_size=rest dry=false yes=false update=false backup_dir="" toolchain=true
 usb_img="$ROOT/target/usb/kellos-usb.img"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,7 +58,8 @@ while [ $# -gt 0 ]; do
     --update) update=true; shift ;;
     --backup-dir) backup_dir="$2"; shift 2 ;;
     --usb-image) usb_img="$2"; shift 2 ;;
-    -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+    --no-toolchain) toolchain=false; shift ;;
+    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
     -*) echo "install-disk: unknown option $1" >&2; exit 1 ;;
     *) [ -z "$target" ] || { echo "install-disk: one disk only" >&2; exit 1; }; target="$1"; shift ;;
   esac
@@ -233,6 +238,20 @@ fi
 esp_fill "$esp_mt" "$files" || die "copying the boot files failed"
 echo "EFI: $(cd "$files" && du -sh . | cut -f1) of boot files written (kernel, ramdisk, bootloader)"
 sync
+
+# The native Rust toolchain onto the data partition (/opt/rust), new or replaced.
+if $toolchain; then
+  tc_dist="${KELLOS_TOOLCHAIN_DIST:-/media/joel/Joel/kellos-toolchain/build/dist}"
+  if ls "$tc_dist"/rustc-*-x86_64-unknown-kellos.tar.xz >/dev/null 2>&1; then
+    if $image; then
+      bash "$ROOT/tools/install-kellos-toolchain.sh" --data "$target" --offset $((DATA_START * 512)) "$tc_dist" | sed 's/^/rust: /'
+    else
+      bash "$ROOT/tools/install-kellos-toolchain.sh" --data "$data_dev" "$tc_dist" | sed 's/^/rust: /'
+    fi
+  else
+    echo "rust: no Kellos toolchain build in $tc_dist (KELLOS_TOOLCHAIN_DIST): /opt/rust not installed" >&2
+  fi
+fi
 
 # Nothing that was to stay the same changed.
 sums_after="$(python3 -I "$PLAN" sums "$target" "${protect[@]}")"
