@@ -70,6 +70,14 @@ name = "fsck_clean"
 path = "tests/fsck_clean.rs"
 
 [[test]]
+name = "fsck3_clean_mmap"
+path = "tests/fsck_clean_mmap.rs"
+
+[[test]]
+name = "fsck_clean_mmap"
+path = "tests/fsck_clean_mmap.rs"
+
+[[test]]
 name = "smp_up"
 path = "tests/smp.rs"
 

@@ -45,7 +45,7 @@ fn run(argv: &[&str]) -> (i32, String) {
 
 fn remount_disk() {
     let root = vfs::mount::root_path();
-    let m = vfs::mount::mounts().into_iter().find(|m| m.sb.fs_type == "ext2").expect("ext2 mounted");
+    let m = vfs::mount::mounts().into_iter().find(|m| m.sb.fs_type.starts_with("ext")).expect("ext2/3 mounted");
     let source = m.sb.source.clone();
     drop(m);
     let target = vfs::namei::lookup_path(&root, &root, "/disk", vfs::namei::FOLLOW).expect("/disk");
@@ -90,6 +90,6 @@ fn c_big_shared_mapping_under_memory_pressure() {
 fn z_sync_unmount_and_shut_down_cleanly() {
     vfs::mount::sync_all().expect("sync");
     vfs::mount::shutdown();
-    assert!(!vfs::mount::mounts().iter().any(|m| m.sb.fs_type == "ext2"), "ext2 still mounted after shutdown");
+    assert!(!vfs::mount::mounts().iter().any(|m| m.sb.fs_type.starts_with("ext")), "ext2/3 still mounted after shutdown");
     serial_println!("[fsck] filesystems unmounted; the runner checks the image with e2fsck");
 }
