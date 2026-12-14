@@ -461,6 +461,9 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
 }
 
 fn sys_ioctl(fd: u64, cmd: u64, arg: u64) -> SysResult {
+    // The command is an unsigned int (Linux's ioctl(2)); musl passes an int, so
+    // 0x80081272 (BLKGETSIZE64) arrives sign-extended.
+    let cmd = cmd & 0xFFFF_FFFF;
     const FIONBIO: u64 = 0x5421;
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
