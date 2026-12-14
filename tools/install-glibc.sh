@@ -35,6 +35,9 @@ declare -A libs=(["$libdir/libm.so.6"]=1)
 # glibc 2.34 moved these into libc.so.6, but programs built against older glibc (Claude
 # Code, many binary releases) still name them: they are small stubs.
 for l in librt.so.1 libpthread.so.0 libdl.so.2 libutil.so.1; do [ -e "$libdir/$l" ] && libs["$libdir/$l"]=1; done
+# libresolv is glibc's too (it must match this ld.so), so it lives here, not with the
+# programs that need it (git's curl, on the data partition: tools/install-git.sh).
+[ -e "$libdir/libresolv.so.2" ] && libs["$libdir/libresolv.so.2"]=1
 for p in "${progs[@]}" ${GLIBC_LIBS_FOR:-}; do
     while read -r path; do libs["$path"]=1; done < <(ldd "$p" | awk '/=> \// { print $3 }')
 done
