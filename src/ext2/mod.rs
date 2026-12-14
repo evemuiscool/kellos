@@ -521,6 +521,9 @@ impl Ext2Fs {
     fn store_inode(&self, ino: u32, raw: &RawInode) -> Result<()> {
         self.ro_check()?;
         let pos = self.inode_pos(ino)?;
+        // Unchanged (an fsync or sync of a clean inode): no write, and with a journal
+        // no transaction (and so no commit and its cache flushes) for nothing.
+        if self.read_bytes(pos, self.g.inode_size)?.data() == &raw.0[..] { return Ok(()); }
         self.mwrite(pos, self.g.inode_size, |b| b.copy_from_slice(&raw.0))
     }
 
