@@ -142,6 +142,27 @@ GPT
       fi
       # A writable copy: the test writes ~/.claude.
       cp --sparse=always "$claude_img" "$OUT/claude-run.img" ;;
+    git*)
+      # Debian's git (tests/git.rs): glibc is on the test disk (build.rs); git goes on a
+      # USB stick's KELLOS-DATA partition by tools/install-git.sh --image, as on a real
+      # install. Remade when the host's git or the script changes.
+      KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
+      [ -w /dev/kvm ] && use_kvm=1
+      git_img="$ROOT/target/test-git.img"
+      if [ ! -f "$git_img" ] || [ /usr/bin/git -nt "$git_img" ] || [ "$ROOT/tools/install-git.sh" -nt "$git_img" ]; then
+        rm -f "$git_img"
+        truncate -s 256M "$git_img"
+        PATH="$PATH:/sbin:/usr/sbin" sfdisk -q "$git_img" <<'GPT'
+label: gpt
+first-lba: 2048
+start=2048, size=520192, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"
+GPT
+        PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA -E offset=$((2048 * 512)) "$git_img" $((520192 / 8))
+        bash "$ROOT/tools/install-git.sh" --image "$git_img" --offset $((2048 * 512)) >/dev/null \
+          || { rm -f "$git_img"; echo "runner: tools/install-git.sh --image failed" >&2; exit 1; }
+      fi
+      # A writable copy: the test makes repositories in /root.
+      cp --sparse=always "$git_img" "$OUT/git-run.img" ;;
     persist*)
       # A USB stick with only a KELLOS-DATA partition (ext3, 4 KiB blocks, as the
       # installer makes it): fresh for persist1*, holding a file at its top level as
@@ -310,6 +331,10 @@ if $test_mode; then
     claude*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$OUT/claude-run.img,if=none,id=stick,format=raw,cache=unsafe"
+          -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
+    git*)
+      q+=(-device qemu-xhci,id=xhci
+          -drive "file=$OUT/git-run.img,if=none,id=stick,format=raw,cache=unsafe"
           -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
     persist*)
       q+=(-device qemu-xhci,id=xhci
