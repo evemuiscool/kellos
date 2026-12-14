@@ -164,6 +164,122 @@
 +        options: base,
 +    }
 +}
+--- a/library/backtrace/src/symbolize/gimli.rs
++++ b/library/backtrace/src/symbolize/gimli.rs
+@@ -39,6 +39,7 @@
+         target_os = "haiku",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "openbsd",
+         target_os = "solaris",
+         target_os = "illumos",
+--- a/library/backtrace/src/symbolize/gimli/elf.rs
++++ b/library/backtrace/src/symbolize/gimli/elf.rs
+@@ -398,7 +398,7 @@
+ 
+ fn debug_path_exists() -> bool {
+     cfg_if::cfg_if! {
+-        if #[cfg(any(target_os = "freebsd", target_os = "hurd", target_os = "linux"))] {
++        if #[cfg(any(target_os = "freebsd", target_os = "hurd", target_os = "linux", target_os = "kellos"))] {
+             use core::sync::atomic::{AtomicU8, Ordering};
+             static DEBUG_PATH_EXISTS: AtomicU8 = AtomicU8::new(0);
+ 
+--- a/library/backtrace/src/symbolize/gimli/stash.rs
++++ b/library/backtrace/src/symbolize/gimli/stash.rs
+@@ -1,6 +1,6 @@
+ #![allow(clippy::all)]
+ // only used on Linux right now, so allow dead code elsewhere
+-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
++#![cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(dead_code))]
+ 
+ use super::Mmap;
+ use alloc::vec;
+--- a/library/compiler-builtins/libm/src/math/support/hex_float.rs
++++ b/library/compiler-builtins/libm/src/math/support/hex_float.rs
+@@ -584,7 +584,7 @@
+     }
+ 
+     // FIXME: this test is causing failures that are likely UB on various platforms
+-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
++    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "kellos")))]
+     #[test]
+     #[cfg(f128_enabled)]
+     fn rounding() {
+--- a/library/coretests/tests/atomic.rs
++++ b/library/coretests/tests/atomic.rs
+@@ -92,7 +92,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn uint_min() {
+     let x = AtomicUsize::new(0xf731);
+     assert_eq!(x.fetch_min(0x137f, SeqCst), 0xf731);
+@@ -102,7 +102,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn uint_max() {
+     let x = AtomicUsize::new(0x137f);
+     assert_eq!(x.fetch_max(0xf731, SeqCst), 0x137f);
+@@ -140,7 +140,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn int_min() {
+     let x = AtomicIsize::new(0xf731);
+     assert_eq!(x.fetch_min(0x137f, SeqCst), 0xf731);
+@@ -150,7 +150,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn int_max() {
+     let x = AtomicIsize::new(0x137f);
+     assert_eq!(x.fetch_max(0xf731, SeqCst), 0x137f);
+@@ -160,7 +160,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn ptr_add_null() {
+     let atom = AtomicPtr::<i64>::new(core::ptr::null_mut());
+     assert_eq!(atom.fetch_ptr_add(1, SeqCst).addr(), 0);
+@@ -177,7 +177,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn ptr_add_data() {
+     let num = 0i64;
+     let n = &num as *const i64 as *mut _;
+@@ -203,7 +203,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn ptr_bitops() {
+     let atom = AtomicPtr::<i64>::new(core::ptr::null_mut());
+     assert_eq!(atom.fetch_or(0b0111, SeqCst).addr(), 0);
+@@ -217,7 +217,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(not(target_arch = "arm"), target_os = "linux"))] // Missing intrinsic in compiler-builtins
++#[cfg(any(not(target_arch = "arm"), target_os = "linux", target_os = "kellos"))] // Missing intrinsic in compiler-builtins
+ fn ptr_bitops_tagging() {
+     #[repr(align(16))]
+     struct Tagme(#[allow(dead_code)] u128);
 --- /dev/null
 +++ b/library/rtstartup/kellos-abi-note.S
 @@ -0,0 +1,24 @@
@@ -191,25 +307,1053 @@
 +    .long 1                     /* desc: ABI version */
 +    .balign 4
 +    .section .note.GNU-stack, "", @progbits
+--- a/library/std/build.rs
++++ b/library/std/build.rs
+@@ -18,6 +18,7 @@
+ 
+     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
+     if target_os == "linux"
++        || target_os == "kellos"
+         || target_os == "android"
+         || target_os == "netbsd"
+         || target_os == "dragonfly"
+--- a/library/std/src/fs/tests.rs
++++ b/library/std/src/fs/tests.rs
+@@ -218,6 +218,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -251,6 +252,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -285,6 +287,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -316,6 +319,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -1748,7 +1752,7 @@
+         check!(b.created());
+     }
+ 
+-    if cfg!(target_os = "linux") {
++    if cfg!(any(target_os = "linux", target_os = "kellos")) {
+         // Not always available
+         match (a.created(), b.created()) {
+             (Ok(t1), Ok(t2)) => assert!(t1 <= t2),
+@@ -1944,7 +1948,7 @@
+ 
+ /// Regression test for https://github.com/rust-lang/rust/issues/50619.
+ #[test]
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ fn test_read_dir_infinite_loop() {
+     use crate::io::ErrorKind;
+     use crate::process::Command;
+--- a/library/std/src/io/stdio.rs
++++ b/library/std/src/io/stdio.rs
+@@ -500,7 +500,7 @@
+ }
+ 
+ // only used by platform-dependent io::copy specializations, i.e. unused on some platforms
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+ impl StdinLock<'_> {
+     pub(crate) fn as_mut_buf(&mut self) -> &mut BufReader<impl Read> {
+         &mut self.inner
+--- /dev/null
++++ b/library/std/src/os/kellos/abi.rs
+@@ -0,0 +1,172 @@
++//! The Kellos ABI: what the kernel a program runs on says about itself.
++//!
++//! [`abi_info`] wraps the Kellos-only system call `kellos_abi_info` (number 1024, see
++//! Kellos's docs/abi.md), through the Kellos libc's `kellos_abi_info()`.
++
++#![unstable(feature = "kellos_abi", issue = "none")]
++
++use crate::ffi::CStr;
++use crate::{fmt, io};
++
++/// What [`abi_info`] reports: the Kellos ABI the calling program runs, the versions the
++/// kernel supports, and what the system has.
++#[derive(Clone)]
++pub struct AbiInfo {
++    raw: libc::kellos_abi_info,
++}
++
++/// System features, bits of [`AbiInfo::features`].
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub struct Features(u64);
++
++impl Features {
++    /// The kernel runs unmodified Linux x86_64 programs (its Linux personality).
++    pub const LINUX_ABI: Features = Features(libc::KELLOS_FEATURE_LINUX_ABI);
++    /// A framebuffer console.
++    pub const FRAMEBUFFER: Features = Features(libc::KELLOS_FEATURE_FRAMEBUFFER);
++    /// The NVIDIA GPU driver, bound to a GPU.
++    pub const NVIDIA_GPU: Features = Features(libc::KELLOS_FEATURE_NVIDIA_GPU);
++    /// DMA remapping by an IOMMU.
++    pub const IOMMU: Features = Features(libc::KELLOS_FEATURE_IOMMU);
++    /// A sound card.
++    pub const SOUND: Features = Features(libc::KELLOS_FEATURE_SOUND);
++    /// Active swap space.
++    pub const SWAP: Features = Features(libc::KELLOS_FEATURE_SWAP);
++
++    /// The raw bits (`KELLOS_FEATURE_*`).
++    pub fn bits(self) -> u64 {
++        self.0
++    }
++    /// Whether all of `other`'s features are present.
++    pub fn contains(self, other: Features) -> bool {
++        self.0 & other.0 == other.0
++    }
++}
++
++impl fmt::Debug for Features {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        const NAMES: [(Features, &str); 6] = [
++            (Features::LINUX_ABI, "LINUX_ABI"),
++            (Features::FRAMEBUFFER, "FRAMEBUFFER"),
++            (Features::NVIDIA_GPU, "NVIDIA_GPU"),
++            (Features::IOMMU, "IOMMU"),
++            (Features::SOUND, "SOUND"),
++            (Features::SWAP, "SWAP"),
++        ];
++        let mut rest = self.0;
++        let mut first = true;
++        for (feat, name) in NAMES {
++            if self.contains(feat) {
++                f.write_str(if first { "" } else { " | " })?;
++                f.write_str(name)?;
++                rest &= !feat.0;
++                first = false;
++            }
++        }
++        if rest != 0 || first {
++            if !first {
++                f.write_str(" | ")?;
++            }
++            write!(f, "{rest:#x}")?;
++        }
++        Ok(())
++    }
++}
++
++/// A process's system call personality.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++#[non_exhaustive]
++pub enum Personality {
++    /// The Linux x86_64 ABI (programs without the Kellos ELF note).
++    Linux,
++    /// The Kellos ABI (programs carrying the Kellos ELF note, such as everything built
++    /// for `x86_64-unknown-kellos`).
++    Kellos,
++}
++
++fn c_field(b: &[libc::c_char]) -> &str {
++    // SAFETY: c_char and u8 have the same size and alignment.
++    let b = unsafe { crate::slice::from_raw_parts(b.as_ptr().cast::<u8>(), b.len()) };
++    CStr::from_bytes_until_nul(b).ok().and_then(|s| s.to_str().ok()).unwrap_or("")
++}
++
++impl AbiInfo {
++    /// The Kellos ABI version this program runs (the version in its ELF note).
++    pub fn abi_version(&self) -> u32 {
++        self.raw.abi_version
++    }
++    /// The oldest and newest Kellos ABI versions the kernel runs.
++    pub fn supported_versions(&self) -> crate::ops::RangeInclusive<u32> {
++        self.raw.abi_min..=self.raw.abi_max
++    }
++    /// This process's system call personality (always [`Personality::Kellos`]: Linux
++    /// processes cannot make the call).
++    pub fn personality(&self) -> Personality {
++        if self.raw.personality == libc::KELLOS_PERSONALITY_KELLOS {
++            Personality::Kellos
++        } else {
++            Personality::Linux
++        }
++    }
++    /// The number of CPUs online.
++    pub fn cpus(&self) -> u32 {
++        self.raw.cpus
++    }
++    /// What the system has.
++    pub fn features(&self) -> Features {
++        Features(self.raw.features)
++    }
++    /// The kernel's release (what `uname -r` says).
++    pub fn release(&self) -> &str {
++        c_field(&self.raw.release)
++    }
++    /// The kernel's build: its source revision and build profile.
++    pub fn build_id(&self) -> &str {
++        c_field(&self.raw.build_id)
++    }
++}
++
++impl fmt::Debug for AbiInfo {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("AbiInfo")
++            .field("abi_version", &self.abi_version())
++            .field("supported_versions", &self.supported_versions())
++            .field("personality", &self.personality())
++            .field("cpus", &self.cpus())
++            .field("features", &self.features())
++            .field("release", &self.release())
++            .field("build_id", &self.build_id())
++            .finish()
++    }
++}
++
++/// Asks the kernel about the Kellos ABI (the `kellos_abi_info` system call).
++///
++/// # Errors
++///
++/// `ENOSYS` (an [`io::Error`] of kind [`io::ErrorKind::Unsupported`]) when the
++/// process does not run with the Kellos personality, or on a kernel without the call.
++///
++/// # Examples
++///
++/// ```no_run
++/// #![feature(kellos_abi)]
++/// use std::os::kellos::abi::{abi_info, Features};
++///
++/// let info = abi_info()?;
++/// println!("Kellos ABI {} on kernel {} ({})", info.abi_version(), info.release(), info.build_id());
++/// if info.features().contains(Features::NVIDIA_GPU) {
++///     println!("a GPU is available");
++/// }
++/// # Ok::<(), std::io::Error>(())
++/// ```
++pub fn abi_info() -> io::Result<AbiInfo> {
++    let mut raw: libc::kellos_abi_info = unsafe { crate::mem::zeroed() };
++    let len = crate::mem::size_of::<libc::kellos_abi_info>();
++    // SAFETY: `raw` is a writable kellos_abi_info of `len` bytes.
++    let n = unsafe { libc::kellos_abi_info(&mut raw, len) };
++    if n < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(AbiInfo { raw })
++}
+--- /dev/null
++++ b/library/std/src/os/kellos/fs.rs
+@@ -0,0 +1,10 @@
++//! Kellos-specific extensions to primitives in the [`std::fs`] module.
++//!
++//! The same as Linux's (`std::os::linux::fs`): Kellos has the Linux `stat`.
++//!
++//! [`std::fs`]: crate::fs
++
++#![stable(feature = "metadata_ext", since = "1.1.0")]
++
++#[stable(feature = "metadata_ext", since = "1.1.0")]
++pub use crate::os::linux::fs::MetadataExt;
+--- /dev/null
++++ b/library/std/src/os/kellos/mod.rs
+@@ -0,0 +1,20 @@
++//! Kellos-specific definitions.
++//!
++//! Kellos (`target_os = "kellos"`) runs Linux programs unchanged through a Linux
++//! personality, and its own programs (built for `x86_64-unknown-kellos`) through the
++//! Kellos ABI, whose version 1 has the Linux x86_64 system calls, numbered by the
++//! Kellos syscall table, plus Kellos-only calls. So the extension traits and types of
++//! [`std::os::linux`] that describe the Linux kernel ABI are Kellos's too, and are
++//! re-exported here as they are (same items, same stability); Kellos-only interfaces
++//! such as [`abi`] are here alone.
++//!
++//! [`std::os::linux`]: https://doc.rust-lang.org/std/os/linux/index.html
++
++#![stable(feature = "raw_ext", since = "1.1.0")]
++#![doc(cfg(target_os = "kellos"))]
++
++pub mod abi;
++pub mod fs;
++pub mod net;
++pub mod process;
++pub mod raw;
+--- /dev/null
++++ b/library/std/src/os/kellos/net.rs
+@@ -0,0 +1,11 @@
++//! Kellos-specific networking functionality: Linux's (abstract Unix socket addresses,
++//! socket options), as the Kellos socket ABI is Linux's.
++
++#![stable(feature = "unix_socket_abstract", since = "1.70.0")]
++
++#[stable(feature = "unix_socket_abstract", since = "1.70.0")]
++pub use crate::os::linux::net::SocketAddrExt;
++#[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
++pub use crate::os::linux::net::UnixSocketExt;
++#[stable(feature = "tcp_quickack", since = "1.89.0")]
++pub use crate::os::linux::net::TcpStreamExt;
+--- /dev/null
++++ b/library/std/src/os/kellos/process.rs
+@@ -0,0 +1,8 @@
++//! Kellos-specific extensions to primitives in the [`std::process`] module: Linux's
++//! pidfds (`clone3` with `CLONE_PIDFD`, `pidfd_open`), which Kellos's process ABI has.
++//!
++//! [`std::process`]: crate::process
++
++#![unstable(feature = "linux_pidfd", issue = "82971")]
++
++pub use crate::os::linux::process::{ChildExt, CommandExt, PidFd};
+--- /dev/null
++++ b/library/std/src/os/kellos/raw.rs
+@@ -0,0 +1,14 @@
++//! Kellos-specific raw type definitions: Linux's x86_64 ones.
++
++#![stable(feature = "raw_ext", since = "1.1.0")]
++#![deprecated(
++    since = "1.8.0",
++    note = "these type aliases are no longer supported by \
++            the standard library, the `libc` crate on \
++            crates.io should be used instead for the correct \
++            definitions"
++)]
++#![allow(deprecated)]
++
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub use crate::os::linux::raw::*;
+--- a/library/std/src/os/mod.rs
++++ b/library/std/src/os/mod.rs
+@@ -94,6 +94,9 @@
+ )))]
+ #[cfg(any(target_os = "linux", doc))]
+ pub mod linux;
++// Kellos re-exports the parts of std::os::linux that describe its ABI too (std::os::kellos).
++#[cfg(all(target_os = "kellos", not(doc)))]
++pub(crate) mod linux;
+ 
+ // wasi
+ #[cfg(not(all(
+@@ -147,6 +150,8 @@
+ pub mod horizon;
+ #[cfg(target_os = "hurd")]
+ pub mod hurd;
++#[cfg(target_os = "kellos")]
++pub mod kellos;
+ #[cfg(target_os = "illumos")]
+ pub mod illumos;
+ #[cfg(target_os = "ios")]
+@@ -194,5 +199,5 @@
+ ))]
+ pub mod fd;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android", target_os = "cygwin", doc))]
+ mod net;
+--- a/library/std/src/os/net/linux_ext/mod.rs
++++ b/library/std/src/os/net/linux_ext/mod.rs
+@@ -1,6 +1,6 @@
+ //! Linux, Android and Cygwin-specific networking functionality.
+ 
+-#![doc(cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin")))]
++#![doc(cfg(any(target_os = "linux", target_os = "kellos", target_os = "android", target_os = "cygwin")))]
+ 
+ #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
+ pub(crate) mod addr;
+--- a/library/std/src/os/net/linux_ext/tcp.rs
++++ b/library/std/src/os/net/linux_ext/tcp.rs
+@@ -4,7 +4,7 @@
+ 
+ use crate::sealed::Sealed;
+ use crate::sys::AsInner;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ use crate::time::Duration;
+ use crate::{io, net};
+ 
+@@ -84,7 +84,7 @@
+     /// stream.set_deferaccept(Duration::from_secs(1u64)).expect("set_deferaccept call failed");
+     /// ```
+     #[unstable(feature = "tcp_deferaccept", issue = "119639")]
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     fn set_deferaccept(&self, accept: Duration) -> io::Result<()>;
+ 
+     /// Gets the accept delay value of the `TCP_DEFER_ACCEPT` option.
+@@ -105,7 +105,7 @@
+     /// assert_eq!(stream.deferaccept().unwrap(), Duration::from_secs(1u64));
+     /// ```
+     #[unstable(feature = "tcp_deferaccept", issue = "119639")]
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     fn deferaccept(&self) -> io::Result<Duration>;
+ }
+ 
+@@ -122,12 +122,12 @@
+         self.as_inner().as_inner().quickack()
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     fn set_deferaccept(&self, accept: Duration) -> io::Result<()> {
+         self.as_inner().as_inner().set_deferaccept(accept)
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     fn deferaccept(&self) -> io::Result<Duration> {
+         self.as_inner().as_inner().deferaccept()
+     }
+--- a/library/std/src/os/net/linux_ext/tests.rs
++++ b/library/std/src/os/net/linux_ext/tests.rs
+@@ -27,7 +27,7 @@
+ }
+ 
+ #[test]
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ fn deferaccept() {
+     use crate::net::test::next_test_ip4;
+     use crate::net::{TcpListener, TcpStream};
+--- a/library/std/src/os/net/mod.rs
++++ b/library/std/src/os/net/mod.rs
+@@ -9,5 +9,5 @@
+         all(target_vendor = "fortanix", target_env = "sgx")
+     )
+ )))]
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android", target_os = "cygwin", doc))]
+ pub(super) mod linux_ext;
+--- a/library/std/src/os/unix/mod.rs
++++ b/library/std/src/os/unix/mod.rs
+@@ -63,6 +63,8 @@
+     pub use crate::os::hurd::*;
+     #[cfg(target_os = "illumos")]
+     pub use crate::os::illumos::*;
++    #[cfg(target_os = "kellos")]
++    pub use crate::os::kellos::*;
+     #[cfg(target_os = "l4re")]
+     pub use crate::os::l4re::*;
+     #[cfg(target_os = "linux")]
+--- a/library/std/src/os/unix/net/addr.rs
++++ b/library/std/src/os/unix/net/addr.rs
+@@ -1,6 +1,6 @@
+ use crate::bstr::ByteStr;
+ use crate::ffi::OsStr;
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ use crate::os::net::linux_ext;
+ use crate::os::unix::ffi::OsStrExt;
+ use crate::path::Path;
+@@ -241,7 +241,7 @@
+ 
+         // macOS seems to return a len of 16 and a zeroed sun_path for unnamed addresses
+         if len == 0
+-            || (cfg!(not(any(target_os = "linux", target_os = "android", target_os = "cygwin")))
++            || (cfg!(not(any(target_os = "linux", target_os = "kellos", target_os = "android", target_os = "cygwin")))
+                 && self.addr.sun_path[0] == 0)
+         {
+             AddressKind::Unnamed
+@@ -256,8 +256,8 @@
+ #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
+ impl Sealed for SocketAddr {}
+ 
+-#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin")))]
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
+ impl linux_ext::addr::SocketAddrExt for SocketAddr {
+     fn as_abstract_name(&self) -> Option<&[u8]> {
+--- a/library/std/src/os/unix/net/ancillary.rs
++++ b/library/std/src/os/unix/net/ancillary.rs
+@@ -13,7 +13,7 @@
+ // FIXME(#43348): Make libc adapt #[doc(cfg(...))] so we don't need these fake definitions here?
+ #[cfg(all(
+     doc,
+-    not(target_os = "linux"),
++    not(any(target_os = "linux", target_os = "kellos")),
+     not(target_os = "android"),
+     not(target_os = "netbsd"),
+     not(target_os = "freebsd"),
+@@ -194,7 +194,7 @@
+ #[cfg(all(
+     doc,
+     not(target_os = "android"),
+-    not(target_os = "linux"),
++    not(any(target_os = "linux", target_os = "kellos")),
+     not(target_os = "netbsd"),
+     not(target_os = "freebsd"),
+     not(target_os = "cygwin"),
+@@ -204,7 +204,7 @@
+ pub struct SocketCred(());
+ 
+ /// Unix credential.
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+ #[derive(Clone)]
+ pub struct SocketCred(libc::ucred);
+@@ -219,8 +219,8 @@
+ #[derive(Clone)]
+ pub struct SocketCred(libc::sockcred2);
+ 
+-#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin")))]
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ impl SocketCred {
+     /// Creates a Unix credential struct.
+     ///
+@@ -407,7 +407,7 @@
+ #[cfg(all(
+     doc,
+     not(target_os = "android"),
+-    not(target_os = "linux"),
++    not(any(target_os = "linux", target_os = "kellos")),
+     not(target_os = "netbsd"),
+     not(target_os = "freebsd"),
+     not(target_os = "cygwin"),
+@@ -418,7 +418,7 @@
+ /// This control message contains unix credentials.
+ ///
+ /// The level is equal to `SOL_SOCKET` and the type is equal to `SCM_CREDENTIALS` or `SCM_CREDS`.
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+ pub struct ScmCredentials<'a>(AncillaryDataIter<'a, libc::ucred>);
+ 
+@@ -434,6 +434,7 @@
+     doc,
+     target_os = "android",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "netbsd",
+     target_os = "freebsd",
+     target_os = "cygwin",
+@@ -463,6 +464,7 @@
+         doc,
+         target_os = "android",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "freebsd",
+         target_os = "cygwin",
+@@ -493,6 +495,7 @@
+         doc,
+         target_os = "android",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "freebsd",
+         target_os = "cygwin",
+@@ -513,7 +516,7 @@
+             match (*cmsg).cmsg_level {
+                 libc::SOL_SOCKET => match (*cmsg).cmsg_type {
+                     libc::SCM_RIGHTS => Ok(AncillaryData::as_rights(data)),
+-                    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++                    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+                     libc::SCM_CREDENTIALS => Ok(AncillaryData::as_credentials(data)),
+                     #[cfg(target_os = "freebsd")]
+                     libc::SCM_CREDS2 => Ok(AncillaryData::as_credentials(data)),
+@@ -734,6 +737,7 @@
+         doc,
+         target_os = "android",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "freebsd",
+         target_os = "cygwin",
+--- a/library/std/src/os/unix/net/datagram.rs
++++ b/library/std/src/os/unix/net/datagram.rs
+@@ -1,5 +1,6 @@
+ #[cfg(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+@@ -14,9 +15,9 @@
+ use libc::MSG_NOSIGNAL;
+ 
+ use super::{SocketAddr, sockaddr_un};
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ use super::{SocketAncillary, recv_vectored_with_ancillary_from, send_vectored_with_ancillary_to};
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ use crate::io::{IoSlice, IoSliceMut};
+ use crate::net::Shutdown;
+ use crate::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+@@ -28,6 +29,7 @@
+ use crate::{fmt, io};
+ #[cfg(not(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+@@ -397,11 +399,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -433,7 +435,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn recv_vectored_with_ancillary_from(
+         &self,
+@@ -453,11 +455,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -489,7 +491,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn recv_vectored_with_ancillary(
+         &self,
+@@ -600,11 +602,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -630,7 +632,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn send_vectored_with_ancillary_to<P: AsRef<Path>>(
+         &self,
+@@ -648,11 +650,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -678,7 +680,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn send_vectored_with_ancillary(
+         &self,
+@@ -839,11 +841,11 @@
+     /// Set the id of the socket for network filtering purpose
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"),
++        any(target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
++        not(any(target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_set_mark)]
+@@ -855,7 +857,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "linux", target_os = "freebsd", target_os = "openbsd",))]
++    #[cfg(any(doc, target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd",))]
+     #[unstable(feature = "unix_set_mark", issue = "96467")]
+     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+         self.0.set_mark(mark)
+--- a/library/std/src/os/unix/net/listener.rs
++++ b/library/std/src/os/unix/net/listener.rs
+@@ -82,6 +82,7 @@
+             #[cfg(any(
+                 // Silently capped to `/proc/sys/net/core/somaxconn`.
+                 target_os = "linux",
++                target_os = "kellos",
+                 // Silently capped to `kern.ipc.soacceptqueue`.
+                 target_os = "freebsd",
+                 // Silently capped to `kern.somaxconn sysctl`.
+@@ -96,6 +97,7 @@
+                 target_os = "espidf",
+                 target_os = "horizon",
+                 target_os = "linux",
++                target_os = "kellos",
+                 target_os = "freebsd",
+                 target_os = "openbsd",
+                 target_vendor = "apple",
+@@ -136,9 +138,9 @@
+     pub fn bind_addr(socket_addr: &SocketAddr) -> io::Result<UnixListener> {
+         unsafe {
+             let inner = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM)?;
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "kellos"))]
+             const backlog: core::ffi::c_int = -1;
+-            #[cfg(not(target_os = "linux"))]
++            #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+             const backlog: core::ffi::c_int = 128;
+             cvt(libc::bind(
+                 inner.as_raw_fd(),
+--- a/library/std/src/os/unix/net/mod.rs
++++ b/library/std/src/os/unix/net/mod.rs
+@@ -4,8 +4,8 @@
+ #![stable(feature = "unix_socket", since = "1.10.0")]
+ 
+ mod addr;
+-#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin")))]
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ mod ancillary;
+ mod datagram;
+ mod listener;
+@@ -15,6 +15,7 @@
+ #[cfg(any(
+     target_os = "android",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "netbsd",
+@@ -27,7 +28,7 @@
+ 
+ #[stable(feature = "unix_socket", since = "1.10.0")]
+ pub use self::addr::*;
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+ pub use self::ancillary::*;
+ #[stable(feature = "unix_socket", since = "1.10.0")]
+@@ -39,6 +40,7 @@
+ #[cfg(any(
+     target_os = "android",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "netbsd",
+--- a/library/std/src/os/unix/net/stream.rs
++++ b/library/std/src/os/unix/net/stream.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+-        target_os = "linux", target_os = "android",
++        target_os = "linux",
++        target_os = "kellos", target_os = "android",
+         target_os = "hurd",
+         target_os = "dragonfly", target_os = "freebsd",
+         target_os = "openbsd", target_os = "netbsd",
+@@ -16,11 +17,12 @@
+ }
+ 
+ use super::{SocketAddr, sockaddr_un};
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ use super::{SocketAncillary, recv_vectored_with_ancillary_from, send_vectored_with_ancillary_to};
+ #[cfg(any(
+     target_os = "android",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "netbsd",
+@@ -255,6 +257,7 @@
+     #[cfg(any(
+         target_os = "android",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "dragonfly",
+         target_os = "freebsd",
+         target_os = "netbsd",
+@@ -414,11 +417,11 @@
+     /// Set the id of the socket for network filtering purpose
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"),
++        any(target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
++        not(any(target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_set_mark)]
+@@ -430,7 +433,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "linux", target_os = "freebsd", target_os = "openbsd",))]
++    #[cfg(any(doc, target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd",))]
+     #[unstable(feature = "unix_set_mark", issue = "96467")]
+     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+         self.0.set_mark(mark)
+@@ -515,11 +518,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -551,7 +554,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn recv_vectored_with_ancillary(
+         &self,
+@@ -570,11 +573,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -600,7 +603,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn send_vectored_with_ancillary(
+         &self,
+--- a/library/std/src/os/unix/net/tests.rs
++++ b/library/std/src/os/unix/net/tests.rs
+@@ -5,9 +5,9 @@
+ use crate::os::android::net::{SocketAddrExt, UnixSocketExt};
+ #[cfg(target_os = "cygwin")]
+ use crate::os::cygwin::net::{SocketAddrExt, UnixSocketExt};
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ use crate::os::linux::net::{SocketAddrExt, UnixSocketExt};
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ use crate::os::unix::io::AsRawFd;
+ use crate::test_helpers::tmpdir;
+ use crate::thread;
+@@ -436,7 +436,7 @@
+     assert_eq!(err.kind(), ErrorKind::InvalidInput);
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ #[test]
+ fn abstract_socket_addr_debug() {
+     assert_eq!(
+@@ -450,7 +450,7 @@
+     assert!(UnixStream::connect("\0asdf").is_err());
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_stream_connect() {
+@@ -482,7 +482,7 @@
+     thread.join().unwrap();
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_stream_iter() {
+@@ -505,7 +505,7 @@
+     thread.join().unwrap();
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_datagram_bind_send_to_addr() {
+@@ -527,7 +527,7 @@
+     assert_eq!(addr.as_abstract_name().unwrap(), b"ns1");
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_datagram_connect_addr() {
+@@ -553,7 +553,7 @@
+     or_panic!(bsock2.recv_from(&mut buf));
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ fn test_abstract_name_too_long() {
+     match SocketAddr::from_abstract_name(
+@@ -567,7 +567,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ fn test_abstract_no_pathname_and_not_unnamed() {
+     let name = b"local";
+@@ -663,7 +663,7 @@
+     assert_eq!(msg, &buf[..]);
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ #[test]
+ fn test_send_vectored_fds_unix_stream() {
+     let (s1, s2) = or_panic!(UnixStream::pair());
+@@ -701,7 +701,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "android", ignore)] // Android SELinux rules prevent creating Unix sockets
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin recvmsg doesn't support Unix sockets
+@@ -770,7 +770,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ #[test]
+ #[cfg_attr(target_os = "android", ignore)] // Android SELinux rules prevent creating Unix sockets
+ fn test_send_vectored_with_ancillary_unix_datagram() {
+--- a/library/std/src/os/unix/net/ucred.rs
++++ b/library/std/src/os/unix/net/ucred.rs
+@@ -33,10 +33,10 @@
+     target_os = "nto"
+ ))]
+ pub(super) use self::impl_bsd::peer_cred;
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+ pub(super) use self::impl_linux::peer_cred;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android", target_os = "cygwin"))]
+ mod impl_linux {
+     use libc::{SO_PEERCRED, SOL_SOCKET, c_void, getsockopt, socklen_t, ucred};
+ 
+--- a/library/std/src/os/unix/net/ucred/tests.rs
++++ b/library/std/src/os/unix/net/ucred/tests.rs
+@@ -6,6 +6,7 @@
+ #[cfg(any(
+     target_os = "android",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "openbsd",
+@@ -25,7 +26,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_vendor = "apple"))]
+ fn test_socket_pair_pids(arg: Type) -> RetType {
+     // Create two connected sockets and get their peer credentials.
+     let (sock_a, sock_b) = UnixStream::pair().unwrap();
+--- a/library/std/src/process/tests.rs
++++ b/library/std/src/process/tests.rs
+@@ -479,7 +479,7 @@
+ #[cfg_attr(any(target_os = "emscripten", target_env = "sgx"), ignore)]
+ fn debug_print() {
+     const PIDFD: &'static str =
+-        if cfg!(target_os = "linux") { "    create_pidfd: false,\n" } else { "" };
++        if cfg!(any(target_os = "linux", target_os = "kellos")) { "    create_pidfd: false,\n" } else { "" };
+ 
+     let mut command = Command::new("some-boring-name");
+ 
+--- a/library/std/src/sys/args/unix.rs
++++ b/library/std/src/sys/args/unix.rs
+@@ -63,6 +63,7 @@
+ 
+ #[cfg(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     target_os = "freebsd",
+     target_os = "dragonfly",
 --- a/library/std/src/sys/env_consts.rs
 +++ b/library/std/src/sys/env_consts.rs
-@@ -180,13 +180,25 @@
+@@ -191,6 +191,17 @@
      pub const EXE_EXTENSION: &str = "";
  }
  
--#[cfg(any(target_os = "linux", target_os = "kellos"))]
-+// (Written so that rewrite-cfgs.py, which gives kellos the linux code, leaves it alone.)
-+#[cfg(all(any(target_os = "linux", target_os = "kellos"), not(target_os = "kellos")))]
- pub mod os {
-     pub const FAMILY: &str = "unix";
-     pub const OS: &str = "linux";
-     pub const DLL_PREFIX: &str = "lib";
-     pub const DLL_SUFFIX: &str = ".so";
-     pub const DLL_EXTENSION: &str = "so";
-+    pub const EXE_SUFFIX: &str = "";
-+    pub const EXE_EXTENSION: &str = "";
-+}
-+
 +#[cfg(target_os = "kellos")]
 +pub mod os {
 +    pub const FAMILY: &str = "unix";
@@ -217,9 +1361,1489 @@
 +    pub const DLL_PREFIX: &str = "lib";
 +    pub const DLL_SUFFIX: &str = ".so";
 +    pub const DLL_EXTENSION: &str = "so";
-     pub const EXE_SUFFIX: &str = "";
-     pub const EXE_EXTENSION: &str = "";
++    pub const EXE_SUFFIX: &str = "";
++    pub const EXE_EXTENSION: &str = "";
++}
++
+ #[cfg(target_os = "macos")]
+ pub mod os {
+     pub const FAMILY: &str = "unix";
+--- a/library/std/src/sys/exit.rs
++++ b/library/std/src/sys/exit.rs
+@@ -1,5 +1,5 @@
+ cfg_select! {
+-    target_os = "linux" => {
++    any(target_os = "linux", target_os = "kellos") => {
+         /// Mitigation for <https://github.com/rust-lang/rust/issues/126600>
+         ///
+         /// On glibc, `libc::exit` has been observed to not always be thread-safe.
+@@ -73,7 +73,7 @@
+         target_os = "hermit" => {
+             unsafe { hermit_abi::exit(code) }
+         }
+-        target_os = "linux" => {
++        any(target_os = "linux", target_os = "kellos") => {
+             unsafe {
+                 unique_thread_exit();
+                 libc::exit(code)
+--- a/library/std/src/sys/fd/unix.rs
++++ b/library/std/src/sys/fd/unix.rs
+@@ -5,6 +5,7 @@
+ 
+ #[cfg(not(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "l4re",
+     target_os = "android",
+     target_os = "hurd",
+@@ -13,6 +14,7 @@
+ #[cfg(any(
+     target_os = "android",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "l4re",
+     target_os = "hurd",
+ ))]
+@@ -75,6 +77,7 @@
+     target_os = "android",
+     target_os = "emscripten",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "nto",
+ ))]
+ const fn max_iov() -> usize {
+@@ -88,6 +91,7 @@
+     target_os = "espidf",
+     target_os = "freebsd",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "netbsd",
+     target_os = "nuttx",
+     target_os = "nto",
+@@ -217,6 +221,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd", // OpenBSD 2.7
+     ))]
+@@ -242,6 +247,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_vendor = "apple",
+@@ -424,6 +430,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd", // OpenBSD 2.7
+     ))]
+@@ -449,6 +456,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_vendor = "apple",
+@@ -556,6 +564,7 @@
+         target_os = "fuchsia",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "cygwin",
+         target_os = "haiku",
+         target_os = "redox",
+@@ -580,6 +589,7 @@
+         target_os = "fuchsia",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "cygwin",
+         target_os = "haiku",
+         target_os = "redox",
+@@ -604,7 +614,7 @@
+         Ok(())
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+         unsafe {
+             let v = nonblocking as libc::c_int;
+@@ -613,7 +623,7 @@
+         }
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+         unsafe {
+             let previous = cvt(libc::fcntl(self.as_raw_fd(), libc::F_GETFL))?;
+--- a/library/std/src/sys/fs/mod.rs
++++ b/library/std/src/sys/fs/mod.rs
+@@ -15,7 +15,7 @@
+         pub use unix::chroot;
+         #[cfg(not(target_os = "wasi"))]
+         pub(crate) use unix::debug_assert_fd_is_open;
+-        #[cfg(any(target_os = "linux", target_os = "android"))]
++        #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+         pub(super) use unix::CachedFileMetadata;
+         use crate::sys::helpers::run_path_with_cstr as with_native_path;
+     }
+--- a/library/std/src/sys/fs/unix.rs
++++ b/library/std/src/sys/fs/unix.rs
+@@ -32,7 +32,7 @@
+     target_os = "solaris",
+     target_os = "vita",
+     target_os = "wasi",
+-    all(target_os = "linux", target_env = "musl"),
++    all(any(target_os = "linux", target_os = "kellos"), target_env = "musl"),
+ ))]
+ use libc::readdir as readdir64;
+ #[cfg(not(any(
+@@ -44,6 +44,7 @@
+     target_os = "illumos",
+     target_os = "l4re",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "nto",
+     target_os = "redox",
+     target_os = "solaris",
+@@ -324,7 +325,7 @@
  }
+ 
+ fn get_path_from_fd(fd: c_int) -> Option<PathBuf> {
+-    #[cfg(any(target_os = "linux", target_os = "illumos", target_os = "solaris"))]
++    #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "illumos", target_os = "solaris"))]
+     fn get_path(fd: c_int) -> Option<PathBuf> {
+         let mut p = PathBuf::from("/proc/self/fd");
+         p.push(&fd.to_string());
+@@ -386,6 +387,7 @@
+ 
+     #[cfg(not(any(
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "vxworks",
+         target_os = "freebsd",
+         target_os = "netbsd",
+@@ -409,6 +411,7 @@
+     target_os = "hurd",
+     target_os = "illumos",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "nto",
+     target_os = "redox",
+     target_os = "solaris",
+@@ -435,6 +438,7 @@
+     target_os = "hurd",
+     target_os = "illumos",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "nto",
+     target_os = "redox",
+     target_os = "solaris",
+@@ -461,6 +465,7 @@
+     target_os = "hurd",
+     target_os = "illumos",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "nto",
+     target_os = "redox",
+     target_os = "solaris",
+@@ -843,6 +848,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "nto",
+         target_os = "redox",
+         target_os = "solaris",
+@@ -941,6 +947,7 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "nto",
+         target_os = "redox",
+         target_os = "solaris",
+@@ -1135,6 +1142,7 @@
+         target_os = "illumos",
+         target_os = "l4re",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "nto",
+         target_os = "redox",
+         target_os = "rtems",
+@@ -1189,6 +1197,7 @@
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "solaris",
+         target_os = "illumos",
+         target_os = "fuchsia",
+@@ -1206,6 +1215,7 @@
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "solaris",
+         target_os = "illumos",
+         target_os = "fuchsia",
+@@ -1404,6 +1414,7 @@
+             target_os = "freebsd",
+             target_os = "fuchsia",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "cygwin",
+             target_os = "android",
+             target_os = "netbsd",
+@@ -1419,6 +1430,7 @@
+             target_os = "fuchsia",
+             target_os = "freebsd",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "cygwin",
+             target_os = "netbsd",
+             target_os = "openbsd",
+@@ -1436,6 +1448,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1462,6 +1475,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1479,6 +1493,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1505,6 +1520,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1522,6 +1538,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1564,6 +1581,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1584,6 +1602,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1626,6 +1645,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1646,6 +1666,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -1672,6 +1693,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "cygwin",
+@@ -2371,7 +2393,7 @@
+         }
+     }
+ }
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+ pub(in crate::sys) use cfm::CachedFileMetadata;
+ 
+ #[cfg(not(target_vendor = "apple"))]
+--- a/library/std/src/sys/helpers/mod.rs
++++ b/library/std/src/sys/helpers/mod.rs
+@@ -3,7 +3,7 @@
+ //! If any of these have uses outside of `sys`, please move them to a different
+ //! module.
+ 
+-#[cfg_attr(not(target_os = "linux"), allow(unused))] // Not used on all platforms.
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused))] // Not used on all platforms.
+ mod small_c_string;
+ #[cfg_attr(not(target_os = "windows"), allow(unused))] // Not used on all platforms.
+ mod wstr;
+@@ -11,7 +11,7 @@
+ #[cfg(test)]
+ mod tests;
+ 
+-#[cfg_attr(not(target_os = "linux"), allow(unused))] // Not used on all platforms.
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused))] // Not used on all platforms.
+ pub use small_c_string::{run_path_with_cstr, run_with_cstr};
+ #[cfg_attr(not(target_os = "windows"), allow(unused))] // Not used on all platforms.
+ pub use wstr::WStrUnits;
+@@ -29,7 +29,7 @@
+     q * numerator + r * numerator / denom
+ }
+ 
+-#[cfg_attr(not(target_os = "linux"), allow(unused))] // Not used on all platforms.
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused))] // Not used on all platforms.
+ pub fn ignore_notfound<T>(result: crate::io::Result<T>) -> crate::io::Result<()> {
+     match result {
+         Err(err) if err.kind() == crate::io::ErrorKind::NotFound => Ok(()),
+--- a/library/std/src/sys/io/error/unix.rs
++++ b/library/std/src/sys/io/error/unix.rs
+@@ -6,6 +6,7 @@
+     #[cfg_attr(
+         any(
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "emscripten",
+             target_os = "fuchsia",
+             target_os = "l4re",
+@@ -159,6 +160,7 @@
+             all(
+                 any(
+                     target_os = "linux",
++                    target_os = "kellos",
+                     target_os = "hurd",
+                     target_env = "newlib",
+                     target_os = "cygwin"
+--- a/library/std/src/sys/io/kernel_copy/linux.rs
++++ b/library/std/src/sys/io/kernel_copy/linux.rs
+@@ -741,7 +741,7 @@
+         ) -> libc::ssize_t;
+     );
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     use libc::splice;
+ 
+     match mode {
+--- a/library/std/src/sys/io/kernel_copy/linux/tests.rs
++++ b/library/std/src/sys/io/kernel_copy/linux/tests.rs
+@@ -210,7 +210,7 @@
+     });
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+ #[bench]
+ fn bench_socket_pipe_socket_copy(b: &mut test::Bencher) {
+     use super::CopyResult;
+--- a/library/std/src/sys/io/kernel_copy/mod.rs
++++ b/library/std/src/sys/io/kernel_copy/mod.rs
+@@ -1,11 +1,11 @@
+ pub enum CopyState {
+-    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), expect(dead_code))]
++    #[cfg_attr(not(any(target_os = "linux", target_os = "kellos", target_os = "android")), expect(dead_code))]
+     Ended(u64),
+     Fallback(u64),
+ }
+ 
+ cfg_select! {
+-    any(target_os = "linux", target_os = "android") => {
++    any(target_os = "linux", target_os = "kellos", target_os = "android") => {
+         mod linux;
+         pub use linux::kernel_copy;
+     }
+--- a/library/std/src/sys/io/mod.rs
++++ b/library/std/src/sys/io/mod.rs
+@@ -50,13 +50,13 @@
+ 
+ mod kernel_copy;
+ 
+-#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused_imports))]
+ #[cfg(all(
+     target_family = "unix",
+     not(any(target_os = "dragonfly", target_os = "vxworks", target_os = "rtems"))
+ ))]
+ pub use error::errno_location;
+-#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused_imports))]
+ #[cfg(any(
+     all(target_family = "unix", not(any(target_os = "vxworks", target_os = "rtems"))),
+     target_os = "wasi",
+--- a/library/std/src/sys/mod.rs
++++ b/library/std/src/sys/mod.rs
+@@ -33,13 +33,13 @@
+ pub use pal::*;
+ 
+ /// A trait for viewing representations from std types.
+-#[cfg_attr(not(target_os = "linux"), allow(unused))]
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused))]
+ pub(crate) trait AsInner<Inner: ?Sized> {
+     fn as_inner(&self) -> &Inner;
+ }
+ 
+ /// A trait for viewing representations from std types.
+-#[cfg_attr(not(target_os = "linux"), allow(unused))]
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused))]
+ pub(crate) trait AsInnerMut<Inner: ?Sized> {
+     fn as_inner_mut(&mut self) -> &mut Inner;
+ }
+--- a/library/std/src/sys/net/connection/mod.rs
++++ b/library/std/src/sys/net/connection/mod.rs
+@@ -37,7 +37,7 @@
+ 
+ #[cfg_attr(
+     // Make sure that this is used on some platforms at least.
+-    not(any(target_os = "linux", target_os = "windows")),
++    not(any(target_os = "linux", target_os = "kellos", target_os = "windows")),
+     allow(dead_code)
+ )]
+ fn each_addr<A: crate::net::ToSocketAddrs, F, T>(addr: A, mut f: F) -> crate::io::Result<T>
+--- a/library/std/src/sys/net/connection/socket/mod.rs
++++ b/library/std/src/sys/net/connection/socket/mod.rs
+@@ -60,7 +60,8 @@
+ 
+ cfg_select! {
+     any(
+-        target_os = "linux", target_os = "android",
++        target_os = "linux",
++        target_os = "kellos", target_os = "android",
+         target_os = "hurd",
+         target_os = "dragonfly", target_os = "freebsd",
+         target_os = "openbsd", target_os = "netbsd",
+--- a/library/std/src/sys/net/connection/socket/unix.rs
++++ b/library/std/src/sys/net/connection/socket/unix.rs
+@@ -72,6 +72,7 @@
+                 target_os = "illumos",
+                 target_os = "hurd",
+                 target_os = "linux",
++                target_os = "kellos",
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -119,6 +120,7 @@
+                     target_os = "freebsd",
+                     target_os = "illumos",
+                     target_os = "linux",
++                    target_os = "kellos",
+                     target_os = "hurd",
+                     target_os = "netbsd",
+                     target_os = "openbsd",
+@@ -250,6 +252,7 @@
+                 target_os = "freebsd",
+                 target_os = "illumos",
+                 target_os = "linux",
++                target_os = "kellos",
+                 target_os = "hurd",
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+@@ -352,7 +355,7 @@
+         self.recv_from_with_flags(buf, 0)
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     pub fn recv_msg(&self, msg: &mut libc::msghdr) -> io::Result<usize> {
+         let n = cvt(unsafe { libc::recvmsg(self.as_raw_fd(), msg, libc::MSG_CMSG_CLOEXEC) })?;
+         Ok(n as usize)
+@@ -376,7 +379,7 @@
+         self.0.is_write_vectored()
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     pub fn send_msg(&self, msg: &mut libc::msghdr) -> io::Result<usize> {
+         let n = cvt(unsafe { libc::sendmsg(self.as_raw_fd(), msg, 0) })?;
+         Ok(n as usize)
+@@ -464,25 +467,25 @@
+         Ok(raw != 0)
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     pub fn set_quickack(&self, quickack: bool) -> io::Result<()> {
+         unsafe { setsockopt(self, libc::IPPROTO_TCP, libc::TCP_QUICKACK, quickack as c_int) }
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     pub fn quickack(&self) -> io::Result<bool> {
+         let raw: c_int = unsafe { getsockopt(self, libc::IPPROTO_TCP, libc::TCP_QUICKACK)? };
+         Ok(raw != 0)
+     }
+ 
+     // bionic libc makes no use of this flag
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn set_deferaccept(&self, accept: Duration) -> io::Result<()> {
+         let val = cmp::min(accept.as_secs(), c_int::MAX as u64) as c_int;
+         unsafe { setsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val) }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn deferaccept(&self) -> io::Result<Duration> {
+         let raw: c_int = unsafe { getsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT)? };
+         Ok(Duration::from_secs(raw as _))
+@@ -536,12 +539,12 @@
+         Ok(raw != 0)
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     pub fn set_passcred(&self, passcred: bool) -> io::Result<()> {
+         unsafe { setsockopt(self, libc::SOL_SOCKET, libc::SO_PASSCRED, passcred as libc::c_int) }
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos", target_os = "cygwin"))]
+     pub fn passcred(&self) -> io::Result<bool> {
+         let passcred: libc::c_int =
+             unsafe { getsockopt(self, libc::SOL_SOCKET, libc::SO_PASSCRED)? };
+@@ -598,9 +601,9 @@
+         self.0.set_nonblocking(nonblocking)
+     }
+ 
+-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
++    #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "freebsd", target_os = "openbsd"))]
+     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         let option = libc::SO_MARK;
+         #[cfg(target_os = "freebsd")]
+         let option = libc::SO_USER_COOKIE;
+--- a/library/std/src/sys/pal/unix/futex.rs
++++ b/library/std/src/sys/pal/unix/futex.rs
+@@ -1,5 +1,6 @@
+ #![cfg(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     all(target_os = "emscripten", target_feature = "atomics"),
+     target_os = "freebsd",
+@@ -26,7 +27,7 @@
+ /// Returns directly if the futex doesn't hold the expected value.
+ ///
+ /// Returns false on timeout, and true in all other cases.
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android", target_os = "freebsd"))]
+ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
+     use super::time::Timespec;
+     use crate::ptr::null;
+@@ -67,7 +68,7 @@
+                         umtx_timeout_ptr as *mut _,
+                     )
+                 }
+-                any(target_os = "linux", target_os = "android") => {
++                any(target_os = "linux", target_os = "kellos", target_os = "android") => {
+                     // Use FUTEX_WAIT_BITSET rather than FUTEX_WAIT to be able to give an
+                     // absolute time rather than a relative time.
+                     libc::syscall(
+@@ -100,7 +101,7 @@
+ /// or false if no thread was waiting on this futex.
+ ///
+ /// On some platforms, this always returns false.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+ pub fn futex_wake(futex: &Atomic<u32>) -> bool {
+     let ptr = futex as *const Atomic<u32>;
+     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+@@ -108,7 +109,7 @@
+ }
+ 
+ /// Wakes up all threads that are waiting on `futex_wait` on this futex.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+ pub fn futex_wake_all(futex: &Atomic<u32>) {
+     let ptr = futex as *const Atomic<u32>;
+     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+--- a/library/std/src/sys/pal/unix/mod.rs
++++ b/library/std/src/sys/pal/unix/mod.rs
+@@ -5,7 +5,7 @@
+ #[cfg(target_os = "fuchsia")]
+ pub mod fuchsia;
+ pub mod futex;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ pub mod linux;
+ pub mod os;
+ pub mod stack_overflow;
+--- a/library/std/src/sys/pal/unix/os.rs
++++ b/library/std/src/sys/pal/unix/os.rs
+@@ -256,6 +256,7 @@
+ 
+ #[cfg(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "cygwin",
+     target_os = "hurd",
+     target_os = "android",
+--- a/library/std/src/sys/pal/unix/stack_overflow.rs
++++ b/library/std/src/sys/pal/unix/stack_overflow.rs
+@@ -29,6 +29,7 @@
+     not(miri),
+     any(
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "macos",
+@@ -47,6 +48,7 @@
+     not(miri),
+     any(
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "macos",
+@@ -210,6 +212,7 @@
+             target_os = "openbsd",
+             target_os = "netbsd",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "dragonfly",
+         ))]
+         let flags = MAP_PRIVATE | MAP_ANON | libc::MAP_STACK;
+@@ -217,6 +220,7 @@
+             target_os = "openbsd",
+             target_os = "netbsd",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "dragonfly",
+         )))]
+         let flags = MAP_PRIVATE | MAP_ANON;
+@@ -305,7 +309,7 @@
+     }
+ 
+     /// Modern kernels on modern hardware can have dynamic signal stack sizes.
+-    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "android"))]
+     fn sigstack_size() -> usize {
+         let dynamic_sigstksz = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) };
+         // If getauxval couldn't find the entry, it returns 0,
+@@ -315,7 +319,7 @@
+     }
+ 
+     /// Not all OS support hardware where this is needed.
+-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
++    #[cfg(not(any(target_os = "linux", target_os = "kellos", target_os = "android")))]
+     fn sigstack_size() -> usize {
+         libc::SIGSTKSZ
+     }
+@@ -356,6 +360,7 @@
+         target_os = "netbsd",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "l4re"
+     ))]
+     unsafe fn get_stack_start() -> Option<*mut libc::c_void> {
+@@ -411,7 +416,7 @@
+             // this way someone on any unix-y OS can check that all these compile
+             if cfg!(all(target_os = "linux", not(target_env = "musl"))) {
+                 install_main_guard_linux(page_size)
+-            } else if cfg!(all(target_os = "linux", target_env = "musl")) {
++            } else if cfg!(all(any(target_os = "linux", target_os = "kellos"), target_env = "musl")) {
+                 install_main_guard_linux_musl(page_size)
+             } else if cfg!(target_os = "freebsd") {
+                 #[cfg(not(target_os = "freebsd"))]
+@@ -554,6 +559,7 @@
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "netbsd",
+         target_os = "l4re"
+     ))]
+@@ -575,7 +581,7 @@
+             let mut guardsize = 0;
+             assert_eq!(libc::pthread_attr_getguardsize(attr.as_ptr(), &mut guardsize), 0);
+             if guardsize == 0 {
+-                if cfg!(all(target_os = "linux", target_env = "musl")) {
++                if cfg!(all(any(target_os = "linux", target_os = "kellos"), target_env = "musl")) {
+                     // musl versions before 1.1.19 always reported guard
+                     // size obtained from pthread_attr_get_np as zero.
+                     // Use page size as a fallback.
+@@ -591,7 +597,7 @@
+             let stackaddr = stackptr.addr();
+             ret = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "hurd")) {
+                 Some(stackaddr - guardsize..stackaddr)
+-            } else if cfg!(all(target_os = "linux", target_env = "musl")) {
++            } else if cfg!(all(any(target_os = "linux", target_os = "kellos"), target_env = "musl")) {
+                 Some(stackaddr - guardsize..stackaddr)
+             } else if cfg!(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc")))
+             {
+@@ -625,6 +631,7 @@
+     miri,
+     not(any(
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "macos",
+--- a/library/std/src/sys/pal/unix/sync/mod.rs
++++ b/library/std/src/sys/pal/unix/sync/mod.rs
+@@ -1,5 +1,6 @@
+ #![cfg(not(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     all(target_os = "emscripten", target_feature = "atomics"),
+     target_os = "freebsd",
+--- a/library/std/src/sys/pal/unix/weak/mod.rs
++++ b/library/std/src/sys/pal/unix/weak/mod.rs
+@@ -33,9 +33,9 @@
+         // There are a variety of `#[cfg]`s controlling which targets are involved in
+         // each instance of `weak!`. Rather than trying to unify all of
+         // that, we'll just allow that some unix targets don't use this macro at all.
+-        #[cfg_attr(not(target_os = "linux"), allow(unused_macros, dead_code))]
++        #[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused_macros, dead_code))]
+         mod weak_linkage;
+-        #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
++        #[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(unused_imports))]
+         pub(crate) use weak_linkage::weak;
+     }
+ }
+@@ -46,7 +46,7 @@
+ #[cfg(all(target_os = "linux", target_env = "gnu"))]
+ pub(crate) use dlsym::weak as dlsym;
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ mod syscall;
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ pub(crate) use syscall::syscall;
+--- a/library/std/src/sys/pipe/unix.rs
++++ b/library/std/src/sys/pipe/unix.rs
+@@ -19,6 +19,7 @@
+             target_os = "hurd",
+             target_os = "illumos",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "netbsd",
+             target_os = "openbsd",
+             target_os = "cygwin",
+--- a/library/std/src/sys/process/mod.rs
++++ b/library/std/src/sys/process/mod.rs
+@@ -23,7 +23,7 @@
+ 
+ // This module is shared by all platforms, but nearly all platforms except for
+ // the "normal" UNIX ones leave some of this code unused.
+-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
++#[cfg_attr(not(any(target_os = "linux", target_os = "kellos")), allow(dead_code))]
+ mod env;
+ 
+ pub use env::CommandEnvs;
+--- a/library/std/src/sys/process/unix/common.rs
++++ b/library/std/src/sys/process/unix/common.rs
+@@ -99,7 +99,7 @@
+     stdin: Option<Stdio>,
+     stdout: Option<Stdio>,
+     stderr: Option<Stdio>,
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     create_pidfd: bool,
+     pgroup: Option<pid_t>,
+     setsid: bool,
+@@ -179,7 +179,7 @@
+             stdin: None,
+             stdout: None,
+             stderr: None,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "kellos"))]
+             create_pidfd: false,
+             pgroup: None,
+             setsid: false,
+@@ -222,18 +222,18 @@
+         self.setsid = setsid;
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn create_pidfd(&mut self, val: bool) {
+         self.create_pidfd = val;
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+     #[allow(dead_code)]
+     pub fn get_create_pidfd(&self) -> bool {
+         false
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn get_create_pidfd(&self) -> bool {
+         self.create_pidfd
+     }
+@@ -523,7 +523,7 @@
+                 debug_command.field("pgroup", &self.pgroup);
+             }
+ 
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "kellos"))]
+             {
+                 debug_command.field("create_pidfd", &self.create_pidfd);
+             }
+--- a/library/std/src/sys/process/unix/unix.rs
++++ b/library/std/src/sys/process/unix/unix.rs
+@@ -15,7 +15,7 @@
+ use crate::num::NonZero;
+ use crate::process::StdioPipes;
+ use crate::sys::cvt;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ use crate::sys::pal::linux::pidfd::PidFd;
+ use crate::{fmt, mem, sys};
+ 
+@@ -74,10 +74,10 @@
+             return Ok((ret, ours));
+         }
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         let (input, output) = sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
+ 
+-        #[cfg(not(target_os = "linux"))]
++        #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+         let (input, output) = sys::pipe::pipe()?;
+ 
+         // Whatever happens after the fork is almost for sure going to touch or
+@@ -97,7 +97,7 @@
+             crate::panic::always_abort();
+             mem::forget(env_lock); // avoid non-async-signal-safe unlocking
+             drop(input);
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "kellos"))]
+             if self.get_create_pidfd() {
+                 self.send_pidfd(&output);
+             }
+@@ -124,10 +124,10 @@
+         drop(env_lock);
+         drop(output);
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         let pidfd = if self.get_create_pidfd() { self.recv_pidfd(&input) } else { -1 };
+ 
+-        #[cfg(not(target_os = "linux"))]
++        #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+         let pidfd = -1;
+ 
+         // Safety: We obtained the pidfd (on Linux) using SOCK_SEQPACKET, so it's valid.
+@@ -422,7 +422,7 @@
+         target_os = "freebsd",
+         target_os = "illumos",
+         all(target_os = "linux", target_env = "gnu"),
+-        all(target_os = "linux", target_env = "musl"),
++        all(any(target_os = "linux", target_os = "kellos"), target_env = "musl"),
+         target_os = "nto",
+         target_vendor = "apple",
+         target_os = "cygwin",
+@@ -441,7 +441,7 @@
+         target_os = "freebsd",
+         target_os = "illumos",
+         all(target_os = "linux", target_env = "gnu"),
+-        all(target_os = "linux", target_env = "musl"),
++        all(any(target_os = "linux", target_os = "kellos"), target_env = "musl"),
+         target_os = "nto",
+         target_vendor = "apple",
+         target_os = "cygwin",
+@@ -451,7 +451,7 @@
+         stdio: &ChildPipes,
+         envp: Option<&CStringArray>,
+     ) -> io::Result<Option<Process>> {
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         use core::sync::atomic::{Atomic, AtomicU8, Ordering};
+ 
+         use crate::mem::MaybeUninit;
+@@ -468,7 +468,7 @@
+         }
+ 
+         cfg_select! {
+-            target_os = "linux" => {
++            any(target_os = "linux", target_os = "kellos") => {
+                 use crate::sys::weak::weak;
+ 
+                 weak!(
+@@ -596,7 +596,7 @@
+         /// Some platforms can set a new working directory for a spawned process in the
+         /// `posix_spawn` path. This function looks up the function pointer for adding
+         /// such an action to a `posix_spawn_file_actions_t` struct.
+-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
++        #[cfg(not(any(all(any(target_os = "linux", target_os = "kellos"), target_env = "musl"), target_os = "cygwin")))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             use crate::sys::weak::weak;
+ 
+@@ -632,7 +632,7 @@
+         /// of the symbol at compile time or know about it upfront.
+         ///
+         /// Cygwin doesn't support weak symbol, so just link it.
+-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
++        #[cfg(any(all(any(target_os = "linux", target_os = "kellos"), target_env = "musl"), target_os = "cygwin"))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             // Our minimum required musl supports this function, so we can just use it.
+             Some(libc::posix_spawn_file_actions_addchdir_np)
+@@ -768,7 +768,7 @@
+             #[cfg(target_os = "nto")]
+             let spawn_fn = retrying_libc_posix_spawnp;
+ 
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "kellos"))]
+             if self.get_create_pidfd() && PIDFD_SUPPORTED.load(Ordering::Relaxed) == SPAWN {
+                 let mut pidfd: libc::c_int = -1;
+                 let spawn_res = pidfd_spawnp.get().unwrap()(
+@@ -830,7 +830,7 @@
+         }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     fn send_pidfd(&self, sock: &crate::sys::net::Socket) {
+         use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+ 
+@@ -888,7 +888,7 @@
+         }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     fn recv_pidfd(&self, sock: &crate::sys::net::Socket) -> pid_t {
+         use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+ 
+@@ -954,12 +954,12 @@
+     // This is None if the user did not request pidfd creation,
+     // or if the pidfd could not be created for some reason
+     // (e.g. the `pidfd_open` syscall was not available).
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pidfd: Option<PidFd>,
+ }
+ 
+ impl Process {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     /// # Safety
+     ///
+     /// `pidfd` must either be -1 (representing no file descriptor) or a valid, exclusively owned file
+@@ -974,7 +974,7 @@
+         Process { pid, status: None, pidfd }
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+     unsafe fn new(pid: pid_t, _pidfd: pid_t) -> Self {
+         Process { pid, status: None }
+     }
+@@ -994,7 +994,7 @@
+         if self.status.is_some() {
+             return Ok(());
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             // pidfd_send_signal predates pidfd_open. so if we were able to get an fd then sending signals will work too
+             return pid_fd.send_signal(signal);
+@@ -1007,7 +1007,7 @@
+         if let Some(status) = self.status {
+             return Ok(status);
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             let status = pid_fd.wait()?;
+             self.status = Some(status);
+@@ -1023,7 +1023,7 @@
+         if let Some(status) = self.status {
+             return Ok(Some(status));
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "kellos"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             let status = pid_fd.try_wait()?;
+             if let Some(status) = status {
+@@ -1060,7 +1060,7 @@
+         ExitStatus(status)
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     pub fn from_waitid_siginfo(siginfo: libc::siginfo_t) -> ExitStatus {
+         let status = unsafe { siginfo.si_status() };
+ 
+@@ -1189,7 +1189,7 @@
+             )
+         ))]
+         libc::SIGSTKFLT => " (SIGSTKFLT)",
+-        #[cfg(any(target_os = "linux", target_os = "nto", target_os = "cygwin"))]
++        #[cfg(any(target_os = "linux", target_os = "kellos", target_os = "nto", target_os = "cygwin"))]
+         libc::SIGPWR => " (SIGPWR)",
+         #[cfg(any(
+             target_os = "freebsd",
+@@ -1262,7 +1262,7 @@
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ mod linux_child_ext {
+     use crate::io::ErrorKind;
+     use crate::os::linux::process as os;
+@@ -1295,6 +1295,6 @@
+ mod tests;
+ 
+ // See [`unsupported_wait_status::compare_with_linux`];
+-#[cfg(all(test, target_os = "linux"))]
++#[cfg(all(test, any(target_os = "linux", target_os = "kellos")))]
+ #[path = "unsupported/wait_status.rs"]
+ mod unsupported_wait_status;
+--- a/library/std/src/sys/process/unix/unix/tests.rs
++++ b/library/std/src/sys/process/unix/unix/tests.rs
+@@ -23,7 +23,7 @@
+     //   https://github.com/rust-lang/rust/pull/82749#issuecomment-790525956
+     // The purpose of this test is to test our string formatting, not our understanding of the wait
+     // status magic numbers. So restrict these to Linux.
+-    if cfg!(target_os = "linux") {
++    if cfg!(any(target_os = "linux", target_os = "kellos")) {
+         #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+         t(0x0137f, "stopped (not terminated) by signal: 19 (SIGPWR)");
+ 
+--- a/library/std/src/sys/process/unix/unsupported/wait_status/tests.rs
++++ b/library/std/src/sys/process/unix/unsupported/wait_status/tests.rs
+@@ -6,7 +6,7 @@
+ // the implementation used on non-Unix `#[cfg(unix)]` platforms.
+ //
+ // I.e. we're using Linux as a proxy for "trad unix".
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "kellos"))]
+ #[test]
+ fn compare_with_linux() {
+     use super::ExitStatus as Emulated;
+--- a/library/std/src/sys/random/mod.rs
++++ b/library/std/src/sys/random/mod.rs
+@@ -1,6 +1,6 @@
+ cfg_select! {
+     // Tier 1
+-    any(target_os = "linux", target_os = "android") => {
++    any(target_os = "linux", target_os = "kellos", target_os = "android") => {
+         mod linux;
+         pub use linux::{fill_bytes, hashmap_random_keys};
+     }
+@@ -117,6 +117,7 @@
+ 
+ #[cfg(not(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     all(target_family = "wasm", target_os = "unknown"),
+     all(target_os = "wasi", not(target_env = "p1")),
+--- a/library/std/src/sys/sync/condvar/mod.rs
++++ b/library/std/src/sys/sync/condvar/mod.rs
+@@ -2,6 +2,7 @@
+     any(
+         all(target_os = "windows", not(target_vendor="win7")),
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "openbsd",
+--- a/library/std/src/sys/sync/mutex/mod.rs
++++ b/library/std/src/sys/sync/mutex/mod.rs
+@@ -2,6 +2,7 @@
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "openbsd",
+--- a/library/std/src/sys/sync/once/mod.rs
++++ b/library/std/src/sys/sync/once/mod.rs
+@@ -11,6 +11,7 @@
+     any(
+         all(target_os = "windows", not(target_vendor="win7")),
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "android",
+         all(target_arch = "wasm32", target_feature = "atomics"),
+         target_os = "freebsd",
+--- a/library/std/src/sys/sync/rwlock/mod.rs
++++ b/library/std/src/sys/sync/rwlock/mod.rs
+@@ -2,6 +2,7 @@
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "openbsd",
+--- a/library/std/src/sys/sync/thread_parking/mod.rs
++++ b/library/std/src/sys/sync/thread_parking/mod.rs
+@@ -2,6 +2,7 @@
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+         target_os = "linux",
++        target_os = "kellos",
+         target_os = "android",
+         all(target_arch = "wasm32", target_feature = "atomics"),
+         target_os = "freebsd",
+--- a/library/std/src/sys/thread/mod.rs
++++ b/library/std/src/sys/thread/mod.rs
+@@ -65,6 +65,7 @@
+             target_os = "freebsd",
+             target_os = "netbsd",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "android",
+             target_os = "solaris",
+             target_os = "illumos",
+@@ -125,6 +126,7 @@
+     target_os = "freebsd",
+     target_os = "netbsd",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     target_os = "solaris",
+     target_os = "illumos",
+--- a/library/std/src/sys/thread/unix.rs
++++ b/library/std/src/sys/thread/unix.rs
+@@ -152,6 +152,7 @@
+             target_os = "fuchsia",
+             target_os = "hurd",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "aix",
+             target_vendor = "apple",
+             target_os = "cygwin",
+@@ -160,7 +161,7 @@
+             #[allow(unused_mut)]
+             let mut quota = usize::MAX;
+ 
+-            #[cfg(any(target_os = "android", target_os = "linux"))]
++            #[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+             {
+                 quota = cgroups::quota().max(1);
+                 let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
+@@ -329,7 +330,7 @@
+     // for process inspection (debuggers, trace, `top`, etc.).
+     cfg_select! {
+         // Most platforms have a function returning a `pid_t` or int, which is an `i32`.
+-        any(target_os = "android", target_os = "linux") => {
++        any(target_os = "android", target_os = "linux", target_os = "kellos") => {
+             use crate::sys::pal::weak::syscall;
+ 
+             // `libc::gettid` is only available on glibc 2.30+, but the syscall is available
+@@ -384,6 +385,7 @@
+ 
+ #[cfg(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "nto",
+     target_os = "solaris",
+     target_os = "illumos",
+@@ -417,6 +419,7 @@
+ 
+ #[cfg(any(
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "freebsd",
+     target_os = "dragonfly",
+     target_os = "nuttx",
+@@ -425,7 +428,7 @@
+ pub fn set_name(name: &CStr) {
+     unsafe {
+         cfg_select! {
+-            any(target_os = "linux", target_os = "cygwin") => {
++            any(target_os = "linux", target_os = "kellos", target_os = "cygwin") => {
+                 // Linux and Cygwin limits the allowed length of the name.
+                 const TASK_COMM_LEN: usize = 16;
+                 let name = truncate_cstr::<{ TASK_COMM_LEN }>(name);
+@@ -528,6 +531,7 @@
+             target_os = "freebsd",
+             target_os = "netbsd",
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "android",
+             target_os = "solaris",
+             target_os = "illumos",
+@@ -625,6 +629,7 @@
+     target_os = "freebsd",
+     target_os = "netbsd",
+     target_os = "linux",
++    target_os = "kellos",
+     target_os = "android",
+     target_os = "solaris",
+     target_os = "illumos",
+@@ -769,7 +774,7 @@
+     debug_assert_eq!(ret, 0);
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "kellos"))]
+ mod cgroups {
+     //! Currently not covered
+     //! * cgroup v2 in non-standard mountpoints
+--- a/library/std/src/sys/thread_local/mod.rs
++++ b/library/std/src/sys/thread_local/mod.rs
+@@ -59,6 +59,7 @@
+     cfg_select! {
+         any(
+             target_os = "linux",
++            target_os = "kellos",
+             target_os = "android",
+             target_os = "fuchsia",
+             target_os = "redox",
+--- a/library/std/src/sys/time/unix.rs
++++ b/library/std/src/sys/time/unix.rs
+@@ -87,7 +87,7 @@
+     }
+ 
+     #[cfg_attr(
+-        not(target_os = "linux"),
++        not(any(target_os = "linux", target_os = "kellos")),
+         allow(unused, reason = "needed by the `sleep_until` on some unix platforms")
+     )]
+     pub(crate) fn into_timespec(self) -> Timespec {
+--- a/library/std/src/time.rs
++++ b/library/std/src/time.rs
+@@ -409,7 +409,7 @@
+ 
+     // Used by platform specific `sleep_until` implementations such as the one used on Linux.
+     #[cfg_attr(
+-        not(target_os = "linux"),
++        not(any(target_os = "linux", target_os = "kellos")),
+         allow(unused, reason = "not every platform has a specific `sleep_until`")
+     )]
+     pub(crate) fn into_inner(self) -> time::Instant {
+--- a/library/std_detect/src/detect/mod.rs
++++ b/library/std_detect/src/detect/mod.rs
+@@ -47,7 +47,7 @@
+         #[path = "os/x86.rs"]
+         mod os;
+     }
+-    any(target_os = "linux", target_os = "android") => {
++    any(target_os = "linux", target_os = "kellos", target_os = "android") => {
+         #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+         #[path = "os/riscv.rs"]
+         mod riscv;
+--- a/library/stdarch/crates/core_arch/Cargo.toml
++++ b/library/stdarch/crates/core_arch/Cargo.toml
+@@ -23,7 +23,7 @@
+ [dev-dependencies]
+ stdarch-test = { version = "0.*", path = "../stdarch-test" }
+ 
+-[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dev-dependencies]
++[target.'cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "kellos")))'.dev-dependencies]
+ syscalls = { version = "0.6.18", default-features = false }
+ 
+ [lints.clippy]
+--- a/library/stdarch/crates/core_arch/src/x86_64/amx.rs
++++ b/library/stdarch/crates/core_arch/src/x86_64/amx.rs
+@@ -252,7 +252,7 @@
+ #[rustc_legacy_const_generics(0, 1, 2)]
+ #[target_feature(enable = "amx-fp8")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tdpbf8ps, DST = 0, A = 1, B = 2)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -271,7 +271,7 @@
+ #[rustc_legacy_const_generics(0, 1, 2)]
+ #[target_feature(enable = "amx-fp8")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tdpbhf8ps, DST = 0, A = 1, B = 2)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -290,7 +290,7 @@
+ #[rustc_legacy_const_generics(0, 1, 2)]
+ #[target_feature(enable = "amx-fp8")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tdphbf8ps, DST = 0, A = 1, B = 2)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -309,7 +309,7 @@
+ #[rustc_legacy_const_generics(0, 1, 2)]
+ #[target_feature(enable = "amx-fp8")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tdphf8ps, DST = 0, A = 1, B = 2)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -329,7 +329,7 @@
+ #[rustc_legacy_const_generics(0)]
+ #[target_feature(enable = "amx-movrs")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tileloaddrs, DST = 0)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -349,7 +349,7 @@
+ #[rustc_legacy_const_generics(0)]
+ #[target_feature(enable = "amx-movrs")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tileloaddrst1, DST = 0)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -372,7 +372,7 @@
+ #[rustc_legacy_const_generics(0, 1, 2)]
+ #[target_feature(enable = "amx-tf32")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tmmultf32ps, DST = 0, A = 1, B = 2)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -389,7 +389,7 @@
+ #[rustc_legacy_const_generics(0)]
+ #[target_feature(enable = "amx-avx512,avx10.2")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tcvtrowd2ps, TILE = 0)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -405,7 +405,7 @@
+ #[rustc_legacy_const_generics(0)]
+ #[target_feature(enable = "amx-avx512,avx10.2")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tcvtrowps2phh, TILE = 0)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -421,7 +421,7 @@
+ #[rustc_legacy_const_generics(0)]
+ #[target_feature(enable = "amx-avx512,avx10.2")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tcvtrowps2phl, TILE = 0)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -435,7 +435,7 @@
+ #[rustc_legacy_const_generics(0)]
+ #[target_feature(enable = "amx-avx512,avx10.2")]
+ #[cfg_attr(
+-    all(test, any(target_os = "linux", target_env = "msvc")),
++    all(test, any(target_os = "linux", target_os = "kellos", target_env = "msvc")),
+     assert_instr(tilemovrow, TILE = 0)
+ )]
+ #[unstable(feature = "x86_amx_intrinsics", issue = "126622")]
+@@ -506,7 +506,7 @@
+     use crate::core_arch::x86_64::*;
+     use core::{array, mem::transmute};
+     use stdarch_test::simd_test;
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     use syscalls::{Sysno, syscall};
+ 
+     #[allow(non_camel_case_types)]
+@@ -550,11 +550,11 @@
+         }
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(target_os = "linux", target_os = "kellos")))]
+     #[target_feature(enable = "amx-tile")]
+     fn _init_amx() {}
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "kellos"))]
+     #[target_feature(enable = "amx-tile")]
+     #[inline]
+     unsafe fn _init_amx() {
+--- a/library/unwind/src/libunwind.rs
++++ b/library/unwind/src/libunwind.rs
+@@ -107,7 +107,7 @@
+ #[cfg_attr(
+     all(
+         feature = "llvm-libunwind",
+-        any(target_os = "fuchsia", target_os = "linux", target_os = "xous")
++        any(target_os = "fuchsia", target_os = "linux", target_os = "kellos", target_os = "xous")
+     ),
+     link(name = "unwind", kind = "static", modifiers = "-bundle")
+ )]
+@@ -137,7 +137,7 @@
+         pub const _UA_END_OF_STACK: c_int = 16;
+ 
+         #[cfg_attr(
+-            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "xous")),
++            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "kellos", target_os = "xous")),
+             link(name = "unwind", kind = "static", modifiers = "-bundle")
+         )]
+         unsafe extern "C" {
+@@ -196,7 +196,7 @@
+         pub const UNWIND_IP_REG: c_int = 15;
+ 
+         #[cfg_attr(
+-            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "xous")),
++            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "kellos", target_os = "xous")),
+             link(name = "unwind", kind = "static", modifiers = "-bundle")
+         )]
+         unsafe extern "C" {
+@@ -276,14 +276,14 @@
+     }
+     _ => {
+         #[cfg_attr(
+-            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "xous")),
++            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "kellos", target_os = "xous")),
+             link(name = "unwind", kind = "static", modifiers = "-bundle")
+         )]
+         unsafe extern "C-unwind" {
+             pub fn _Unwind_RaiseException(exception: *mut _Unwind_Exception) -> _Unwind_Reason_Code;
+         }
+         #[cfg_attr(
+-            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "xous")),
++            all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux", target_os = "kellos", target_os = "xous")),
+             link(name = "unwind", kind = "static", modifiers = "-bundle")
+         )]
+         unsafe extern "C" {
 Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc differ
 --- a/src/bootstrap/src/core/build_steps/compile.rs
 +++ b/src/bootstrap/src/core/build_steps/compile.rs
@@ -447,7 +3071,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
      } else if #[cfg(target_os = "android")] {
 --- /dev/null
 +++ b/vendor/libc-0.2.177/src/unix/kellos/mod.rs
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,414 @@
 +//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
 +//!
 +//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
@@ -462,6 +3086,406 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 +mod linux_like;
 +
 +pub use self::linux_like::*;
++
++use crate::prelude::*;
++
++// The Kellos ABI (Kellos's docs/abi.md): kellos_abi_info(2), a Kellos-only system
++// call, and its structure, as the Kellos libc's <kellos/abi.h> declares them.
++s! {
++    pub struct kellos_abi_info {
++        pub size: u32,
++        pub abi_version: u32,
++        pub abi_min: u32,
++        pub abi_max: u32,
++        pub personality: u32,
++        pub cpus: u32,
++        pub features: u64,
++        pub release: [c_char; 32],
++        pub build_id: [c_char; 64],
++    }
++}
++
++pub const KELLOS_PERSONALITY_LINUX: u32 = 0;
++pub const KELLOS_PERSONALITY_KELLOS: u32 = 1;
++pub const KELLOS_FEATURE_LINUX_ABI: u64 = 1 << 0;
++pub const KELLOS_FEATURE_FRAMEBUFFER: u64 = 1 << 1;
++pub const KELLOS_FEATURE_NVIDIA_GPU: u64 = 1 << 2;
++pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
++pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
++pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
++
++extern "C" {
++    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
++}
++
++// Kellos system call numbers: GENERATED from the Kellos syscall table
++// (src/abi/kellos.tbl) by port-libc.py. Numbers below 1024 are Linux's for the same
++// call; 1024 and up are Kellos-only. Linux calls Kellos lacks keep linux_like's
++// constants, and Kellos gives ENOSYS for them.
++pub const SYS_read: c_long = 0;
++pub const SYS_write: c_long = 1;
++pub const SYS_open: c_long = 2;
++pub const SYS_close: c_long = 3;
++pub const SYS_stat: c_long = 4;
++pub const SYS_fstat: c_long = 5;
++pub const SYS_lstat: c_long = 6;
++pub const SYS_poll: c_long = 7;
++pub const SYS_lseek: c_long = 8;
++pub const SYS_mmap: c_long = 9;
++pub const SYS_mprotect: c_long = 10;
++pub const SYS_munmap: c_long = 11;
++pub const SYS_brk: c_long = 12;
++pub const SYS_rt_sigaction: c_long = 13;
++pub const SYS_rt_sigprocmask: c_long = 14;
++pub const SYS_rt_sigreturn: c_long = 15;
++pub const SYS_ioctl: c_long = 16;
++pub const SYS_pread64: c_long = 17;
++pub const SYS_pwrite64: c_long = 18;
++pub const SYS_readv: c_long = 19;
++pub const SYS_writev: c_long = 20;
++pub const SYS_access: c_long = 21;
++pub const SYS_pipe: c_long = 22;
++pub const SYS_select: c_long = 23;
++pub const SYS_sched_yield: c_long = 24;
++pub const SYS_mremap: c_long = 25;
++pub const SYS_msync: c_long = 26;
++pub const SYS_mincore: c_long = 27;
++pub const SYS_madvise: c_long = 28;
++pub const SYS_shmget: c_long = 29;
++pub const SYS_shmat: c_long = 30;
++pub const SYS_shmctl: c_long = 31;
++pub const SYS_dup: c_long = 32;
++pub const SYS_dup2: c_long = 33;
++pub const SYS_pause: c_long = 34;
++pub const SYS_nanosleep: c_long = 35;
++pub const SYS_getitimer: c_long = 36;
++pub const SYS_alarm: c_long = 37;
++pub const SYS_setitimer: c_long = 38;
++pub const SYS_getpid: c_long = 39;
++pub const SYS_sendfile: c_long = 40;
++pub const SYS_socket: c_long = 41;
++pub const SYS_connect: c_long = 42;
++pub const SYS_accept: c_long = 43;
++pub const SYS_sendto: c_long = 44;
++pub const SYS_recvfrom: c_long = 45;
++pub const SYS_sendmsg: c_long = 46;
++pub const SYS_recvmsg: c_long = 47;
++pub const SYS_shutdown: c_long = 48;
++pub const SYS_bind: c_long = 49;
++pub const SYS_listen: c_long = 50;
++pub const SYS_getsockname: c_long = 51;
++pub const SYS_getpeername: c_long = 52;
++pub const SYS_socketpair: c_long = 53;
++pub const SYS_setsockopt: c_long = 54;
++pub const SYS_getsockopt: c_long = 55;
++pub const SYS_clone: c_long = 56;
++pub const SYS_fork: c_long = 57;
++pub const SYS_vfork: c_long = 58;
++pub const SYS_execve: c_long = 59;
++pub const SYS_exit: c_long = 60;
++pub const SYS_wait4: c_long = 61;
++pub const SYS_kill: c_long = 62;
++pub const SYS_uname: c_long = 63;
++pub const SYS_semget: c_long = 64;
++pub const SYS_semop: c_long = 65;
++pub const SYS_semctl: c_long = 66;
++pub const SYS_shmdt: c_long = 67;
++pub const SYS_msgget: c_long = 68;
++pub const SYS_msgsnd: c_long = 69;
++pub const SYS_msgrcv: c_long = 70;
++pub const SYS_msgctl: c_long = 71;
++pub const SYS_fcntl: c_long = 72;
++pub const SYS_flock: c_long = 73;
++pub const SYS_fsync: c_long = 74;
++pub const SYS_fdatasync: c_long = 75;
++pub const SYS_truncate: c_long = 76;
++pub const SYS_ftruncate: c_long = 77;
++pub const SYS_getdents: c_long = 78;
++pub const SYS_getcwd: c_long = 79;
++pub const SYS_chdir: c_long = 80;
++pub const SYS_fchdir: c_long = 81;
++pub const SYS_rename: c_long = 82;
++pub const SYS_mkdir: c_long = 83;
++pub const SYS_rmdir: c_long = 84;
++pub const SYS_creat: c_long = 85;
++pub const SYS_link: c_long = 86;
++pub const SYS_unlink: c_long = 87;
++pub const SYS_symlink: c_long = 88;
++pub const SYS_readlink: c_long = 89;
++pub const SYS_chmod: c_long = 90;
++pub const SYS_fchmod: c_long = 91;
++pub const SYS_chown: c_long = 92;
++pub const SYS_fchown: c_long = 93;
++pub const SYS_lchown: c_long = 94;
++pub const SYS_umask: c_long = 95;
++pub const SYS_gettimeofday: c_long = 96;
++pub const SYS_getrlimit: c_long = 97;
++pub const SYS_getrusage: c_long = 98;
++pub const SYS_sysinfo: c_long = 99;
++pub const SYS_times: c_long = 100;
++pub const SYS_ptrace: c_long = 101;
++pub const SYS_getuid: c_long = 102;
++pub const SYS_syslog: c_long = 103;
++pub const SYS_getgid: c_long = 104;
++pub const SYS_setuid: c_long = 105;
++pub const SYS_setgid: c_long = 106;
++pub const SYS_geteuid: c_long = 107;
++pub const SYS_getegid: c_long = 108;
++pub const SYS_setpgid: c_long = 109;
++pub const SYS_getppid: c_long = 110;
++pub const SYS_getpgrp: c_long = 111;
++pub const SYS_setsid: c_long = 112;
++pub const SYS_setreuid: c_long = 113;
++pub const SYS_setregid: c_long = 114;
++pub const SYS_getgroups: c_long = 115;
++pub const SYS_setgroups: c_long = 116;
++pub const SYS_setresuid: c_long = 117;
++pub const SYS_getresuid: c_long = 118;
++pub const SYS_setresgid: c_long = 119;
++pub const SYS_getresgid: c_long = 120;
++pub const SYS_getpgid: c_long = 121;
++pub const SYS_setfsuid: c_long = 122;
++pub const SYS_setfsgid: c_long = 123;
++pub const SYS_getsid: c_long = 124;
++pub const SYS_capget: c_long = 125;
++pub const SYS_capset: c_long = 126;
++pub const SYS_rt_sigpending: c_long = 127;
++pub const SYS_rt_sigtimedwait: c_long = 128;
++pub const SYS_rt_sigqueueinfo: c_long = 129;
++pub const SYS_rt_sigsuspend: c_long = 130;
++pub const SYS_sigaltstack: c_long = 131;
++pub const SYS_utime: c_long = 132;
++pub const SYS_mknod: c_long = 133;
++pub const SYS_uselib: c_long = 134;
++pub const SYS_personality: c_long = 135;
++pub const SYS_ustat: c_long = 136;
++pub const SYS_statfs: c_long = 137;
++pub const SYS_fstatfs: c_long = 138;
++pub const SYS_sysfs: c_long = 139;
++pub const SYS_getpriority: c_long = 140;
++pub const SYS_setpriority: c_long = 141;
++pub const SYS_sched_setparam: c_long = 142;
++pub const SYS_sched_getparam: c_long = 143;
++pub const SYS_sched_setscheduler: c_long = 144;
++pub const SYS_sched_getscheduler: c_long = 145;
++pub const SYS_sched_get_priority_max: c_long = 146;
++pub const SYS_sched_get_priority_min: c_long = 147;
++pub const SYS_sched_rr_get_interval: c_long = 148;
++pub const SYS_mlock: c_long = 149;
++pub const SYS_munlock: c_long = 150;
++pub const SYS_mlockall: c_long = 151;
++pub const SYS_munlockall: c_long = 152;
++pub const SYS_vhangup: c_long = 153;
++pub const SYS_modify_ldt: c_long = 154;
++pub const SYS_pivot_root: c_long = 155;
++pub const SYS__sysctl: c_long = 156;
++pub const SYS_prctl: c_long = 157;
++pub const SYS_arch_prctl: c_long = 158;
++pub const SYS_adjtimex: c_long = 159;
++pub const SYS_setrlimit: c_long = 160;
++pub const SYS_chroot: c_long = 161;
++pub const SYS_sync: c_long = 162;
++pub const SYS_acct: c_long = 163;
++pub const SYS_settimeofday: c_long = 164;
++pub const SYS_mount: c_long = 165;
++pub const SYS_umount2: c_long = 166;
++pub const SYS_swapon: c_long = 167;
++pub const SYS_swapoff: c_long = 168;
++pub const SYS_reboot: c_long = 169;
++pub const SYS_sethostname: c_long = 170;
++pub const SYS_setdomainname: c_long = 171;
++pub const SYS_iopl: c_long = 172;
++pub const SYS_ioperm: c_long = 173;
++pub const SYS_create_module: c_long = 174;
++pub const SYS_init_module: c_long = 175;
++pub const SYS_delete_module: c_long = 176;
++pub const SYS_get_kernel_syms: c_long = 177;
++pub const SYS_query_module: c_long = 178;
++pub const SYS_quotactl: c_long = 179;
++pub const SYS_nfsservctl: c_long = 180;
++pub const SYS_getpmsg: c_long = 181;
++pub const SYS_putpmsg: c_long = 182;
++pub const SYS_afs_syscall: c_long = 183;
++pub const SYS_tuxcall: c_long = 184;
++pub const SYS_security: c_long = 185;
++pub const SYS_gettid: c_long = 186;
++pub const SYS_readahead: c_long = 187;
++pub const SYS_setxattr: c_long = 188;
++pub const SYS_lsetxattr: c_long = 189;
++pub const SYS_fsetxattr: c_long = 190;
++pub const SYS_getxattr: c_long = 191;
++pub const SYS_lgetxattr: c_long = 192;
++pub const SYS_fgetxattr: c_long = 193;
++pub const SYS_listxattr: c_long = 194;
++pub const SYS_llistxattr: c_long = 195;
++pub const SYS_flistxattr: c_long = 196;
++pub const SYS_removexattr: c_long = 197;
++pub const SYS_lremovexattr: c_long = 198;
++pub const SYS_fremovexattr: c_long = 199;
++pub const SYS_tkill: c_long = 200;
++pub const SYS_time: c_long = 201;
++pub const SYS_futex: c_long = 202;
++pub const SYS_sched_setaffinity: c_long = 203;
++pub const SYS_sched_getaffinity: c_long = 204;
++pub const SYS_set_thread_area: c_long = 205;
++pub const SYS_io_setup: c_long = 206;
++pub const SYS_io_destroy: c_long = 207;
++pub const SYS_io_getevents: c_long = 208;
++pub const SYS_io_submit: c_long = 209;
++pub const SYS_io_cancel: c_long = 210;
++pub const SYS_get_thread_area: c_long = 211;
++pub const SYS_lookup_dcookie: c_long = 212;
++pub const SYS_epoll_create: c_long = 213;
++pub const SYS_epoll_ctl_old: c_long = 214;
++pub const SYS_epoll_wait_old: c_long = 215;
++pub const SYS_remap_file_pages: c_long = 216;
++pub const SYS_getdents64: c_long = 217;
++pub const SYS_set_tid_address: c_long = 218;
++pub const SYS_restart_syscall: c_long = 219;
++pub const SYS_semtimedop: c_long = 220;
++pub const SYS_fadvise64: c_long = 221;
++pub const SYS_timer_create: c_long = 222;
++pub const SYS_timer_settime: c_long = 223;
++pub const SYS_timer_gettime: c_long = 224;
++pub const SYS_timer_getoverrun: c_long = 225;
++pub const SYS_timer_delete: c_long = 226;
++pub const SYS_clock_settime: c_long = 227;
++pub const SYS_clock_gettime: c_long = 228;
++pub const SYS_clock_getres: c_long = 229;
++pub const SYS_clock_nanosleep: c_long = 230;
++pub const SYS_exit_group: c_long = 231;
++pub const SYS_epoll_wait: c_long = 232;
++pub const SYS_epoll_ctl: c_long = 233;
++pub const SYS_tgkill: c_long = 234;
++pub const SYS_utimes: c_long = 235;
++pub const SYS_vserver: c_long = 236;
++pub const SYS_mbind: c_long = 237;
++pub const SYS_set_mempolicy: c_long = 238;
++pub const SYS_get_mempolicy: c_long = 239;
++pub const SYS_mq_open: c_long = 240;
++pub const SYS_mq_unlink: c_long = 241;
++pub const SYS_mq_timedsend: c_long = 242;
++pub const SYS_mq_timedreceive: c_long = 243;
++pub const SYS_mq_notify: c_long = 244;
++pub const SYS_mq_getsetattr: c_long = 245;
++pub const SYS_kexec_load: c_long = 246;
++pub const SYS_waitid: c_long = 247;
++pub const SYS_add_key: c_long = 248;
++pub const SYS_request_key: c_long = 249;
++pub const SYS_keyctl: c_long = 250;
++pub const SYS_ioprio_set: c_long = 251;
++pub const SYS_ioprio_get: c_long = 252;
++pub const SYS_inotify_init: c_long = 253;
++pub const SYS_inotify_add_watch: c_long = 254;
++pub const SYS_inotify_rm_watch: c_long = 255;
++pub const SYS_migrate_pages: c_long = 256;
++pub const SYS_openat: c_long = 257;
++pub const SYS_mkdirat: c_long = 258;
++pub const SYS_mknodat: c_long = 259;
++pub const SYS_fchownat: c_long = 260;
++pub const SYS_futimesat: c_long = 261;
++pub const SYS_newfstatat: c_long = 262;
++pub const SYS_unlinkat: c_long = 263;
++pub const SYS_renameat: c_long = 264;
++pub const SYS_linkat: c_long = 265;
++pub const SYS_symlinkat: c_long = 266;
++pub const SYS_readlinkat: c_long = 267;
++pub const SYS_fchmodat: c_long = 268;
++pub const SYS_faccessat: c_long = 269;
++pub const SYS_pselect6: c_long = 270;
++pub const SYS_ppoll: c_long = 271;
++pub const SYS_unshare: c_long = 272;
++pub const SYS_set_robust_list: c_long = 273;
++pub const SYS_get_robust_list: c_long = 274;
++pub const SYS_splice: c_long = 275;
++pub const SYS_tee: c_long = 276;
++pub const SYS_sync_file_range: c_long = 277;
++pub const SYS_vmsplice: c_long = 278;
++pub const SYS_move_pages: c_long = 279;
++pub const SYS_utimensat: c_long = 280;
++pub const SYS_epoll_pwait: c_long = 281;
++pub const SYS_signalfd: c_long = 282;
++pub const SYS_timerfd_create: c_long = 283;
++pub const SYS_eventfd: c_long = 284;
++pub const SYS_fallocate: c_long = 285;
++pub const SYS_timerfd_settime: c_long = 286;
++pub const SYS_timerfd_gettime: c_long = 287;
++pub const SYS_accept4: c_long = 288;
++pub const SYS_signalfd4: c_long = 289;
++pub const SYS_eventfd2: c_long = 290;
++pub const SYS_epoll_create1: c_long = 291;
++pub const SYS_dup3: c_long = 292;
++pub const SYS_pipe2: c_long = 293;
++pub const SYS_inotify_init1: c_long = 294;
++pub const SYS_preadv: c_long = 295;
++pub const SYS_pwritev: c_long = 296;
++pub const SYS_rt_tgsigqueueinfo: c_long = 297;
++pub const SYS_perf_event_open: c_long = 298;
++pub const SYS_recvmmsg: c_long = 299;
++pub const SYS_fanotify_init: c_long = 300;
++pub const SYS_fanotify_mark: c_long = 301;
++pub const SYS_prlimit64: c_long = 302;
++pub const SYS_name_to_handle_at: c_long = 303;
++pub const SYS_open_by_handle_at: c_long = 304;
++pub const SYS_clock_adjtime: c_long = 305;
++pub const SYS_syncfs: c_long = 306;
++pub const SYS_sendmmsg: c_long = 307;
++pub const SYS_setns: c_long = 308;
++pub const SYS_getcpu: c_long = 309;
++pub const SYS_process_vm_readv: c_long = 310;
++pub const SYS_process_vm_writev: c_long = 311;
++pub const SYS_kcmp: c_long = 312;
++pub const SYS_finit_module: c_long = 313;
++pub const SYS_sched_setattr: c_long = 314;
++pub const SYS_sched_getattr: c_long = 315;
++pub const SYS_renameat2: c_long = 316;
++pub const SYS_seccomp: c_long = 317;
++pub const SYS_getrandom: c_long = 318;
++pub const SYS_memfd_create: c_long = 319;
++pub const SYS_kexec_file_load: c_long = 320;
++pub const SYS_bpf: c_long = 321;
++pub const SYS_execveat: c_long = 322;
++pub const SYS_userfaultfd: c_long = 323;
++pub const SYS_membarrier: c_long = 324;
++pub const SYS_mlock2: c_long = 325;
++pub const SYS_copy_file_range: c_long = 326;
++pub const SYS_preadv2: c_long = 327;
++pub const SYS_pwritev2: c_long = 328;
++pub const SYS_pkey_mprotect: c_long = 329;
++pub const SYS_pkey_alloc: c_long = 330;
++pub const SYS_pkey_free: c_long = 331;
++pub const SYS_statx: c_long = 332;
++pub const SYS_io_pgetevents: c_long = 333;
++pub const SYS_rseq: c_long = 334;
++pub const SYS_pidfd_send_signal: c_long = 424;
++pub const SYS_io_uring_setup: c_long = 425;
++pub const SYS_io_uring_enter: c_long = 426;
++pub const SYS_io_uring_register: c_long = 427;
++pub const SYS_open_tree: c_long = 428;
++pub const SYS_move_mount: c_long = 429;
++pub const SYS_fsopen: c_long = 430;
++pub const SYS_fsconfig: c_long = 431;
++pub const SYS_fsmount: c_long = 432;
++pub const SYS_fspick: c_long = 433;
++pub const SYS_pidfd_open: c_long = 434;
++pub const SYS_clone3: c_long = 435;
++pub const SYS_close_range: c_long = 436;
++pub const SYS_openat2: c_long = 437;
++pub const SYS_pidfd_getfd: c_long = 438;
++pub const SYS_faccessat2: c_long = 439;
++pub const SYS_process_madvise: c_long = 440;
++pub const SYS_epoll_pwait2: c_long = 441;
++pub const SYS_mount_setattr: c_long = 442;
++pub const SYS_landlock_create_ruleset: c_long = 444;
++pub const SYS_landlock_add_rule: c_long = 445;
++pub const SYS_landlock_restrict_self: c_long = 446;
++pub const SYS_memfd_secret: c_long = 447;
++pub const SYS_process_mrelease: c_long = 448;
++pub const SYS_futex_waitv: c_long = 449;
++pub const SYS_set_mempolicy_home_node: c_long = 450;
++pub const SYS_cachestat: c_long = 451;
++pub const SYS_fchmodat2: c_long = 452;
++pub const SYS_kellos_abi_info: c_long = 1024;
 --- a/vendor/libc-0.2.177/src/unix/linux_like/mod.rs
 +++ b/vendor/libc-0.2.177/src/unix/linux_like/mod.rs
 @@ -64,7 +64,7 @@
@@ -956,7 +3980,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          pub use unistd::*;
 --- /dev/null
 +++ b/vendor/libc-0.2.178/src/unix/kellos/mod.rs
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,414 @@
 +//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
 +//!
 +//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
@@ -971,6 +3995,406 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 +mod linux_like;
 +
 +pub use self::linux_like::*;
++
++use crate::prelude::*;
++
++// The Kellos ABI (Kellos's docs/abi.md): kellos_abi_info(2), a Kellos-only system
++// call, and its structure, as the Kellos libc's <kellos/abi.h> declares them.
++s! {
++    pub struct kellos_abi_info {
++        pub size: u32,
++        pub abi_version: u32,
++        pub abi_min: u32,
++        pub abi_max: u32,
++        pub personality: u32,
++        pub cpus: u32,
++        pub features: u64,
++        pub release: [c_char; 32],
++        pub build_id: [c_char; 64],
++    }
++}
++
++pub const KELLOS_PERSONALITY_LINUX: u32 = 0;
++pub const KELLOS_PERSONALITY_KELLOS: u32 = 1;
++pub const KELLOS_FEATURE_LINUX_ABI: u64 = 1 << 0;
++pub const KELLOS_FEATURE_FRAMEBUFFER: u64 = 1 << 1;
++pub const KELLOS_FEATURE_NVIDIA_GPU: u64 = 1 << 2;
++pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
++pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
++pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
++
++extern "C" {
++    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
++}
++
++// Kellos system call numbers: GENERATED from the Kellos syscall table
++// (src/abi/kellos.tbl) by port-libc.py. Numbers below 1024 are Linux's for the same
++// call; 1024 and up are Kellos-only. Linux calls Kellos lacks keep linux_like's
++// constants, and Kellos gives ENOSYS for them.
++pub const SYS_read: c_long = 0;
++pub const SYS_write: c_long = 1;
++pub const SYS_open: c_long = 2;
++pub const SYS_close: c_long = 3;
++pub const SYS_stat: c_long = 4;
++pub const SYS_fstat: c_long = 5;
++pub const SYS_lstat: c_long = 6;
++pub const SYS_poll: c_long = 7;
++pub const SYS_lseek: c_long = 8;
++pub const SYS_mmap: c_long = 9;
++pub const SYS_mprotect: c_long = 10;
++pub const SYS_munmap: c_long = 11;
++pub const SYS_brk: c_long = 12;
++pub const SYS_rt_sigaction: c_long = 13;
++pub const SYS_rt_sigprocmask: c_long = 14;
++pub const SYS_rt_sigreturn: c_long = 15;
++pub const SYS_ioctl: c_long = 16;
++pub const SYS_pread64: c_long = 17;
++pub const SYS_pwrite64: c_long = 18;
++pub const SYS_readv: c_long = 19;
++pub const SYS_writev: c_long = 20;
++pub const SYS_access: c_long = 21;
++pub const SYS_pipe: c_long = 22;
++pub const SYS_select: c_long = 23;
++pub const SYS_sched_yield: c_long = 24;
++pub const SYS_mremap: c_long = 25;
++pub const SYS_msync: c_long = 26;
++pub const SYS_mincore: c_long = 27;
++pub const SYS_madvise: c_long = 28;
++pub const SYS_shmget: c_long = 29;
++pub const SYS_shmat: c_long = 30;
++pub const SYS_shmctl: c_long = 31;
++pub const SYS_dup: c_long = 32;
++pub const SYS_dup2: c_long = 33;
++pub const SYS_pause: c_long = 34;
++pub const SYS_nanosleep: c_long = 35;
++pub const SYS_getitimer: c_long = 36;
++pub const SYS_alarm: c_long = 37;
++pub const SYS_setitimer: c_long = 38;
++pub const SYS_getpid: c_long = 39;
++pub const SYS_sendfile: c_long = 40;
++pub const SYS_socket: c_long = 41;
++pub const SYS_connect: c_long = 42;
++pub const SYS_accept: c_long = 43;
++pub const SYS_sendto: c_long = 44;
++pub const SYS_recvfrom: c_long = 45;
++pub const SYS_sendmsg: c_long = 46;
++pub const SYS_recvmsg: c_long = 47;
++pub const SYS_shutdown: c_long = 48;
++pub const SYS_bind: c_long = 49;
++pub const SYS_listen: c_long = 50;
++pub const SYS_getsockname: c_long = 51;
++pub const SYS_getpeername: c_long = 52;
++pub const SYS_socketpair: c_long = 53;
++pub const SYS_setsockopt: c_long = 54;
++pub const SYS_getsockopt: c_long = 55;
++pub const SYS_clone: c_long = 56;
++pub const SYS_fork: c_long = 57;
++pub const SYS_vfork: c_long = 58;
++pub const SYS_execve: c_long = 59;
++pub const SYS_exit: c_long = 60;
++pub const SYS_wait4: c_long = 61;
++pub const SYS_kill: c_long = 62;
++pub const SYS_uname: c_long = 63;
++pub const SYS_semget: c_long = 64;
++pub const SYS_semop: c_long = 65;
++pub const SYS_semctl: c_long = 66;
++pub const SYS_shmdt: c_long = 67;
++pub const SYS_msgget: c_long = 68;
++pub const SYS_msgsnd: c_long = 69;
++pub const SYS_msgrcv: c_long = 70;
++pub const SYS_msgctl: c_long = 71;
++pub const SYS_fcntl: c_long = 72;
++pub const SYS_flock: c_long = 73;
++pub const SYS_fsync: c_long = 74;
++pub const SYS_fdatasync: c_long = 75;
++pub const SYS_truncate: c_long = 76;
++pub const SYS_ftruncate: c_long = 77;
++pub const SYS_getdents: c_long = 78;
++pub const SYS_getcwd: c_long = 79;
++pub const SYS_chdir: c_long = 80;
++pub const SYS_fchdir: c_long = 81;
++pub const SYS_rename: c_long = 82;
++pub const SYS_mkdir: c_long = 83;
++pub const SYS_rmdir: c_long = 84;
++pub const SYS_creat: c_long = 85;
++pub const SYS_link: c_long = 86;
++pub const SYS_unlink: c_long = 87;
++pub const SYS_symlink: c_long = 88;
++pub const SYS_readlink: c_long = 89;
++pub const SYS_chmod: c_long = 90;
++pub const SYS_fchmod: c_long = 91;
++pub const SYS_chown: c_long = 92;
++pub const SYS_fchown: c_long = 93;
++pub const SYS_lchown: c_long = 94;
++pub const SYS_umask: c_long = 95;
++pub const SYS_gettimeofday: c_long = 96;
++pub const SYS_getrlimit: c_long = 97;
++pub const SYS_getrusage: c_long = 98;
++pub const SYS_sysinfo: c_long = 99;
++pub const SYS_times: c_long = 100;
++pub const SYS_ptrace: c_long = 101;
++pub const SYS_getuid: c_long = 102;
++pub const SYS_syslog: c_long = 103;
++pub const SYS_getgid: c_long = 104;
++pub const SYS_setuid: c_long = 105;
++pub const SYS_setgid: c_long = 106;
++pub const SYS_geteuid: c_long = 107;
++pub const SYS_getegid: c_long = 108;
++pub const SYS_setpgid: c_long = 109;
++pub const SYS_getppid: c_long = 110;
++pub const SYS_getpgrp: c_long = 111;
++pub const SYS_setsid: c_long = 112;
++pub const SYS_setreuid: c_long = 113;
++pub const SYS_setregid: c_long = 114;
++pub const SYS_getgroups: c_long = 115;
++pub const SYS_setgroups: c_long = 116;
++pub const SYS_setresuid: c_long = 117;
++pub const SYS_getresuid: c_long = 118;
++pub const SYS_setresgid: c_long = 119;
++pub const SYS_getresgid: c_long = 120;
++pub const SYS_getpgid: c_long = 121;
++pub const SYS_setfsuid: c_long = 122;
++pub const SYS_setfsgid: c_long = 123;
++pub const SYS_getsid: c_long = 124;
++pub const SYS_capget: c_long = 125;
++pub const SYS_capset: c_long = 126;
++pub const SYS_rt_sigpending: c_long = 127;
++pub const SYS_rt_sigtimedwait: c_long = 128;
++pub const SYS_rt_sigqueueinfo: c_long = 129;
++pub const SYS_rt_sigsuspend: c_long = 130;
++pub const SYS_sigaltstack: c_long = 131;
++pub const SYS_utime: c_long = 132;
++pub const SYS_mknod: c_long = 133;
++pub const SYS_uselib: c_long = 134;
++pub const SYS_personality: c_long = 135;
++pub const SYS_ustat: c_long = 136;
++pub const SYS_statfs: c_long = 137;
++pub const SYS_fstatfs: c_long = 138;
++pub const SYS_sysfs: c_long = 139;
++pub const SYS_getpriority: c_long = 140;
++pub const SYS_setpriority: c_long = 141;
++pub const SYS_sched_setparam: c_long = 142;
++pub const SYS_sched_getparam: c_long = 143;
++pub const SYS_sched_setscheduler: c_long = 144;
++pub const SYS_sched_getscheduler: c_long = 145;
++pub const SYS_sched_get_priority_max: c_long = 146;
++pub const SYS_sched_get_priority_min: c_long = 147;
++pub const SYS_sched_rr_get_interval: c_long = 148;
++pub const SYS_mlock: c_long = 149;
++pub const SYS_munlock: c_long = 150;
++pub const SYS_mlockall: c_long = 151;
++pub const SYS_munlockall: c_long = 152;
++pub const SYS_vhangup: c_long = 153;
++pub const SYS_modify_ldt: c_long = 154;
++pub const SYS_pivot_root: c_long = 155;
++pub const SYS__sysctl: c_long = 156;
++pub const SYS_prctl: c_long = 157;
++pub const SYS_arch_prctl: c_long = 158;
++pub const SYS_adjtimex: c_long = 159;
++pub const SYS_setrlimit: c_long = 160;
++pub const SYS_chroot: c_long = 161;
++pub const SYS_sync: c_long = 162;
++pub const SYS_acct: c_long = 163;
++pub const SYS_settimeofday: c_long = 164;
++pub const SYS_mount: c_long = 165;
++pub const SYS_umount2: c_long = 166;
++pub const SYS_swapon: c_long = 167;
++pub const SYS_swapoff: c_long = 168;
++pub const SYS_reboot: c_long = 169;
++pub const SYS_sethostname: c_long = 170;
++pub const SYS_setdomainname: c_long = 171;
++pub const SYS_iopl: c_long = 172;
++pub const SYS_ioperm: c_long = 173;
++pub const SYS_create_module: c_long = 174;
++pub const SYS_init_module: c_long = 175;
++pub const SYS_delete_module: c_long = 176;
++pub const SYS_get_kernel_syms: c_long = 177;
++pub const SYS_query_module: c_long = 178;
++pub const SYS_quotactl: c_long = 179;
++pub const SYS_nfsservctl: c_long = 180;
++pub const SYS_getpmsg: c_long = 181;
++pub const SYS_putpmsg: c_long = 182;
++pub const SYS_afs_syscall: c_long = 183;
++pub const SYS_tuxcall: c_long = 184;
++pub const SYS_security: c_long = 185;
++pub const SYS_gettid: c_long = 186;
++pub const SYS_readahead: c_long = 187;
++pub const SYS_setxattr: c_long = 188;
++pub const SYS_lsetxattr: c_long = 189;
++pub const SYS_fsetxattr: c_long = 190;
++pub const SYS_getxattr: c_long = 191;
++pub const SYS_lgetxattr: c_long = 192;
++pub const SYS_fgetxattr: c_long = 193;
++pub const SYS_listxattr: c_long = 194;
++pub const SYS_llistxattr: c_long = 195;
++pub const SYS_flistxattr: c_long = 196;
++pub const SYS_removexattr: c_long = 197;
++pub const SYS_lremovexattr: c_long = 198;
++pub const SYS_fremovexattr: c_long = 199;
++pub const SYS_tkill: c_long = 200;
++pub const SYS_time: c_long = 201;
++pub const SYS_futex: c_long = 202;
++pub const SYS_sched_setaffinity: c_long = 203;
++pub const SYS_sched_getaffinity: c_long = 204;
++pub const SYS_set_thread_area: c_long = 205;
++pub const SYS_io_setup: c_long = 206;
++pub const SYS_io_destroy: c_long = 207;
++pub const SYS_io_getevents: c_long = 208;
++pub const SYS_io_submit: c_long = 209;
++pub const SYS_io_cancel: c_long = 210;
++pub const SYS_get_thread_area: c_long = 211;
++pub const SYS_lookup_dcookie: c_long = 212;
++pub const SYS_epoll_create: c_long = 213;
++pub const SYS_epoll_ctl_old: c_long = 214;
++pub const SYS_epoll_wait_old: c_long = 215;
++pub const SYS_remap_file_pages: c_long = 216;
++pub const SYS_getdents64: c_long = 217;
++pub const SYS_set_tid_address: c_long = 218;
++pub const SYS_restart_syscall: c_long = 219;
++pub const SYS_semtimedop: c_long = 220;
++pub const SYS_fadvise64: c_long = 221;
++pub const SYS_timer_create: c_long = 222;
++pub const SYS_timer_settime: c_long = 223;
++pub const SYS_timer_gettime: c_long = 224;
++pub const SYS_timer_getoverrun: c_long = 225;
++pub const SYS_timer_delete: c_long = 226;
++pub const SYS_clock_settime: c_long = 227;
++pub const SYS_clock_gettime: c_long = 228;
++pub const SYS_clock_getres: c_long = 229;
++pub const SYS_clock_nanosleep: c_long = 230;
++pub const SYS_exit_group: c_long = 231;
++pub const SYS_epoll_wait: c_long = 232;
++pub const SYS_epoll_ctl: c_long = 233;
++pub const SYS_tgkill: c_long = 234;
++pub const SYS_utimes: c_long = 235;
++pub const SYS_vserver: c_long = 236;
++pub const SYS_mbind: c_long = 237;
++pub const SYS_set_mempolicy: c_long = 238;
++pub const SYS_get_mempolicy: c_long = 239;
++pub const SYS_mq_open: c_long = 240;
++pub const SYS_mq_unlink: c_long = 241;
++pub const SYS_mq_timedsend: c_long = 242;
++pub const SYS_mq_timedreceive: c_long = 243;
++pub const SYS_mq_notify: c_long = 244;
++pub const SYS_mq_getsetattr: c_long = 245;
++pub const SYS_kexec_load: c_long = 246;
++pub const SYS_waitid: c_long = 247;
++pub const SYS_add_key: c_long = 248;
++pub const SYS_request_key: c_long = 249;
++pub const SYS_keyctl: c_long = 250;
++pub const SYS_ioprio_set: c_long = 251;
++pub const SYS_ioprio_get: c_long = 252;
++pub const SYS_inotify_init: c_long = 253;
++pub const SYS_inotify_add_watch: c_long = 254;
++pub const SYS_inotify_rm_watch: c_long = 255;
++pub const SYS_migrate_pages: c_long = 256;
++pub const SYS_openat: c_long = 257;
++pub const SYS_mkdirat: c_long = 258;
++pub const SYS_mknodat: c_long = 259;
++pub const SYS_fchownat: c_long = 260;
++pub const SYS_futimesat: c_long = 261;
++pub const SYS_newfstatat: c_long = 262;
++pub const SYS_unlinkat: c_long = 263;
++pub const SYS_renameat: c_long = 264;
++pub const SYS_linkat: c_long = 265;
++pub const SYS_symlinkat: c_long = 266;
++pub const SYS_readlinkat: c_long = 267;
++pub const SYS_fchmodat: c_long = 268;
++pub const SYS_faccessat: c_long = 269;
++pub const SYS_pselect6: c_long = 270;
++pub const SYS_ppoll: c_long = 271;
++pub const SYS_unshare: c_long = 272;
++pub const SYS_set_robust_list: c_long = 273;
++pub const SYS_get_robust_list: c_long = 274;
++pub const SYS_splice: c_long = 275;
++pub const SYS_tee: c_long = 276;
++pub const SYS_sync_file_range: c_long = 277;
++pub const SYS_vmsplice: c_long = 278;
++pub const SYS_move_pages: c_long = 279;
++pub const SYS_utimensat: c_long = 280;
++pub const SYS_epoll_pwait: c_long = 281;
++pub const SYS_signalfd: c_long = 282;
++pub const SYS_timerfd_create: c_long = 283;
++pub const SYS_eventfd: c_long = 284;
++pub const SYS_fallocate: c_long = 285;
++pub const SYS_timerfd_settime: c_long = 286;
++pub const SYS_timerfd_gettime: c_long = 287;
++pub const SYS_accept4: c_long = 288;
++pub const SYS_signalfd4: c_long = 289;
++pub const SYS_eventfd2: c_long = 290;
++pub const SYS_epoll_create1: c_long = 291;
++pub const SYS_dup3: c_long = 292;
++pub const SYS_pipe2: c_long = 293;
++pub const SYS_inotify_init1: c_long = 294;
++pub const SYS_preadv: c_long = 295;
++pub const SYS_pwritev: c_long = 296;
++pub const SYS_rt_tgsigqueueinfo: c_long = 297;
++pub const SYS_perf_event_open: c_long = 298;
++pub const SYS_recvmmsg: c_long = 299;
++pub const SYS_fanotify_init: c_long = 300;
++pub const SYS_fanotify_mark: c_long = 301;
++pub const SYS_prlimit64: c_long = 302;
++pub const SYS_name_to_handle_at: c_long = 303;
++pub const SYS_open_by_handle_at: c_long = 304;
++pub const SYS_clock_adjtime: c_long = 305;
++pub const SYS_syncfs: c_long = 306;
++pub const SYS_sendmmsg: c_long = 307;
++pub const SYS_setns: c_long = 308;
++pub const SYS_getcpu: c_long = 309;
++pub const SYS_process_vm_readv: c_long = 310;
++pub const SYS_process_vm_writev: c_long = 311;
++pub const SYS_kcmp: c_long = 312;
++pub const SYS_finit_module: c_long = 313;
++pub const SYS_sched_setattr: c_long = 314;
++pub const SYS_sched_getattr: c_long = 315;
++pub const SYS_renameat2: c_long = 316;
++pub const SYS_seccomp: c_long = 317;
++pub const SYS_getrandom: c_long = 318;
++pub const SYS_memfd_create: c_long = 319;
++pub const SYS_kexec_file_load: c_long = 320;
++pub const SYS_bpf: c_long = 321;
++pub const SYS_execveat: c_long = 322;
++pub const SYS_userfaultfd: c_long = 323;
++pub const SYS_membarrier: c_long = 324;
++pub const SYS_mlock2: c_long = 325;
++pub const SYS_copy_file_range: c_long = 326;
++pub const SYS_preadv2: c_long = 327;
++pub const SYS_pwritev2: c_long = 328;
++pub const SYS_pkey_mprotect: c_long = 329;
++pub const SYS_pkey_alloc: c_long = 330;
++pub const SYS_pkey_free: c_long = 331;
++pub const SYS_statx: c_long = 332;
++pub const SYS_io_pgetevents: c_long = 333;
++pub const SYS_rseq: c_long = 334;
++pub const SYS_pidfd_send_signal: c_long = 424;
++pub const SYS_io_uring_setup: c_long = 425;
++pub const SYS_io_uring_enter: c_long = 426;
++pub const SYS_io_uring_register: c_long = 427;
++pub const SYS_open_tree: c_long = 428;
++pub const SYS_move_mount: c_long = 429;
++pub const SYS_fsopen: c_long = 430;
++pub const SYS_fsconfig: c_long = 431;
++pub const SYS_fsmount: c_long = 432;
++pub const SYS_fspick: c_long = 433;
++pub const SYS_pidfd_open: c_long = 434;
++pub const SYS_clone3: c_long = 435;
++pub const SYS_close_range: c_long = 436;
++pub const SYS_openat2: c_long = 437;
++pub const SYS_pidfd_getfd: c_long = 438;
++pub const SYS_faccessat2: c_long = 439;
++pub const SYS_process_madvise: c_long = 440;
++pub const SYS_epoll_pwait2: c_long = 441;
++pub const SYS_mount_setattr: c_long = 442;
++pub const SYS_landlock_create_ruleset: c_long = 444;
++pub const SYS_landlock_add_rule: c_long = 445;
++pub const SYS_landlock_restrict_self: c_long = 446;
++pub const SYS_memfd_secret: c_long = 447;
++pub const SYS_process_mrelease: c_long = 448;
++pub const SYS_futex_waitv: c_long = 449;
++pub const SYS_set_mempolicy_home_node: c_long = 450;
++pub const SYS_cachestat: c_long = 451;
++pub const SYS_fchmodat2: c_long = 452;
++pub const SYS_kellos_abi_info: c_long = 1024;
 --- a/vendor/libc-0.2.178/src/unix/linux_like/mod.rs
 +++ b/vendor/libc-0.2.178/src/unix/linux_like/mod.rs
 @@ -63,7 +63,7 @@
@@ -1464,7 +4888,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          pub use unistd::*;
 --- /dev/null
 +++ b/vendor/libc-0.2.180/src/unix/kellos/mod.rs
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,414 @@
 +//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
 +//!
 +//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
@@ -1479,6 +4903,406 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 +mod linux_like;
 +
 +pub use self::linux_like::*;
++
++use crate::prelude::*;
++
++// The Kellos ABI (Kellos's docs/abi.md): kellos_abi_info(2), a Kellos-only system
++// call, and its structure, as the Kellos libc's <kellos/abi.h> declares them.
++s! {
++    pub struct kellos_abi_info {
++        pub size: u32,
++        pub abi_version: u32,
++        pub abi_min: u32,
++        pub abi_max: u32,
++        pub personality: u32,
++        pub cpus: u32,
++        pub features: u64,
++        pub release: [c_char; 32],
++        pub build_id: [c_char; 64],
++    }
++}
++
++pub const KELLOS_PERSONALITY_LINUX: u32 = 0;
++pub const KELLOS_PERSONALITY_KELLOS: u32 = 1;
++pub const KELLOS_FEATURE_LINUX_ABI: u64 = 1 << 0;
++pub const KELLOS_FEATURE_FRAMEBUFFER: u64 = 1 << 1;
++pub const KELLOS_FEATURE_NVIDIA_GPU: u64 = 1 << 2;
++pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
++pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
++pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
++
++extern "C" {
++    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
++}
++
++// Kellos system call numbers: GENERATED from the Kellos syscall table
++// (src/abi/kellos.tbl) by port-libc.py. Numbers below 1024 are Linux's for the same
++// call; 1024 and up are Kellos-only. Linux calls Kellos lacks keep linux_like's
++// constants, and Kellos gives ENOSYS for them.
++pub const SYS_read: c_long = 0;
++pub const SYS_write: c_long = 1;
++pub const SYS_open: c_long = 2;
++pub const SYS_close: c_long = 3;
++pub const SYS_stat: c_long = 4;
++pub const SYS_fstat: c_long = 5;
++pub const SYS_lstat: c_long = 6;
++pub const SYS_poll: c_long = 7;
++pub const SYS_lseek: c_long = 8;
++pub const SYS_mmap: c_long = 9;
++pub const SYS_mprotect: c_long = 10;
++pub const SYS_munmap: c_long = 11;
++pub const SYS_brk: c_long = 12;
++pub const SYS_rt_sigaction: c_long = 13;
++pub const SYS_rt_sigprocmask: c_long = 14;
++pub const SYS_rt_sigreturn: c_long = 15;
++pub const SYS_ioctl: c_long = 16;
++pub const SYS_pread64: c_long = 17;
++pub const SYS_pwrite64: c_long = 18;
++pub const SYS_readv: c_long = 19;
++pub const SYS_writev: c_long = 20;
++pub const SYS_access: c_long = 21;
++pub const SYS_pipe: c_long = 22;
++pub const SYS_select: c_long = 23;
++pub const SYS_sched_yield: c_long = 24;
++pub const SYS_mremap: c_long = 25;
++pub const SYS_msync: c_long = 26;
++pub const SYS_mincore: c_long = 27;
++pub const SYS_madvise: c_long = 28;
++pub const SYS_shmget: c_long = 29;
++pub const SYS_shmat: c_long = 30;
++pub const SYS_shmctl: c_long = 31;
++pub const SYS_dup: c_long = 32;
++pub const SYS_dup2: c_long = 33;
++pub const SYS_pause: c_long = 34;
++pub const SYS_nanosleep: c_long = 35;
++pub const SYS_getitimer: c_long = 36;
++pub const SYS_alarm: c_long = 37;
++pub const SYS_setitimer: c_long = 38;
++pub const SYS_getpid: c_long = 39;
++pub const SYS_sendfile: c_long = 40;
++pub const SYS_socket: c_long = 41;
++pub const SYS_connect: c_long = 42;
++pub const SYS_accept: c_long = 43;
++pub const SYS_sendto: c_long = 44;
++pub const SYS_recvfrom: c_long = 45;
++pub const SYS_sendmsg: c_long = 46;
++pub const SYS_recvmsg: c_long = 47;
++pub const SYS_shutdown: c_long = 48;
++pub const SYS_bind: c_long = 49;
++pub const SYS_listen: c_long = 50;
++pub const SYS_getsockname: c_long = 51;
++pub const SYS_getpeername: c_long = 52;
++pub const SYS_socketpair: c_long = 53;
++pub const SYS_setsockopt: c_long = 54;
++pub const SYS_getsockopt: c_long = 55;
++pub const SYS_clone: c_long = 56;
++pub const SYS_fork: c_long = 57;
++pub const SYS_vfork: c_long = 58;
++pub const SYS_execve: c_long = 59;
++pub const SYS_exit: c_long = 60;
++pub const SYS_wait4: c_long = 61;
++pub const SYS_kill: c_long = 62;
++pub const SYS_uname: c_long = 63;
++pub const SYS_semget: c_long = 64;
++pub const SYS_semop: c_long = 65;
++pub const SYS_semctl: c_long = 66;
++pub const SYS_shmdt: c_long = 67;
++pub const SYS_msgget: c_long = 68;
++pub const SYS_msgsnd: c_long = 69;
++pub const SYS_msgrcv: c_long = 70;
++pub const SYS_msgctl: c_long = 71;
++pub const SYS_fcntl: c_long = 72;
++pub const SYS_flock: c_long = 73;
++pub const SYS_fsync: c_long = 74;
++pub const SYS_fdatasync: c_long = 75;
++pub const SYS_truncate: c_long = 76;
++pub const SYS_ftruncate: c_long = 77;
++pub const SYS_getdents: c_long = 78;
++pub const SYS_getcwd: c_long = 79;
++pub const SYS_chdir: c_long = 80;
++pub const SYS_fchdir: c_long = 81;
++pub const SYS_rename: c_long = 82;
++pub const SYS_mkdir: c_long = 83;
++pub const SYS_rmdir: c_long = 84;
++pub const SYS_creat: c_long = 85;
++pub const SYS_link: c_long = 86;
++pub const SYS_unlink: c_long = 87;
++pub const SYS_symlink: c_long = 88;
++pub const SYS_readlink: c_long = 89;
++pub const SYS_chmod: c_long = 90;
++pub const SYS_fchmod: c_long = 91;
++pub const SYS_chown: c_long = 92;
++pub const SYS_fchown: c_long = 93;
++pub const SYS_lchown: c_long = 94;
++pub const SYS_umask: c_long = 95;
++pub const SYS_gettimeofday: c_long = 96;
++pub const SYS_getrlimit: c_long = 97;
++pub const SYS_getrusage: c_long = 98;
++pub const SYS_sysinfo: c_long = 99;
++pub const SYS_times: c_long = 100;
++pub const SYS_ptrace: c_long = 101;
++pub const SYS_getuid: c_long = 102;
++pub const SYS_syslog: c_long = 103;
++pub const SYS_getgid: c_long = 104;
++pub const SYS_setuid: c_long = 105;
++pub const SYS_setgid: c_long = 106;
++pub const SYS_geteuid: c_long = 107;
++pub const SYS_getegid: c_long = 108;
++pub const SYS_setpgid: c_long = 109;
++pub const SYS_getppid: c_long = 110;
++pub const SYS_getpgrp: c_long = 111;
++pub const SYS_setsid: c_long = 112;
++pub const SYS_setreuid: c_long = 113;
++pub const SYS_setregid: c_long = 114;
++pub const SYS_getgroups: c_long = 115;
++pub const SYS_setgroups: c_long = 116;
++pub const SYS_setresuid: c_long = 117;
++pub const SYS_getresuid: c_long = 118;
++pub const SYS_setresgid: c_long = 119;
++pub const SYS_getresgid: c_long = 120;
++pub const SYS_getpgid: c_long = 121;
++pub const SYS_setfsuid: c_long = 122;
++pub const SYS_setfsgid: c_long = 123;
++pub const SYS_getsid: c_long = 124;
++pub const SYS_capget: c_long = 125;
++pub const SYS_capset: c_long = 126;
++pub const SYS_rt_sigpending: c_long = 127;
++pub const SYS_rt_sigtimedwait: c_long = 128;
++pub const SYS_rt_sigqueueinfo: c_long = 129;
++pub const SYS_rt_sigsuspend: c_long = 130;
++pub const SYS_sigaltstack: c_long = 131;
++pub const SYS_utime: c_long = 132;
++pub const SYS_mknod: c_long = 133;
++pub const SYS_uselib: c_long = 134;
++pub const SYS_personality: c_long = 135;
++pub const SYS_ustat: c_long = 136;
++pub const SYS_statfs: c_long = 137;
++pub const SYS_fstatfs: c_long = 138;
++pub const SYS_sysfs: c_long = 139;
++pub const SYS_getpriority: c_long = 140;
++pub const SYS_setpriority: c_long = 141;
++pub const SYS_sched_setparam: c_long = 142;
++pub const SYS_sched_getparam: c_long = 143;
++pub const SYS_sched_setscheduler: c_long = 144;
++pub const SYS_sched_getscheduler: c_long = 145;
++pub const SYS_sched_get_priority_max: c_long = 146;
++pub const SYS_sched_get_priority_min: c_long = 147;
++pub const SYS_sched_rr_get_interval: c_long = 148;
++pub const SYS_mlock: c_long = 149;
++pub const SYS_munlock: c_long = 150;
++pub const SYS_mlockall: c_long = 151;
++pub const SYS_munlockall: c_long = 152;
++pub const SYS_vhangup: c_long = 153;
++pub const SYS_modify_ldt: c_long = 154;
++pub const SYS_pivot_root: c_long = 155;
++pub const SYS__sysctl: c_long = 156;
++pub const SYS_prctl: c_long = 157;
++pub const SYS_arch_prctl: c_long = 158;
++pub const SYS_adjtimex: c_long = 159;
++pub const SYS_setrlimit: c_long = 160;
++pub const SYS_chroot: c_long = 161;
++pub const SYS_sync: c_long = 162;
++pub const SYS_acct: c_long = 163;
++pub const SYS_settimeofday: c_long = 164;
++pub const SYS_mount: c_long = 165;
++pub const SYS_umount2: c_long = 166;
++pub const SYS_swapon: c_long = 167;
++pub const SYS_swapoff: c_long = 168;
++pub const SYS_reboot: c_long = 169;
++pub const SYS_sethostname: c_long = 170;
++pub const SYS_setdomainname: c_long = 171;
++pub const SYS_iopl: c_long = 172;
++pub const SYS_ioperm: c_long = 173;
++pub const SYS_create_module: c_long = 174;
++pub const SYS_init_module: c_long = 175;
++pub const SYS_delete_module: c_long = 176;
++pub const SYS_get_kernel_syms: c_long = 177;
++pub const SYS_query_module: c_long = 178;
++pub const SYS_quotactl: c_long = 179;
++pub const SYS_nfsservctl: c_long = 180;
++pub const SYS_getpmsg: c_long = 181;
++pub const SYS_putpmsg: c_long = 182;
++pub const SYS_afs_syscall: c_long = 183;
++pub const SYS_tuxcall: c_long = 184;
++pub const SYS_security: c_long = 185;
++pub const SYS_gettid: c_long = 186;
++pub const SYS_readahead: c_long = 187;
++pub const SYS_setxattr: c_long = 188;
++pub const SYS_lsetxattr: c_long = 189;
++pub const SYS_fsetxattr: c_long = 190;
++pub const SYS_getxattr: c_long = 191;
++pub const SYS_lgetxattr: c_long = 192;
++pub const SYS_fgetxattr: c_long = 193;
++pub const SYS_listxattr: c_long = 194;
++pub const SYS_llistxattr: c_long = 195;
++pub const SYS_flistxattr: c_long = 196;
++pub const SYS_removexattr: c_long = 197;
++pub const SYS_lremovexattr: c_long = 198;
++pub const SYS_fremovexattr: c_long = 199;
++pub const SYS_tkill: c_long = 200;
++pub const SYS_time: c_long = 201;
++pub const SYS_futex: c_long = 202;
++pub const SYS_sched_setaffinity: c_long = 203;
++pub const SYS_sched_getaffinity: c_long = 204;
++pub const SYS_set_thread_area: c_long = 205;
++pub const SYS_io_setup: c_long = 206;
++pub const SYS_io_destroy: c_long = 207;
++pub const SYS_io_getevents: c_long = 208;
++pub const SYS_io_submit: c_long = 209;
++pub const SYS_io_cancel: c_long = 210;
++pub const SYS_get_thread_area: c_long = 211;
++pub const SYS_lookup_dcookie: c_long = 212;
++pub const SYS_epoll_create: c_long = 213;
++pub const SYS_epoll_ctl_old: c_long = 214;
++pub const SYS_epoll_wait_old: c_long = 215;
++pub const SYS_remap_file_pages: c_long = 216;
++pub const SYS_getdents64: c_long = 217;
++pub const SYS_set_tid_address: c_long = 218;
++pub const SYS_restart_syscall: c_long = 219;
++pub const SYS_semtimedop: c_long = 220;
++pub const SYS_fadvise64: c_long = 221;
++pub const SYS_timer_create: c_long = 222;
++pub const SYS_timer_settime: c_long = 223;
++pub const SYS_timer_gettime: c_long = 224;
++pub const SYS_timer_getoverrun: c_long = 225;
++pub const SYS_timer_delete: c_long = 226;
++pub const SYS_clock_settime: c_long = 227;
++pub const SYS_clock_gettime: c_long = 228;
++pub const SYS_clock_getres: c_long = 229;
++pub const SYS_clock_nanosleep: c_long = 230;
++pub const SYS_exit_group: c_long = 231;
++pub const SYS_epoll_wait: c_long = 232;
++pub const SYS_epoll_ctl: c_long = 233;
++pub const SYS_tgkill: c_long = 234;
++pub const SYS_utimes: c_long = 235;
++pub const SYS_vserver: c_long = 236;
++pub const SYS_mbind: c_long = 237;
++pub const SYS_set_mempolicy: c_long = 238;
++pub const SYS_get_mempolicy: c_long = 239;
++pub const SYS_mq_open: c_long = 240;
++pub const SYS_mq_unlink: c_long = 241;
++pub const SYS_mq_timedsend: c_long = 242;
++pub const SYS_mq_timedreceive: c_long = 243;
++pub const SYS_mq_notify: c_long = 244;
++pub const SYS_mq_getsetattr: c_long = 245;
++pub const SYS_kexec_load: c_long = 246;
++pub const SYS_waitid: c_long = 247;
++pub const SYS_add_key: c_long = 248;
++pub const SYS_request_key: c_long = 249;
++pub const SYS_keyctl: c_long = 250;
++pub const SYS_ioprio_set: c_long = 251;
++pub const SYS_ioprio_get: c_long = 252;
++pub const SYS_inotify_init: c_long = 253;
++pub const SYS_inotify_add_watch: c_long = 254;
++pub const SYS_inotify_rm_watch: c_long = 255;
++pub const SYS_migrate_pages: c_long = 256;
++pub const SYS_openat: c_long = 257;
++pub const SYS_mkdirat: c_long = 258;
++pub const SYS_mknodat: c_long = 259;
++pub const SYS_fchownat: c_long = 260;
++pub const SYS_futimesat: c_long = 261;
++pub const SYS_newfstatat: c_long = 262;
++pub const SYS_unlinkat: c_long = 263;
++pub const SYS_renameat: c_long = 264;
++pub const SYS_linkat: c_long = 265;
++pub const SYS_symlinkat: c_long = 266;
++pub const SYS_readlinkat: c_long = 267;
++pub const SYS_fchmodat: c_long = 268;
++pub const SYS_faccessat: c_long = 269;
++pub const SYS_pselect6: c_long = 270;
++pub const SYS_ppoll: c_long = 271;
++pub const SYS_unshare: c_long = 272;
++pub const SYS_set_robust_list: c_long = 273;
++pub const SYS_get_robust_list: c_long = 274;
++pub const SYS_splice: c_long = 275;
++pub const SYS_tee: c_long = 276;
++pub const SYS_sync_file_range: c_long = 277;
++pub const SYS_vmsplice: c_long = 278;
++pub const SYS_move_pages: c_long = 279;
++pub const SYS_utimensat: c_long = 280;
++pub const SYS_epoll_pwait: c_long = 281;
++pub const SYS_signalfd: c_long = 282;
++pub const SYS_timerfd_create: c_long = 283;
++pub const SYS_eventfd: c_long = 284;
++pub const SYS_fallocate: c_long = 285;
++pub const SYS_timerfd_settime: c_long = 286;
++pub const SYS_timerfd_gettime: c_long = 287;
++pub const SYS_accept4: c_long = 288;
++pub const SYS_signalfd4: c_long = 289;
++pub const SYS_eventfd2: c_long = 290;
++pub const SYS_epoll_create1: c_long = 291;
++pub const SYS_dup3: c_long = 292;
++pub const SYS_pipe2: c_long = 293;
++pub const SYS_inotify_init1: c_long = 294;
++pub const SYS_preadv: c_long = 295;
++pub const SYS_pwritev: c_long = 296;
++pub const SYS_rt_tgsigqueueinfo: c_long = 297;
++pub const SYS_perf_event_open: c_long = 298;
++pub const SYS_recvmmsg: c_long = 299;
++pub const SYS_fanotify_init: c_long = 300;
++pub const SYS_fanotify_mark: c_long = 301;
++pub const SYS_prlimit64: c_long = 302;
++pub const SYS_name_to_handle_at: c_long = 303;
++pub const SYS_open_by_handle_at: c_long = 304;
++pub const SYS_clock_adjtime: c_long = 305;
++pub const SYS_syncfs: c_long = 306;
++pub const SYS_sendmmsg: c_long = 307;
++pub const SYS_setns: c_long = 308;
++pub const SYS_getcpu: c_long = 309;
++pub const SYS_process_vm_readv: c_long = 310;
++pub const SYS_process_vm_writev: c_long = 311;
++pub const SYS_kcmp: c_long = 312;
++pub const SYS_finit_module: c_long = 313;
++pub const SYS_sched_setattr: c_long = 314;
++pub const SYS_sched_getattr: c_long = 315;
++pub const SYS_renameat2: c_long = 316;
++pub const SYS_seccomp: c_long = 317;
++pub const SYS_getrandom: c_long = 318;
++pub const SYS_memfd_create: c_long = 319;
++pub const SYS_kexec_file_load: c_long = 320;
++pub const SYS_bpf: c_long = 321;
++pub const SYS_execveat: c_long = 322;
++pub const SYS_userfaultfd: c_long = 323;
++pub const SYS_membarrier: c_long = 324;
++pub const SYS_mlock2: c_long = 325;
++pub const SYS_copy_file_range: c_long = 326;
++pub const SYS_preadv2: c_long = 327;
++pub const SYS_pwritev2: c_long = 328;
++pub const SYS_pkey_mprotect: c_long = 329;
++pub const SYS_pkey_alloc: c_long = 330;
++pub const SYS_pkey_free: c_long = 331;
++pub const SYS_statx: c_long = 332;
++pub const SYS_io_pgetevents: c_long = 333;
++pub const SYS_rseq: c_long = 334;
++pub const SYS_pidfd_send_signal: c_long = 424;
++pub const SYS_io_uring_setup: c_long = 425;
++pub const SYS_io_uring_enter: c_long = 426;
++pub const SYS_io_uring_register: c_long = 427;
++pub const SYS_open_tree: c_long = 428;
++pub const SYS_move_mount: c_long = 429;
++pub const SYS_fsopen: c_long = 430;
++pub const SYS_fsconfig: c_long = 431;
++pub const SYS_fsmount: c_long = 432;
++pub const SYS_fspick: c_long = 433;
++pub const SYS_pidfd_open: c_long = 434;
++pub const SYS_clone3: c_long = 435;
++pub const SYS_close_range: c_long = 436;
++pub const SYS_openat2: c_long = 437;
++pub const SYS_pidfd_getfd: c_long = 438;
++pub const SYS_faccessat2: c_long = 439;
++pub const SYS_process_madvise: c_long = 440;
++pub const SYS_epoll_pwait2: c_long = 441;
++pub const SYS_mount_setattr: c_long = 442;
++pub const SYS_landlock_create_ruleset: c_long = 444;
++pub const SYS_landlock_add_rule: c_long = 445;
++pub const SYS_landlock_restrict_self: c_long = 446;
++pub const SYS_memfd_secret: c_long = 447;
++pub const SYS_process_mrelease: c_long = 448;
++pub const SYS_futex_waitv: c_long = 449;
++pub const SYS_set_mempolicy_home_node: c_long = 450;
++pub const SYS_cachestat: c_long = 451;
++pub const SYS_fchmodat2: c_long = 452;
++pub const SYS_kellos_abi_info: c_long = 1024;
 --- a/vendor/libc-0.2.180/src/unix/linux_like/mod.rs
 +++ b/vendor/libc-0.2.180/src/unix/linux_like/mod.rs
 @@ -948,7 +948,7 @@

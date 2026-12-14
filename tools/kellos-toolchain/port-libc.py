@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Port a pristine vendored libc crate to Kellos (src/unix/kellos/).
 
-    port-libc.py <libc-crate-dir>
+    port-libc.py <libc-crate-dir> <kellos src/abi/kellos.tbl>
 
 Used once per libc version to make the libc part of rust-1.95.0-kellos.patch (whose
 result, not this script, is what the build applies; rewrite-cfgs.py leaves the libc
 crates alone). Kept to redo the port on a newer libc, e.g. for the upstream libc PR.
 
-- src/unix/kellos/mod.rs: the Kellos module; for now it compiles linux_like (Linux's
-  definitions, musl's on Kellos) inside itself and re-exports it.
+- src/unix/kellos/mod.rs: the Kellos module; it compiles linux_like (Linux's
+  definitions, musl's on Kellos) inside itself and re-exports it, and defines what is
+  Kellos's own, which takes precedence over that glob: the system call numbers
+  (SYS_*, generated from the Kellos syscall table, so they are Kellos's even where
+  they come to differ from Linux's) and the Kellos-only interfaces (kellos_abi_info).
 - src/unix/mod.rs: target_os = "kellos" dispatches to it.
 - Where Kellos shares Linux items outside that module (src/unix/mod.rs, linux_like's own
   OS gates, src/new/), `target_os = "kellos"` is added next to `target_os = "linux"`:
@@ -17,7 +20,7 @@ crates alone). Kept to redo the port on a newer libc, e.g. for the upstream libc
 """
 import os, re, sys
 
-crate = sys.argv[1]
+crate, tbl = sys.argv[1], sys.argv[2]
 LINUX = re.compile(r'target_os\s*=\s*"linux"')
 
 def enclosing(text, pos):
@@ -95,13 +98,61 @@ KELLOS_MOD = '''//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`
 mod linux_like;
 
 pub use self::linux_like::*;
+
+use crate::prelude::*;
+
+// The Kellos ABI (Kellos's docs/abi.md): kellos_abi_info(2), a Kellos-only system
+// call, and its structure, as the Kellos libc's <kellos/abi.h> declares them.
+s! {
+    pub struct kellos_abi_info {
+        pub size: u32,
+        pub abi_version: u32,
+        pub abi_min: u32,
+        pub abi_max: u32,
+        pub personality: u32,
+        pub cpus: u32,
+        pub features: u64,
+        pub release: [c_char; 32],
+        pub build_id: [c_char; 64],
+    }
+}
+
+pub const KELLOS_PERSONALITY_LINUX: u32 = 0;
+pub const KELLOS_PERSONALITY_KELLOS: u32 = 1;
+pub const KELLOS_FEATURE_LINUX_ABI: u64 = 1 << 0;
+pub const KELLOS_FEATURE_FRAMEBUFFER: u64 = 1 << 1;
+pub const KELLOS_FEATURE_NVIDIA_GPU: u64 = 1 << 2;
+pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
+pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
+pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
+
+extern "C" {
+    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
+}
+
+// Kellos system call numbers: GENERATED from the Kellos syscall table
+// (src/abi/kellos.tbl) by port-libc.py. Numbers below 1024 are Linux's for the same
+// call; 1024 and up are Kellos-only. Linux calls Kellos lacks keep linux_like's
+// constants, and Kellos gives ENOSYS for them.
 '''
+
+def syscalls(path):
+    out = []
+    for line in open(path):
+        f = line.split("#", 1)[0].split()
+        if len(f) == 3:
+            out.append(f"pub const SYS_{f[1]}: c_long = {f[0]};")
+    return "\n".join(out) + "\n"
+
+KELLOS_MOD += syscalls(tbl)
 
 os.makedirs(os.path.join(crate, "src/unix/kellos"), exist_ok=True)
 open(os.path.join(crate, "src/unix/kellos/mod.rs"), "w").write(KELLOS_MOD)
 
 def unix_mod(t):
     # The OS dispatch: Kellos gets its own module, ahead of linux_like.
+    if 'mod kellos;' in t:
+        return t                              # already ported
     m = re.search(r'\n(\s*)\} else if #\[cfg\(any\(\s*target_os = "linux",\s*target_os = "l4re",\s*target_os = "android",\s*target_os = "emscripten"\s*\)\)\] \{\n', t)
     assert m, "linux_like dispatch not found"
     ind = m.group(1)

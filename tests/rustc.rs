@@ -230,6 +230,31 @@ exit 0
     assert_eq!(st, exited(0), "{}", out);
 }
 
+/// std::os::kellos and the libc crate's Kellos port: kellos_abi_info, the first
+/// Kellos-only system call, from a program the native rustc builds on Kellos (the same
+/// source tools/build-dynamic.sh cross-builds on the host as rabiinfo).
+#[test_case]
+fn rustc_kellos_abi_info() {
+    if toolchain() != Some(Toolchain::Native) { return; }
+    let src = include_str!("../user/kellos/abiinfo.rs");
+    let (st, out) = sh(&format!(r#"mkdir -p /tmp/k && cd /tmp/k && cat > abiinfo.rs <<'RS'
+{src}
+RS
+export RUSTC_BOOTSTRAP=1
+rustc -O abiinfo.rs && ./abiinfo &&
+rustc -C target-feature=-crt-static -o abiinfo-dyn abiinfo.rs && ./abiinfo-dyn
+exit $?
+"#));
+    for p in ["abiinfo", "abiinfo-dyn"] {
+        expect(&out, &[&format!("{p} std abi_info: abi_version=1 versions=1..=1 personality=Kellos cpus="),
+                       &format!("{p} std features=LINUX_ABI"),
+                       &format!("{p} std release=0.2.0 build="),
+                       &format!("{p} libc kellos_abi_info=128 size=128 syscall(1024)=8 same_features=true\n"),
+                       &format!("{p} std::os::kellos::fs st_ino(/)=")]);
+    }
+    assert_eq!(st, exited(0), "{}", out);
+}
+
 /// The host toolchain's C compiler (for build scripts using the cc crate) works too.
 #[test_case]
 fn rustc_cc() {

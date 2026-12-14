@@ -5,7 +5,8 @@
 //! it stay as they were, Linux. The programs (tools/build-dynamic.sh):
 //! user/kellos/kclibtest.c as kclibtest (dynamic) and kclibtest-static, and
 //! user/kellos/kplugin.c as /usr/lib/kplugin.so; user/kellos/abiinfo.c as kabiinfo and
-//! kabiinfo-static (kellos_abi_info() from <kellos/abi.h>).
+//! kabiinfo-static (kellos_abi_info() from <kellos/abi.h>); user/kellos/abiinfo.rs as
+//! rabiinfo (std::os::kellos::abi::abi_info, cross-built with KELLOS_RUSTC).
 #![no_std]
 #![no_main]
 #![feature(custom_test_frameworks)]
@@ -134,3 +135,16 @@ fn kellos_abi_info_from_c() {
     assert_eq!(st, exited(0), "{}", out);
 }
 
+#[test_case]
+fn kellos_abi_info_from_rust() {
+    if !have("/usr/bin/rabiinfo") { return; }
+    // A Rust program cross-built for x86_64-unknown-kellos on the host: std::os::kellos
+    // and the libc crate's Kellos port.
+    let (st, out) = sh("rabiinfo; echo \"r=$?\"\nexit 0\n");
+    expect(&out, &["rabiinfo std abi_info: abi_version=1 versions=1..=1 personality=Kellos cpus=",
+                   "rabiinfo std features=LINUX_ABI", "linux_abi=true\n",
+                   "rabiinfo std release=0.2.0 build=",
+                   "rabiinfo libc kellos_abi_info=128 size=128 syscall(1024)=8 same_features=true\n",
+                   "rabiinfo std::os::kellos::fs st_ino(/)=", " os=kellos\n", "r=0"]);
+    assert_eq!(st, exited(0), "{}", out);
+}

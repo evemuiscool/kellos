@@ -11,10 +11,13 @@
 #      then a copy of it using the Kellos C library (tools/build-kellos-libc.sh)
 #   3. CMake (Kitware's release binary; LLVM needs it)
 #   4. tools/kellos-toolchain/rewrite-cfgs.py: target_os = "kellos" gets the Linux code
-#      in std and every vendored crate but libc (ported in the patch: src/unix/kellos)
+#      in the compiler, the tools and the vendored crates (with explicit exceptions:
+#      rustix on its libc backend, ...), but not in library/ or the libc crates
 #   5. tools/kellos-toolchain/rust-1.95.0-kellos.patch (on top of that; regenerate it with
 #      make-patch.sh): the x86_64-unknown-kellos target, `kellos` as an OS in LLVM's
-#      Triple, std::env::consts::OS, bootstrap support
+#      Triple, bootstrap support, the standard library ported with explicit cfgs and
+#      std::os::kellos (port-std.py; std-kellos-cfgs.md lists every site), the libc
+#      crates' src/unix/kellos (port-libc.py)
 #   6. x.py dist: LLVM + stage 1 rustc for this machine, then LLVM, rustc, cargo, rustfmt,
 #      rust-lld cross-compiled for Kellos, and std for Kellos
 #

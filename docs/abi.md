@@ -89,14 +89,57 @@ Displaying notes found in: .note.kellos.abi
 
 The vendored `libc` crates the toolchain builds for Kellos (0.2.177 for the compiler,
 0.2.178 for std, 0.2.180 for cargo) have their own `src/unix/kellos/` module, which
-`target_os = "kellos"` dispatches to. For now it compiles `linux_like` (Linux's
-definitions, musl's userland ABI) inside itself and re-exports it; Kellos-only items go
-next to that re-export. Elsewhere in the crate `target_os = "kellos"` is listed
-explicitly where Kellos shares Linux's definitions (not glibc/uClibc-only ones). The
-port is in rust-1.95.0-kellos.patch, made by tools/kellos-toolchain/port-libc.py; it
-exports exactly the items and link names the earlier blanket `target_os = "linux"`
-rewrite gave. Every other crate (std included) still gets that rewrite
-(tools/kellos-toolchain/rewrite-cfgs.py).
+`target_os = "kellos"` dispatches to. It compiles `linux_like` (Linux's definitions,
+musl's userland ABI) inside itself and re-exports it, and defines what is Kellos's own,
+which takes precedence over that re-export: every `SYS_*` number, generated from
+`src/abi/kellos.tbl` (so they follow the Kellos table, not Linux's), and the Kellos-only
+`kellos_abi_info` (structure, `KELLOS_FEATURE_*`, `KELLOS_PERSONALITY_*`, the function).
+Elsewhere in the crate `target_os = "kellos"` is listed explicitly where Kellos shares
+Linux's definitions (not glibc/uClibc-only ones). The port is in rust-1.95.0-kellos.patch,
+made by tools/kellos-toolchain/port-libc.py.
+
+### The standard library
+
+`library/` (std, core, alloc, unwind, backtrace, std_detect, stdarch, compiler-builtins)
+is ported with explicit cfgs by tools/kellos-toolchain/port-std.py: each
+`target_os = "linux"` gets `target_os = "kellos"` beside it only where the Linux code
+depends on what Kellos shares (the Linux syscall ABI, musl, ELF), and the script refuses
+to run on a file it has no written reason for. glibc-only code, other architectures,
+documentation examples, `std::os::linux` and `std::env::consts::OS` stay Linux's.
+[tools/kellos-toolchain/std-kellos-cfgs.md](../tools/kellos-toolchain/std-kellos-cfgs.md),
+generated with it, lists every site, shared or not, with the reason.
+
+`std::os::kellos` (`#[cfg(target_os = "kellos")]`):
+
+| Module | What | Stability |
+|--------|------|-----------|
+| `fs` | `MetadataExt`, Linux's (Kellos has the Linux `stat`) | stable (`metadata_ext`) |
+| `raw` | Linux's x86_64 raw types | stable, deprecated like Linux's |
+| `net` | `SocketAddrExt`, `UnixSocketExt`, `TcpStreamExt`, Linux's | as Linux's |
+| `process` | `PidFd`, `ChildExt`, `CommandExt`, Linux's | unstable (`linux_pidfd`) |
+| `abi` | `abi_info()`: `kellos_abi_info` (Kellos-only) | unstable (`kellos_abi`) |
+
+The shared modules re-export Linux's items rather than copying them. On Kellos,
+`std::os::linux` is compiled but private (std's own code uses it), and `std::os::unix`
+takes its platform types from `std::os::kellos`.
+
+### Raw system calls
+
+Kellos programs make system calls through the Kellos libc only, so they get Kellos
+numbers. Crates that issue `syscall` themselves for `target_os = "linux"` are kept off
+that path for Kellos: rustix uses its libc backend (not `linux_raw`, which inlines
+`syscall` with linux-raw-sys's `__NR_*`); linux-raw-sys stays only as the source of the
+Linux kernel's structure layouts and constants that rustix's libc backend uses on
+Linux-kernel targets. tools/kellos-toolchain/audit-syscalls.sh lists any `syscall`
+instruction left in the dist binaries outside libc.
+
+### What still gets the blanket rewrite
+
+The compiler (`compiler/`), the tools (cargo, rustdoc, rustfmt, bootstrap, ...) and the
+other vendored crates still get `target_os = "kellos"` wherever they have
+`target_os = "linux"`, from tools/kellos-toolchain/rewrite-cfgs.py, with explicit
+per-crate exceptions there (rustix's backend choice, gix-discover's use of
+`std::os::linux`, OpenSSL's target name).
 
 ## The syscall table: `src/abi/kellos.tbl`
 
@@ -110,6 +153,8 @@ number). Every side is generated from it:
 - the Kellos C library's `<bits/syscall.h>` (`__NR_*`, `SYS_*`), by
   [tools/kellos-libc/gen-syscalls.py](../tools/kellos-libc/gen-syscalls.py), which also
   checks that every call musl knows is in the table;
+- the Rust `libc` crate's `SYS_*` constants for `target_os = "kellos"`
+  (`src/unix/kellos/mod.rs`, by tools/kellos-toolchain/port-libc.py).
 
 ### Numbers
 
@@ -167,6 +212,8 @@ Where to call it from:
 
 - C, with the Kellos libc: `#include <kellos/abi.h>`, `kellos_abi_info(&info, sizeof info)`
   (returns -1 and sets `errno` on errors).
+- Rust, target `x86_64-unknown-kellos`: `std::os::kellos::abi::abi_info()` (unstable,
+  `#![feature(kellos_abi)]`), or `libc::kellos_abi_info` / `libc::SYS_kellos_abi_info`.
 
 ## The Kellos C library
 

@@ -11,9 +11,9 @@ hand, every cfg predicate `target_os = "linux"` in .rs files and Cargo.toml beco
 CARGO_CFG_TARGET_OS with "linux" are handled by rewrite_build_scripts below. Vendored
 crates get their .cargo-checksum.json updated, so cargo still verifies them.
 
-The libc crates are the exception: they are not rewritten but ported (src/unix/kellos/,
-with target_os = "kellos" added only where Kellos shares Linux's definitions), in
-rust-<version>-kellos.patch (made with port-libc.py).
+Not rewritten, but ported with explicit cfgs (in rust-<version>-kellos.patch):
+- the standard library, library/ (port-std.py; std-kellos-cfgs.md lists every site);
+- the libc crates (src/unix/kellos/, port-libc.py).
 
 Crates that make raw system calls with Linux's numbers get explicit fixes here, so a
 Kellos program's system calls all go through the Kellos libc (whose numbers come from
@@ -28,7 +28,8 @@ Idempotent: text already rewritten is left alone.
 import hashlib, json, os, re, sys
 
 root = os.path.abspath(sys.argv[1])
-DIRS = ["library", "compiler", "src/tools/cargo", "src/tools/rustc-perf", "src/bootstrap", "vendor",
+# library/ is ported explicitly (port-std.py), not rewritten.
+DIRS = ["compiler", "src/tools/cargo", "src/tools/rustc-perf", "src/bootstrap", "vendor",
         "src/tools/rust-installer", "src/tools/remote-test-server", "src/tools/rustfmt", "src/tools/rust-analyzer",
         "src/tools/clippy", "src/tools/miri", "src/librustdoc", "src/tools/rustdoc", "src/tools/lld-wrapper",
         "src/tools/llvm-bitcode-linker", "src/tools/rustc-perf-wrapper"]
@@ -93,6 +94,14 @@ RAW_SYSCALL_FIXES = [
      "        || var(\"TARGET\").map_or(false, |t| t.ends_with(\"-kellos\"))\n"),
 ]
 
+# Vendored crates that use std::os::linux, which is Linux's alone (Kellos programs have
+# std::os::kellos): (crate name prefix, file, old, new).
+STD_OS_FIXES = [
+    ("gix-discover-", "src/upwards/util.rs", "    use std::os::linux::fs::MetadataExt;\n",
+     "    #[cfg(target_os = \"kellos\")]\n    use std::os::kellos::fs::MetadataExt;\n"
+     "    #[cfg(not(target_os = \"kellos\"))]\n    use std::os::linux::fs::MetadataExt;\n"),
+]
+
 # Crates whose Cargo.toml is rewritten only in any(...) lists without a target_arch
 # (the libc backend's linux-raw-sys types dependency, rustix 0.38's once_cell), never
 # inside all(...) (the linux_raw backend's dependencies, `not(all(target_os = "linux",
@@ -132,7 +141,7 @@ def rewrite_any_only(text):
     return "".join(out)
 
 changed = {}
-for prefix, rel, old, new in TRIPLE_FIXES + RAW_SYSCALL_FIXES:
+for prefix, rel, old, new in TRIPLE_FIXES + RAW_SYSCALL_FIXES + STD_OS_FIXES:
     vdir = os.path.join(root, "vendor")
     for crate in sorted(os.listdir(vdir)) if os.path.isdir(vdir) else []:
         if not crate.startswith(prefix):

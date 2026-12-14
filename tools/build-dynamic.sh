@@ -14,6 +14,7 @@
 #     usr/bin/kclibtest, kclibtest-static   user/kellos/kclibtest.c built with kellos-gcc
 #     usr/bin/kabiinfo, kabiinfo-static, labiinfo   user/kellos/abiinfo.c: kellos_abi_info
 #                               through the Kellos libc, and as raw syscall 1024 from musl
+#     usr/bin/rabiinfo          user/kellos/abiinfo.rs (std::os::kellos), if KELLOS_RUSTC
 # Downloads musl into third_party/ on first run (shared with tools/build-busybox.sh).
 set -euo pipefail
 MUSL=musl-1.2.5
@@ -67,5 +68,11 @@ kcc=("$kl/bin/kellos-gcc" -O2 -Wall -Wextra -g0)
 # kellos_abi_info() through the Kellos libc (<kellos/abi.h>), dynamic and static.
 "${kcc[@]}" -fPIE -pie "$root/user/kellos/abiinfo.c" -o "$out/usr/bin/kabiinfo"
 "${kcc[@]}" -static "$root/user/kellos/abiinfo.c" -o "$out/usr/bin/kabiinfo-static"
+# kellos_abi_info from Rust (std::os::kellos, the libc crate), cross-built on this
+# machine when a rustc for x86_64-unknown-kellos is given: KELLOS_RUSTC, e.g. the
+# toolchain build's stage 1 compiler (<work-dir>/build/x86_64-unknown-linux-gnu/stage1/bin/rustc).
+if [ -n "${KELLOS_RUSTC:-}" ]; then
+    RUSTC_BOOTSTRAP=1 "$KELLOS_RUSTC" --target x86_64-unknown-kellos -O "$root/user/kellos/abiinfo.rs" -o "$out/usr/bin/rabiinfo"
+fi
 strip "$out"/usr/bin/* "$out"/usr/lib/*
 find "$out" -type f | sort | sed "s|$out||"

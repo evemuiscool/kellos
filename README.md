@@ -40,6 +40,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Linux x86_64 syscall ABI (see [SYSCALLS.md](SYSCALLS.md)) ✅
 - Kellos native ABI personality (ELF-branded binaries, see [docs/abi.md](docs/abi.md)) ✅
 - Kellos libc (musl-based, branded crt, /lib/ld-kellos-x86_64.so.1) ✅
+- Kellos-only syscalls (kellos_abi_info; ENOSYS for Linux programs) ✅
 - fork / vfork / execve / wait4 / exit ✅
 - POSIX signals with handlers ✅
 - Job control (Ctrl+Z, `fg`, `bg`) ✅
@@ -153,6 +154,9 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Native Rust toolchain (`x86_64-unknown-kellos`: rustc, cargo, rustdoc, rustfmt, rust-lld built for Kellos) ✅
 - Rust toolchain brands Kellos executables (ELF ABI note) ✅
 - Native Rust toolchain on the Kellos libc (/lib/ld-kellos-x86_64.so.1) ✅
+- std::os::kellos + Kellos-only syscalls (kellos_abi_info) ✅
+- Rust std ported with explicit Kellos cfgs (no blanket Linux rewrite) ✅
+- Rust toolchain makes no raw Linux syscalls (rustix via libc) ✅
 - Persistent bash history ✅
 - GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
 - GUI apps: terminal, text editor, file manager, taskbar ✅
