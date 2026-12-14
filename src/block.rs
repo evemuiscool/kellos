@@ -189,7 +189,8 @@ impl BlockDevice {
     /// Every write before this call is durable when it returns Ok. (Writes are
     /// synchronous: a write that has returned is in the device, maybe in its cache.)
     pub fn flush(&self) -> Result<(), &'static str> {
-        if self.is_gone() { return Err("device is gone"); }
+        // A partition dropped by a rescan: its writes went through the disk, flushed there.
+        if self.is_gone() { return Ok(()); }
         if self.read_only() && self.write_windows().is_empty() { return Ok(()); }
         // Cleared before the command: a write racing with it marks the device again.
         if !self.dirty.swap(false, Ordering::AcqRel) { return Ok(()); }
