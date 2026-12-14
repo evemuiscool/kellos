@@ -54,12 +54,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     process::init();
     // The data partition at /data, with /root, /usr/local, /etc, ... bound from it
     // (persist.rs). Files are written there, so after process::init.
-    match kellos::persist::setup() {
+    // An installer boot (tools/mkinstaller.sh) leaves installed systems' data and EFI
+    // partitions alone: it runs from RAM.
+    let installer = kellos::block::installer_mode();
+    if installer { println!("installer: this is the Kellos installer (kellos-install)"); }
+    match if installer { None } else { kellos::persist::setup() } {
         Some(Ok(desc)) => println!("/data: {}", desc),
         Some(Err(e)) => println!("/data: data partition not mounted ({})", e),
         None => {}
     }
-    match kellos::persist::setup_boot() {
+    match if installer { None } else { kellos::persist::setup_boot() } {
         Some(Ok(desc)) => println!("/boot: {}", desc),
         Some(Err(e)) => println!("/boot: EFI partition not mounted ({})", e),
         None => {}
