@@ -116,6 +116,32 @@ if $test_mode; then
       # Kellos's data partition on an MBR disk next to Linux, plus disks whose
       # partitions must not count as Kellos's (tools/mkmbrtest.sh; made fresh).
       "$ROOT/tools/mkmbrtest.sh" make "$ROOT/target" ;;
+    claude*)
+      # Claude Code (tests/claude.rs): glibc is on the test disk (build.rs); the program
+      # goes on a USB stick's KELLOS-DATA partition by tools/install-claude.sh --image,
+      # as on a real install. Remade when the host's claude or the script changes.
+      mem=${KELLOS_MEM:-3G}
+      KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
+      [ -w /dev/kvm ] && use_kvm=1
+      claude_bin="$(readlink -f "${KELLOS_CLAUDE:-$(command -v claude || echo "$HOME/.local/bin/claude")}" 2>/dev/null || true)"
+      claude_img="$ROOT/target/test-claude.img"
+      if [ -z "$claude_bin" ] || [ ! -x "$claude_bin" ]; then
+        echo "runner: $name: no claude on this host (KELLOS_CLAUDE=path)" >&2; exit 1
+      fi
+      if [ ! -f "$claude_img" ] || [ "$claude_bin" -nt "$claude_img" ] || [ "$ROOT/tools/install-claude.sh" -nt "$claude_img" ]; then
+        rm -f "$claude_img"
+        truncate -s 1G "$claude_img"
+        PATH="$PATH:/sbin:/usr/sbin" sfdisk -q "$claude_img" <<'GPT'
+label: gpt
+first-lba: 2048
+start=2048, size=2093056, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"
+GPT
+        PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA -E offset=$((2048 * 512)) "$claude_img" $((2093056 / 8))
+        bash "$ROOT/tools/install-claude.sh" --claude "$claude_bin" --image "$claude_img" --offset $((2048 * 512)) >/dev/null \
+          || { rm -f "$claude_img"; echo "runner: tools/install-claude.sh --image failed" >&2; exit 1; }
+      fi
+      # A writable copy: the test writes ~/.claude.
+      cp --sparse=always "$claude_img" "$OUT/claude-run.img" ;;
     persist*)
       # A USB stick with only a KELLOS-DATA partition (ext3, 4 KiB blocks, as the
       # installer makes it): fresh for persist1*, holding a file at its top level as
@@ -281,6 +307,10 @@ if $test_mode; then
         q+=(-drive "file=$ROOT/target/test-mbr-$x.img,if=none,id=mbr$x,format=raw,cache=unsafe"
             -device "nvme,serial=kellos-mbr-$x,drive=mbr$x")
       done ;;
+    claude*)
+      q+=(-device qemu-xhci,id=xhci
+          -drive "file=$OUT/claude-run.img,if=none,id=stick,format=raw,cache=unsafe"
+          -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
     persist*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-persist.img,if=none,id=stick,format=raw,cache=unsafe"
