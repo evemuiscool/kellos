@@ -176,6 +176,26 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Firefox sound (cubeb → ALSA) in QEMU ✅, on bare metal ❌
 - Wayland / X11 ❌
 
+## Installing
+
+Kellos installs next to another OS (dual boot) from a USB stick with a graphical
+installer:
+
+1. Build the installer stick image: `tools/build.sh` (first time), then `tools/mkinstaller.sh`
+   (`target/installer/kellos-installer.img`).
+2. Write it to a stick (this erases the stick; check the device with `lsblk`):
+   `sudo dd if=target/installer/kellos-installer.img of=/dev/sdX bs=4M conv=fsync status=progress`
+3. Back up the target disk, then boot the stick in UEFI mode. It opens the "Install Kellos"
+   window: pick the disk and how much space to take. It can shrink an ext4 partition
+   for room; it adds an EFI partition and a `KELLOS-DATA` partition and leaves the rest
+   of the disk alone.
+4. Reboot and choose Kellos's EFI entry in the firmware boot menu. The other OS keeps
+   booting as before.
+
+To update an installed system later (new kernel and ramdisk, data kept), from Linux:
+`tools/build.sh --update-disk /dev/nvme0n1` (a kernel built on Kellos itself: `kellos-install-kernel`).
+Installing from Linux without the stick, recovery and uninstalling: [docs/install.md](docs/install.md).
+
 ## Building and running
 
 Needs a nightly Rust toolchain (pinned in `rust-toolchain.toml`), QEMU, OVMF
