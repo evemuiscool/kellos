@@ -424,10 +424,12 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     oi.sb.check_writable()?;
     let same_dir = Arc::ptr_eq(&oi, &ni);
     let _rl = if same_dir { None } else { Some(oi.sb.rename_lock.lock()) };
-    // Lock the directories in a fixed order (by address).
+    // If one directory is inside the other, the outer one first, as unlink and rmdir lock
+    // a parent before its child. Otherwise any order does: only renames lock two unrelated
+    // directories, one at a time under `rename_lock` (which also keeps the tree still).
     let (_g1, _g2) = if same_dir {
         (oi.lock.lock(), None)
-    } else if Arc::as_ptr(&oi) < Arc::as_ptr(&ni) {
+    } else if !is_ancestor(&ndir.dentry, &odir.dentry) {
         let a = oi.lock.lock(); (a, Some(ni.lock.lock()))
     } else {
         let b = ni.lock.lock(); (b, Some(oi.lock.lock()))
@@ -453,8 +455,12 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
         dentry::d_exchange(&od, &nd);
         return Ok(());
     }
+    let into_itself = src.is_dir() && is_ancestor(&od, &ndir.dentry);
     if let Some(dst) = &dst {
         if flags & RENAME_NOREPLACE != 0 { return Err(EEXIST); }
+        // The target holds the source, so it isn't empty (and may be `odir`, locked above).
+        if dst.is_dir() && is_ancestor(&nd, &odir.dentry) { return Err(ENOTEMPTY); }
+        if into_itself { return Err(EINVAL); }
         if Arc::ptr_eq(&src, dst) {
             // One name, spelt in another case (FAT): the case changes. Otherwise two
             // names of one file: nothing to do.
@@ -470,7 +476,7 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
             _ => {}
         }
     }
-    if src.is_dir() && is_ancestor(&od, &ndir.dentry) { return Err(EINVAL); }
+    if into_itself { return Err(EINVAL); }
     let _vg = dst.as_ref().filter(|d| d.is_dir()).map(|d| d.lock.lock());
     oi.ops.rename(&oi, &oname, &ni, &nname, flags)?;
     drop(_vg);

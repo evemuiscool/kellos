@@ -84,3 +84,8 @@ fn huge_iovec_lengths_do_not_overflow() { expect_ok(&["repro_writev"]); }
 /// this page" sum in read_cstr and panicked (syzkaller, mount(2)); now EFAULT.
 #[test_case]
 fn string_pointers_at_the_top_of_memory_fault() { expect_ok(&["repro_badstr"]); }
+
+/// rename onto a directory that contains the source locked that directory twice
+/// (syzkaller); and rename took two directory locks in the opposite order of rmdir.
+#[test_case]
+fn rename_locks_parents_first_and_once() { expect_ok(&["repro_rename"]); }
