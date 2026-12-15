@@ -836,8 +836,8 @@ pub fn read_cstr(ptr: u64, max: usize) -> Result<String, i64> {
     let mut chunk = [0u8; 256];
     loop {
         // Never past the end of a page: the string may end just before an unmapped one.
-        let page_end = (p & !0xFFF) + 0x1000;
-        let n = ((page_end - p) as usize).min(chunk.len());
+        // (Not from the page's end address: `p` is unchecked here, and the last page has none.)
+        let n = (0x1000 - (p & 0xFFF) as usize).min(chunk.len());
         copy_from_user(&mut chunk[..n], p)?;
         if let Some(i) = chunk[..n].iter().position(|&b| b == 0) {
             out.extend_from_slice(&chunk[..i]);

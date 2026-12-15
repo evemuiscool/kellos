@@ -79,3 +79,8 @@ fn huge_copies_are_killable() { expect_ok(&["repro_sendfile"]); }
 /// (syzkaller); readv/preadv share the checks.
 #[test_case]
 fn huge_iovec_lengths_do_not_overflow() { expect_ok(&["repro_writev"]); }
+
+/// A string pointer into the very last page of the address space overflowed the "end of
+/// this page" sum in read_cstr and panicked (syzkaller, mount(2)); now EFAULT.
+#[test_case]
+fn string_pointers_at_the_top_of_memory_fault() { expect_ok(&["repro_badstr"]); }
