@@ -1,5 +1,5 @@
 //! Regression tests for kernel bugs found by Trinity (~/rust-os-fuzz/trinity.sh, rows
-//! with target `trinity` in fuzz/bugs/BUGS.md). Each is a minimised C reproducer in
+//! with target `trinity` in fuzz/bugs/BUGS.md) and syzkaller. Each is a minimised C reproducer in
 //! user/c/repro_*.c that prints "<name>: ok" when the kernel behaves.
 #![no_std]
 #![no_main]
@@ -74,3 +74,8 @@ fn tiny_periodic_timers_do_not_starve_the_cpu() { expect_ok(&["repro_timerstorm"
 /// until the count was done (forever for 2^62) without yielding or checking SIGKILL.
 #[test_case]
 fn huge_copies_are_killable() { expect_ok(&["repro_sendfile"]); }
+
+/// writev/pwritev added up the user's iovec lengths unchecked and panicked on overflow
+/// (syzkaller); readv/preadv share the checks.
+#[test_case]
+fn huge_iovec_lengths_do_not_overflow() { expect_ok(&["repro_writev"]); }

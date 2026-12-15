@@ -313,12 +313,22 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> SysResult {
     write_from_user(buf, len, |k, _| f.write(k))
 }
 
+/// The (base, length) pairs of readv/writev. Like Linux: a negative length is EINVAL,
+/// and lengths are cut so that they add up to at most MAX_RW_COUNT.
 fn iovecs(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>> {
     if cnt > 1024 { return Err(EINVAL); }
-    (0..cnt).map(|i| read_user::<[u64; 2]>(iov + i * 16).map(|[b, l]| (b, l))).collect()
+    let mut left = MAX_RW_COUNT;
+    (0..cnt).map(|i| {
+        let [base, len] = read_user::<[u64; 2]>(iov + i * 16)?;
+        if (len as i64) < 0 { return Err(EINVAL); }
+        let len = len.min(left);
+        left -= len;
+        Ok((base, len))
+    }).collect()
 }
 
 fn sys_readv(fd: u64, iov: u64, cnt: u64, off: Option<u64>) -> SysResult {
+    if off.is_some_and(|o| (o as i64) < 0) { return Err(EINVAL); }
     let f = get_file(fd)?;
     let mut total = 0u64;
     for (base, len) in iovecs(iov, cnt)? {
@@ -333,6 +343,7 @@ fn sys_readv(fd: u64, iov: u64, cnt: u64, off: Option<u64>) -> SysResult {
 }
 
 fn sys_writev(fd: u64, iov: u64, cnt: u64, off: Option<u64>) -> SysResult {
+    if off.is_some_and(|o| (o as i64) < 0) { return Err(EINVAL); }
     let f = get_file(fd)?;
     let v = iovecs(iov, cnt)?;
     // One write for the whole vector when it is small (atomic for pipes and O_APPEND).
