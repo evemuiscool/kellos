@@ -31,7 +31,7 @@
 //! shrinking it); `FatFs::alloc` (free cluster count and search hint); buffer-cache
 //! page locks. `FatNode::st` and `FatFs::inos` are spinlocks held only to copy fields.
 use crate::block::BlockDevice;
-use crate::sync::{Mutex, SpinLockNoIrq};
+use crate::sync::{Mutex, MutexGuard, SpinLockNoIrq};
 use crate::syscall::errno::*;
 use crate::vfs::bdev::{self, Bdev};
 use crate::vfs::dentry::fold;
@@ -866,6 +866,39 @@ struct FatOps { node: Arc<FatNode> }
 /// Page cache of a regular file.
 struct FatAops { node: Arc<FatNode> }
 
+impl FatAops {
+    /// Write back dirty sectors, with the file's I/O lock held (`writepages`).
+    fn write_with(&self, mut ch: MutexGuard<'_, Chain>, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
+        let node = &self.node;
+        let fs = &node.fs;
+        fs.ro_check()?;
+        let cs = fs.cs();
+        fs.load_chain(&mut ch)?;
+        let mut run: Option<(u64, Vec<u8>)> = None;
+        let mut res = Ok(());
+        let mut flush = |run: &mut Option<(u64, Vec<u8>)>| {
+            if let Some((lba, data)) = run.take() {
+                if fs.bdev.dev.write(lba, &data).is_err() { res = Err(EIO); }
+            }
+        };
+        for (p, (buf, &mask)) in bufs.iter().zip(masks).enumerate() {
+            for s in 0..8usize {
+                if mask & (1 << s) == 0 { flush(&mut run); continue; }
+                let f = (start + p as u64) * PAGE as u64 + s as u64 * 512;
+                let Some((phys, _)) = ch.lookup((f / cs) as u32) else { flush(&mut run); continue };
+                let lba = (fs.g.cpos(phys) + f % cs) / 512;
+                let bytes = &buf[s * 512..(s + 1) * 512];
+                match &mut run {
+                    Some((l, d)) if *l + (d.len() / 512) as u64 == lba && d.len() < 256 * 1024 => d.extend_from_slice(bytes),
+                    _ => { flush(&mut run); run = Some((lba, bytes.to_vec())); }
+                }
+            }
+        }
+        flush(&mut run);
+        res
+    }
+}
+
 impl AddressSpaceOps for FatAops {
     fn readpages(&self, start: u64, bufs: &mut [&mut [u8]]) -> Result<()> {
         let node = &self.node;
@@ -912,34 +945,11 @@ impl AddressSpaceOps for FatAops {
     }
 
     fn writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
-        let node = &self.node;
-        let fs = &node.fs;
-        fs.ro_check()?;
-        let cs = fs.cs();
-        let mut ch = node.io.lock();
-        fs.load_chain(&mut ch)?;
-        let mut run: Option<(u64, Vec<u8>)> = None;
-        let mut res = Ok(());
-        let mut flush = |run: &mut Option<(u64, Vec<u8>)>| {
-            if let Some((lba, data)) = run.take() {
-                if fs.bdev.dev.write(lba, &data).is_err() { res = Err(EIO); }
-            }
-        };
-        for (p, (buf, &mask)) in bufs.iter().zip(masks).enumerate() {
-            for s in 0..8usize {
-                if mask & (1 << s) == 0 { flush(&mut run); continue; }
-                let f = (start + p as u64) * PAGE as u64 + s as u64 * 512;
-                let Some((phys, _)) = ch.lookup((f / cs) as u32) else { flush(&mut run); continue };
-                let lba = (fs.g.cpos(phys) + f % cs) / 512;
-                let bytes = &buf[s * 512..(s + 1) * 512];
-                match &mut run {
-                    Some((l, d)) if *l + (d.len() / 512) as u64 == lba && d.len() < 256 * 1024 => d.extend_from_slice(bytes),
-                    _ => { flush(&mut run); run = Some((lba, bytes.to_vec())); }
-                }
-            }
-        }
-        flush(&mut run);
-        res
+        self.write_with(self.node.io.lock(), start, bufs, masks)
+    }
+
+    fn try_writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
+        self.write_with(self.node.io.try_lock().ok_or(EAGAIN)?, start, bufs, masks)
     }
 
     fn prepare_write(&self, pos: u64, len: u64) -> Result<u8> {

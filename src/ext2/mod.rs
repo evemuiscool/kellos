@@ -47,7 +47,7 @@
 //! descriptors); buffer-cache page locks (short, inside `Bdev::modify`). Node `raw`
 //! spinlocks are held only to copy fields in or out.
 use crate::block::{BlockDevice, DiskKind};
-use crate::sync::{Mutex, SpinLockNoIrq};
+use crate::sync::{Mutex, MutexGuard, SpinLockNoIrq};
 use crate::syscall::errno::*;
 use crate::vfs::bdev::{self, Bdev};
 use crate::vfs::file::{DirFile, RegularFile};
@@ -834,6 +834,46 @@ struct E2Ops { node: Arc<E2Node> }
 /// Page cache of a regular file.
 struct E2Aops { node: Arc<E2Node> }
 
+impl E2Aops {
+    /// Write back dirty sectors, with the file's I/O lock held (`writepages`).
+    fn write_with(&self, _io: MutexGuard<'_, ()>, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
+        let node = &self.node;
+        let fs = &node.fs;
+        if fs.ro.load(Ordering::Relaxed) { return Err(EROFS); }
+        let bs = fs.bs();
+        let bpp = PAGE / bs;
+        let spb = bs / 512;
+        // Dirty sectors, as (disk sector, page, byte offset), merged into runs.
+        let mut run: Option<(u64, Vec<u8>)> = None;
+        let mut res = Ok(());
+        let mut flush = |run: &mut Option<(u64, Vec<u8>)>| {
+            if let Some((lba, data)) = run.take() {
+                if fs.bdev.dev.write(lba, &data).is_err() { res = Err(EIO); }
+            }
+        };
+        for (p, (buf, &mask)) in bufs.iter().zip(masks).enumerate() {
+            for k in 0..bpp {
+                let secs = (mask >> (k * spb)) & (((1u16 << spb) - 1) as u8);
+                if secs == 0 { flush(&mut run); continue; }
+                let phys = fs.bmap(node, (start + p as u64) * bpp as u64 + k as u64, None)?.0;
+                if phys == 0 { flush(&mut run); continue; } // a hole (zeroed by truncate)
+                for s in 0..spb {
+                    if secs & (1 << s) == 0 { flush(&mut run); continue; }
+                    let lba = phys as u64 * spb as u64 + s as u64;
+                    let off = k * bs + s * 512;
+                    let bytes = &buf[off..off + 512];
+                    match &mut run {
+                        Some((l, d)) if *l + (d.len() / 512) as u64 == lba && d.len() < 256 * 1024 => d.extend_from_slice(bytes),
+                        _ => { flush(&mut run); run = Some((lba, bytes.to_vec())); }
+                    }
+                }
+            }
+        }
+        flush(&mut run);
+        res
+    }
+}
+
 impl AddressSpaceOps for E2Aops {
     fn readpages(&self, start: u64, bufs: &mut [&mut [u8]]) -> Result<()> {
         let node = &self.node;
@@ -894,41 +934,11 @@ impl AddressSpaceOps for E2Aops {
     }
 
     fn writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
-        let node = &self.node;
-        let fs = &node.fs;
-        if fs.ro.load(Ordering::Relaxed) { return Err(EROFS); }
-        let bs = fs.bs();
-        let bpp = PAGE / bs;
-        let spb = bs / 512;
-        let _io = node.io.lock();
-        // Dirty sectors, as (disk sector, page, byte offset), merged into runs.
-        let mut run: Option<(u64, Vec<u8>)> = None;
-        let mut res = Ok(());
-        let mut flush = |run: &mut Option<(u64, Vec<u8>)>| {
-            if let Some((lba, data)) = run.take() {
-                if fs.bdev.dev.write(lba, &data).is_err() { res = Err(EIO); }
-            }
-        };
-        for (p, (buf, &mask)) in bufs.iter().zip(masks).enumerate() {
-            for k in 0..bpp {
-                let secs = (mask >> (k * spb)) & (((1u16 << spb) - 1) as u8);
-                if secs == 0 { flush(&mut run); continue; }
-                let phys = fs.bmap(node, (start + p as u64) * bpp as u64 + k as u64, None)?.0;
-                if phys == 0 { flush(&mut run); continue; } // a hole (zeroed by truncate)
-                for s in 0..spb {
-                    if secs & (1 << s) == 0 { flush(&mut run); continue; }
-                    let lba = phys as u64 * spb as u64 + s as u64;
-                    let off = k * bs + s * 512;
-                    let bytes = &buf[off..off + 512];
-                    match &mut run {
-                        Some((l, d)) if *l + (d.len() / 512) as u64 == lba && d.len() < 256 * 1024 => d.extend_from_slice(bytes),
-                        _ => { flush(&mut run); run = Some((lba, bytes.to_vec())); }
-                    }
-                }
-            }
-        }
-        flush(&mut run);
-        res
+        self.write_with(self.node.io.lock(), start, bufs, masks)
+    }
+
+    fn try_writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> {
+        self.write_with(self.node.io.try_lock().ok_or(EAGAIN)?, start, bufs, masks)
     }
 
     fn prepare_write(&self, pos: u64, len: u64) -> Result<u8> {

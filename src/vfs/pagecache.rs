@@ -52,6 +52,12 @@ pub trait AddressSpaceOps: Send + Sync {
     /// Write the dirty sectors (`masks[i]`, bit k = bytes 512k..512(k+1)) of pages
     /// `start + i` back to storage.
     fn writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> { Ok(()) }
+    /// `writepages` for reclaim, which runs wherever a frame is needed: the caller may be
+    /// inside `readpages` or `prepare_write` of this very file, or of another one that
+    /// the holder of this file's lock is waiting for. So a filesystem whose `writepages`
+    /// takes a lock that it also allocates under must only try it here: EAGAIN if it is
+    /// taken (the pages stay dirty).
+    fn try_writepages(&self, start: u64, bufs: &[&[u8]], masks: &[u8]) -> Result<()> { self.writepages(start, bufs, masks) }
     /// About to write bytes [pos, pos+len) (within one page, which is locked and valid):
     /// allocate storage for them. Returns the sectors of that page whose storage was
     /// just allocated: they are written back whole (the page holds zeros or data
@@ -365,12 +371,12 @@ impl AddressSpace {
                 let m = p.page().take_dirty();
                 if m == 0 || p.page().mapping.load(Ordering::Acquire) != self.id() { p.page().unlock(); continue; }
                 if pages.last().is_some_and(|l| l.index() + 1 != i) {
-                    res = res.and(self.write_run(&mut pages, &mut masks));
+                    res = res.and(self.write_run(&mut pages, &mut masks, false));
                 }
                 pages.push(p);
                 masks.push(m);
             }
-            res = res.and(self.write_run(&mut pages, &mut masks));
+            res = res.and(self.write_run(&mut pages, &mut masks, false));
         }
         if self.dirty.lock().is_empty() {
             self.registered.store(false, Ordering::Release);
@@ -389,7 +395,8 @@ impl AddressSpace {
     /// Write back the dirty pages that can be had without waiting: one someone holds
     /// locked is left for later. For reclaim, which may run inside a journal handle (an
     /// allocation): waiting there on a page lock held by a writer that waits for the
-    /// journal would deadlock.
+    /// journal would deadlock. The same goes for the filesystem's own lock of the file:
+    /// EAGAIN if that is taken (`try_writepages`).
     pub fn writeback_unlocked(&self) -> Result<()> { self.writeback_busy(false) }
 
     fn writeback_busy(&self, write_locked: bool) -> Result<()> {
@@ -401,6 +408,7 @@ impl AddressSpace {
         let mut pages: Vec<PageRef> = Vec::new();
         let mut masks: Vec<u8> = Vec::new();
         for i in idx {
+            if res == Err(EAGAIN) { break; } // the file is busy: so it would be for the rest
             let Some(p) = self.find_get_page(i) else { continue };
             if !p.page().trylock() {
                 if write_locked && p.page().test(PG_DIRTY) && p.page().test(PG_UPTODATE) && p.page().mapping.load(Ordering::Acquire) == self.id() {
@@ -412,18 +420,20 @@ impl AddressSpace {
             let m = p.page().take_dirty();
             if m == 0 || p.page().mapping.load(Ordering::Acquire) != self.id() { p.page().unlock(); continue; }
             if pages.last().is_some_and(|l| l.index() + 1 != i) || pages.len() >= 64 {
-                res = res.and(self.write_run(&mut pages, &mut masks));
+                res = res.and(self.write_run(&mut pages, &mut masks, !write_locked));
             }
             pages.push(p);
             masks.push(m);
         }
-        res.and(self.write_run(&mut pages, &mut masks))
+        res.and(self.write_run(&mut pages, &mut masks, !write_locked))
     }
 
-    fn write_run(&self, pages: &mut Vec<PageRef>, masks: &mut Vec<u8>) -> Result<()> {
+    /// Write consecutive locked pages and unlock them. `try_only`: for reclaim.
+    fn write_run(&self, pages: &mut Vec<PageRef>, masks: &mut Vec<u8>, try_only: bool) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         let bufs: Vec<&[u8]> = pages.iter().map(|p| &*p.bytes()).collect();
-        let r = self.ops.writepages(pages[0].index(), &bufs, masks);
+        let start = pages[0].index();
+        let r = if try_only { self.ops.try_writepages(start, &bufs, masks) } else { self.ops.writepages(start, &bufs, masks) };
         for (p, &m) in pages.iter().zip(masks.iter()) {
             if r.is_err() {
                 // Keep the data: dirty again, retried by the next writeback.
@@ -434,7 +444,7 @@ impl AddressSpace {
         }
         pages.clear();
         masks.clear();
-        if r.is_err() { WRITEBACK_ERRORS.fetch_add(1, Ordering::Relaxed); }
+        if r.is_err_and(|e| !(try_only && e == EAGAIN)) { WRITEBACK_ERRORS.fetch_add(1, Ordering::Relaxed); }
         r
     }
 
@@ -708,11 +718,12 @@ fn writeback_some(n: usize) {
     let mut done = 0;
     for m in dirty_mappings(|_| true) {
         if done >= n { break; }
-        done += m.ndirty();
+        let before = m.ndirty();
         // Not `writeback`: reclaim may run inside a page fault, under that address
         // space's VMA lock, which harvesting would take. Nor waiting on page locks (see
         // `writeback_unlocked`).
         let _ = m.writeback_unlocked();
+        done += before.saturating_sub(m.ndirty()); // what was busy is still dirty
     }
 }
 
