@@ -409,12 +409,7 @@ extern "x86-interrupt" fn page_fault_handler(mut frame: InterruptStackFrame, cod
         unsafe { frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fix)) };
         return;
     }
-    serial_println!("EXCEPTION: PAGE FAULT at {:#x} accessing {:#x} ({:?})", frame.instruction_pointer.as_u64(), addr, code);
-    println!("EXCEPTION: PAGE FAULT");
-    println!("Accessed address: {:?}", Cr2::read());
-    println!("Error code: {:?}", code);
-    println!("{:#?}", frame);
-    hlt_loop();
+    panic!("EXCEPTION: PAGE FAULT accessing {:#x} ({:?})\n{:#?}", addr, code, frame);
 }
 
 #[export_name = "jiffies"] // C: `extern volatile unsigned long jiffies` (HZ 100)
