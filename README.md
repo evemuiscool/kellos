@@ -222,7 +222,7 @@ tools/build-kellos-gcc.sh DIR   # native GCC + binutils for Kellos (in the toolc
 tools/install-selfhost.sh img   # disk for building Kellos on Kellos (cargo test --test selfhost)
 tools/install-rust.sh [img] # host's rustup toolchain + gcc/ld on disk.img instead (~650 MB)
 tools/install-firefox.sh [img]   # host Firefox ESR + GTK files on disk.img (rebuilds it, ~1.1 GB)
-tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware into target/nvidia/
+tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware (prebuilt, in third_party/nvidia) into target/nvidia/
 tools/build.sh              # all of the above that the boot image needs, then the image (--help)
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary

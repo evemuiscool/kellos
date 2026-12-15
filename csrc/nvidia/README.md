@@ -9,14 +9,19 @@ and NVIDIA's kernel-interface headers (`kernel-open/common/inc`).
 ## Building
 
 ```
-tools/build-nvidia.sh            # pinned 610.43.02: clone, build nv-kernel.o, copy GSP firmware
+tools/build-nvidia.sh            # pinned 610.43.02: copy the prebuilt files from third_party/nvidia
 KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o cargo run      # or cargo test --test nvidia
 ```
 
 The version is pinned: `nv-kernel.o`, `gsp_tu10x.bin` and NVIDIA's user-space GL/Vulkan
 libraries must all be the same release. 610.43.02 is what the development host runs, so
-its `/lib/firmware/nvidia/610.43.02` already has the firmware. The script falls back to
-extracting it from NVIDIA's `.run` package.
+its `/lib/firmware/nvidia/610.43.02` already has the firmware.
+
+The built objects, the firmware and the NVIDIA headers and sources we compile against are
+in the repository (`third_party/nvidia`, see its README for licences), so nothing has to
+be downloaded and this works on Kellos itself. `tools/build-nvidia.sh --from-source` clones
+and builds NVIDIA's repository instead (firmware from the host, or extracted from NVIDIA's
+`.run` package); `--update-prebuilt` also refreshes `third_party/nvidia`.
 
 Without `KELLOS_NVIDIA` none of this is compiled, and the kernel is unchanged.
 

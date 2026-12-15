@@ -1,7 +1,7 @@
 /* Talks to NVIDIA's resource manager through /dev/nvidiactl the way NVIDIA's own
  * user-space libraries start: check the driver version, list GPUs, allocate an RM
  * client, ask it for the driver's build version, free it. Built against NVIDIA's
- * ioctl headers (third_party/nvidia-open, from tools/build-nvidia.sh); without them it
+ * ioctl headers (third_party/nvidia); without them it
  * only says so. Prints the version and exits 0 when everything matched.
  *
  *   nvctl            run the checks

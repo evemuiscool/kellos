@@ -22,7 +22,7 @@ static NV_STATUS rk_logged_dup_memory(nvidia_stack_t *, nvgpuDeviceHandle_t, NvH
 static NV_STATUS rk_logged_get_external_alloc_ptes(nvidia_stack_t *, nvgpuAddressSpaceHandle_t, NvHandle, NvU64, NvU64, nvgpuExternalMappingInfo_t);
 #define rm_gpu_ops_dup_memory rk_logged_dup_memory
 #define rm_gpu_ops_get_external_alloc_ptes rk_logged_get_external_alloc_ptes
-#include "../../third_party/nvidia-open/kernel-open/nvidia/nv_uvm_interface.c"
+#include "nv_uvm_interface.c" /* build.rs: -iquote .../kernel-open/nvidia */
 #undef rm_gpu_ops_dup_memory
 #undef rm_gpu_ops_get_external_alloc_ptes
 

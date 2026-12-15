@@ -1,5 +1,5 @@
 /* Shared by the kellos NVIDIA glue (the .c files in csrc/nvidia): our kernel C API and NVIDIA's
- * kernel-interface headers (third_party/nvidia-open/kernel-open/common/inc). */
+ * kernel-interface headers (third_party/nvidia/kernel-open/common/inc). */
 #ifndef KELLOS_NV_GLUE_H
 #define KELLOS_NV_GLUE_H
 

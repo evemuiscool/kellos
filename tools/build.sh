@@ -109,8 +109,6 @@ if $nvidia; then
   step "3/5 NVIDIA driver (tools/build-nvidia.sh)"
   if [ ! -f target/nvidia/nv-kernel.o ] || [ ! -f target/nvidia/gsp_tu10x.bin ]; then bash tools/build-nvidia.sh; else echo "target/nvidia: built"; fi
   export KELLOS_NVIDIA="$ROOT/target/nvidia/nv-kernel.o"
-  # The kernel's NVIDIA glue includes NVIDIA's headers (build.rs).
-  [ -d third_party/nvidia-open/kernel-open ] || die "third_party/nvidia-open is missing after tools/build-nvidia.sh"
 else
   step "3/5 NVIDIA driver: not linked (--nvidia to add it)"
   unset KELLOS_NVIDIA

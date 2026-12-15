@@ -294,9 +294,13 @@ fn build_nvidia_glue(root: &std::path::Path, flags: &[String], out: &std::path::
     assert!(nv.exists(), "KELLOS_NVIDIA: {} does not exist (run tools/build-nvidia.sh)", nv.display());
     println!("cargo:rerun-if-changed={}", nv.display());
     let glue = root.join("csrc/nvidia");
-    let kopen = root.join("third_party/nvidia-open/kernel-open");
-    assert!(kopen.exists(), "{} missing (run tools/build-nvidia.sh)", kopen.display());
+    // NVIDIA's headers: the copy in the tree, or the clone nv-kernel.o was built from when
+    // that is another version (tools/build-nvidia.sh --from-source).
     let version = fs::read_to_string(nv.with_file_name("VERSION")).unwrap_or_default();
+    let tree = root.join("third_party/nvidia");
+    let same = fs::read_to_string(tree.join("VERSION")).is_ok_and(|v| v.trim() == version.trim());
+    let kopen = if same { tree } else { root.join("third_party/nvidia-open") }.join("kernel-open");
+    assert!(kopen.exists(), "{} missing (run tools/build-nvidia.sh)", kopen.display());
     let mut flags = flags.to_vec();
     flags.push(format!("-I{}", glue.join("include").display()));
     flags.push(format!("-I{}", kopen.join("common/inc").display()));

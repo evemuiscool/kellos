@@ -3,7 +3,7 @@
  * query its displays (disps), their connectors, and each display device (dpy) on
  * them: connected or not, the monitor's name from its EDID, and the modes it can run.
  * Nothing is changed on screen. Built against NVIDIA's NVKMS headers
- * (third_party/nvidia-open, from tools/build-nvidia.sh); without them it only says so.
+ * (third_party/nvidia); without them it only says so.
  *
  *   nvkms VERSION   VERSION is the driver version NVKMS must match
  *

@@ -11,8 +11,8 @@ CFLAGS=(-static -nostdlib -fno-pie -no-pie -ffreestanding -fno-builtin
         -fno-tree-loop-distribute-patterns -fno-stack-protector -fcf-protection=none
         -fno-asynchronous-unwind-tables -O2 -Wall -Wextra -Wno-unused-parameter
         -Wl,-Ttext-segment=$BASE -Wl,--build-id=none -Wl,-z,noexecstack)
-# NVIDIA's ioctl headers, for nvctl (present after tools/build-nvidia.sh).
-NV=../third_party/nvidia-open
+# NVIDIA's ioctl headers, for nvctl.
+NV=../third_party/nvidia
 NVINC=(-I$NV/kernel-open/common/inc -I$NV/src/nvidia/arch/nvalloc/unix/include -I$NV/src/common/sdk/nvidia/inc)
 # ... and NVKMS's, for nvkms.
 NVKMSINC=(-I$NV/src/nvidia-modeset/interface -I$NV/kernel-open/nvidia-modeset -I$NV/src/common/unix/common/inc

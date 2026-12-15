@@ -3,6 +3,7 @@ screen.png
 disk.img
 third_party/*
 !third_party/bootloader/
+!third_party/nvidia/
 user/bin/
 user/rust-hello/target/
 user/prebuilt/
