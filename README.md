@@ -155,6 +155,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Claude Code (docs/claude-code.md) in QEMU ✅, logged in ❌ (untested), on bare metal ❌ (untested)
 - git, incl. HTTPS clone (Debian's, docs/software.md) in QEMU ✅, on bare metal ❌ (untested)
 - BusyBox 1.37 ✅
+- SSH client and server, `scp` (Dropbear 2026.95, key login only, see [docs/ssh.md](docs/ssh.md)) ✅
 - CPython 3.13 ✅
 - Python `sqlite3`, `curses`, `zlib`, `threading` ✅
 - Python `ctypes`, `ssl` ❌
@@ -213,6 +214,7 @@ The steps one by one:
 tools/build-busybox.sh      # BusyBox (static musl), embedded in the kernel
 tools/build-bash.sh         # GNU bash, embedded in the kernel
 tools/build-python.sh       # CPython + zlib, ncurses, SQLite
+tools/build-dropbear.sh     # Dropbear (SSH), embedded in the kernel; also builds on Kellos
 tools/build-dynamic.sh      # musl + Kellos libc.so (dynamic linkers) + test libraries/programs, embedded
 tools/install-glibc.sh [img] [/usr/bin/prog...]   # host glibc (+ those programs) on disk.img
 tools/install-python.sh     # put Python on disk.img
@@ -288,7 +290,7 @@ Kellos replay it instead), `fat` (FAT12/16/32 partitions from
 mtools comes from `tools/get-mtools.sh` if it is not installed), `usbstick*` (a USB
 stick with a log partition; the runner reads it back with `tools/usblog.py`).
 
-`cargo run` forwards host `localhost:8080` to guest port 80 and `localhost:2323` to guest port 23.
+`cargo run` forwards host `localhost:8080` to guest port 80, `localhost:2323` to guest port 23 and `localhost:2222` to guest port 22.
 
 ## License
 

@@ -8,7 +8,7 @@
 #                       time) and put its firmware and Vulkan in the ramdisk (the
 #                       default when kellos.env sets KELLOS_NVIDIA)
 #   --no-gui            boot image without the GUI (kellos-gui)
-#   --deps              rebuild BusyBox, bash, musl and the Kellos libc even when built
+#   --deps              rebuild BusyBox, bash, Dropbear, musl and the Kellos libc even when built
 #   --check             only check the host has what the build needs
 #   --update-disk DEV   then install it: sudo tools/install-disk.sh DEV --update
 #   --flash DEV         then write it to a USB stick: sudo tools/flashusb.sh DEV
@@ -19,6 +19,7 @@
 #   2. tools/build-busybox.sh        BusyBox  } user/prebuilt, embedded in the kernel;
 #      tools/build-python.sh         CPython + ncurses } sources downloaded into
 #      tools/build-bash.sh           bash     } third_party/
+#      tools/build-dropbear.sh       SSH (Dropbear)
 #      tools/build-disktools.sh      e2fsprogs, dosfstools, sfdisk (/usr/sbin)
 #      tools/build-dynamic.sh        musl + Kellos libc dynamic linkers
 #   3. tools/build-nvidia.sh         with --nvidia: target/nvidia/nv-kernel.o
@@ -94,6 +95,7 @@ else
   echo "python: built"
 fi
 if $deps || [ ! -x "$pb/bash" ]; then bash tools/build-bash.sh; else echo "bash: built"; fi
+if $deps || [ ! -x "$pb/dropbearmulti" ] || [ tools/build-dropbear.sh -nt "$pb/dropbearmulti" ]; then bash tools/build-dropbear.sh; else echo "dropbear: built"; fi
 if $deps || [ ! -x "$pb/disktools/usr/sbin/resize2fs" ] || [ ! -x "$pb/disktools/usr/sbin/sfdisk" ] || [ ! -x "$pb/disktools/usr/sbin/kellos-blk" ] || [ tools/disktools/kellos-blk.c -nt "$pb/disktools/usr/sbin/kellos-blk" ]; then
   bash tools/build-disktools.sh >/dev/null
 fi

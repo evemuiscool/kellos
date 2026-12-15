@@ -1,0 +1,51 @@
+#!/bin/sh
+# kellos-sshd: the SSH server (Dropbear), see docs/ssh.md.
+#
+#   kellos-sshd start     start it, if /root/.ssh/authorized_keys has a key in it
+#                         (the kernel runs this at boot)
+#   kellos-sshd stop      stop it; sessions already open stay
+#   kellos-sshd restart   after changing /etc/dropbear/options
+#   kellos-sshd status    is it running, and with which keys
+#
+# Logging in is by key only. No keys, no server: that is how it is switched off.
+# /etc/dropbear holds the host keys (made at the first connection) and, if you write
+# it, `options`: more dropbear options, e.g. "-p 2222" or "-p 192.168.1.22:22".
+KEYS=/root/.ssh/authorized_keys
+DIR=/etc/dropbear
+PID=/run/dropbear.pid
+LOG=/var/log/sshd.log
+
+die() { echo "kellos-sshd: $*" >&2; exit 1; }
+have_keys() { grep -qE '(^|[[:space:]])(ssh-|ecdsa-|sk-)' "$KEYS" 2>/dev/null; }
+running() {
+  [ -r "$PID" ] && p=$(cat "$PID") && [ -n "$p" ] && kill -0 "$p" 2>/dev/null &&
+    tr '\0' ' ' < "/proc/$p/cmdline" | grep -q dropbear
+}
+
+start() {
+  running && { echo "kellos-sshd: already running (pid $p)"; return 0; }
+  have_keys || { echo "kellos-sshd: not started: no keys in $KEYS"; return 0; }
+  command -v dropbear >/dev/null || die "dropbear isn't in this Kellos (tools/build-dropbear.sh)"
+  mkdir -p "$DIR" && chmod 700 "$DIR" || die "can't make $DIR"
+  [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1000000 ] && mv "$LOG" "$LOG.1"
+  # -R: make missing host keys; -E: log to stderr (there is no syslog).
+  # shellcheck disable=SC2046
+  dropbear -R -E -P "$PID" $(cat "$DIR/options" 2>/dev/null) >>"$LOG" 2>&1 </dev/null || die "dropbear failed: see $LOG"
+  echo "kellos-sshd: started (log: $LOG)"
+}
+stop() {
+  running || { echo "kellos-sshd: not running"; return 0; }
+  kill "$p" && rm -f "$PID" && echo "kellos-sshd: stopped"
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; sleep 1; start ;;
+  status)
+    if running; then echo "running (pid $p)"; else echo "not running"; fi
+    if have_keys; then echo "keys that may log in:"; awk '/ssh-|ecdsa-|sk-/ && !/^#/ { print "  " $NF }' "$KEYS"
+    else echo "no keys in $KEYS"; fi ;;
+  -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "start, stop, restart or status (--help)" ;;
+esac

@@ -44,8 +44,9 @@ What it makes:
   glibc's own libraries (libc, libm, libresolv, ...) are not in it: they're in the
   ramdisk, found in `ld.so`'s default directories, and always match its version.
 
-Remotes: HTTPS works (`git clone https://...`). SSH remotes need `ssh`, which Kellos
-doesn't have yet. Set your name and email on Kellos as anywhere
+Remotes: HTTPS works (`git clone https://...`). SSH remotes use
+Kellos's `ssh` ([ssh.md](ssh.md)), with the key in `~/.ssh/id_dropbear`; its warning about
+`SendEnv=GIT_PROTOCOL` is harmless. Set your name and email on Kellos as anywhere
 (`git config --global user.name ...`); `~/.gitconfig` is on the data partition.
 
 `tests/git.rs` checks it in QEMU: commits, a branch and a merge, status and diff, a

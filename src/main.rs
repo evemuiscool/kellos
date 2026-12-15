@@ -83,12 +83,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if net_up { kellos::net::start_background(); }
     kellos::drivers::usb::start_background();
     kellos::splash::done(); // the login shell starts the GUI
-    init_supervisor() // pid 0 from here on
+    init_supervisor(net_up && !installer) // pid 0 from here on
 }
 
 /// Pid 0's job: start the login shell and restart it if it exits; reap orphans. Sleeps
 /// on its child-event queue (woken when a child exits), with 1 s as a safety net.
-fn init_supervisor() -> ! {
+/// `sshd`: start the SSH server too, once (user/scripts/kellos-sshd: it only listens if
+/// root has authorized keys).
+fn init_supervisor(mut sshd: bool) -> ! {
     loop {
         // A login shell (argv[0] "-name" makes it read /etc/profile): GNU bash if it was
         // built into the image, else BusyBox ash.
@@ -101,6 +103,11 @@ fn init_supervisor() -> ! {
             }
         };
         process::INIT_PID.store(pid, Ordering::Relaxed);
+        if core::mem::take(&mut sshd) && kellos::programs::find("dropbearmulti").is_some() {
+            if let Err(e) = process::spawn("/bin/sh", &["sh", "-c", "exec kellos-sshd start >/dev/null 2>>/var/log/sshd.log </dev/null"]) {
+                println!("init: cannot start kellos-sshd (errno {})", e);
+            }
+        }
         loop {
             process::wait_any_child_event(1000);
             process::reap_orphans(pid);

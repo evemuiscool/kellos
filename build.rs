@@ -104,6 +104,16 @@ fn main() {
     if bash.exists() {
         out += &format!("    (\"bash\", include_bytes!({:?})),\n", bash.display().to_string());
     }
+    // Dropbear (tools/build-dropbear.sh): SSH client, server and tools in one binary, which
+    // looks at the name it is run by (the links are added to ROOT_SYMLINKS below).
+    let dropbear = user.join("prebuilt/dropbearmulti");
+    let dropbear_license = user.join("prebuilt/dropbear.LICENSE");
+    println!("cargo:rerun-if-changed={}", dropbear.display());
+    println!("cargo:rerun-if-changed={}", dropbear_license.display());
+    let have_dropbear = dropbear.exists() && dropbear_license.exists();
+    if have_dropbear {
+        out += &format!("    (\"dropbearmulti\", include_bytes!({:?})),\n", dropbear.display().to_string());
+    }
     // Shell scripts (user/scripts, tracked in git): Kellos's own commands written in sh.
     let scripts = user.join("scripts");
     println!("cargo:rerun-if-changed={}", scripts.display());
@@ -136,6 +146,12 @@ fn main() {
                 Ok(t) => links.push((rel, t.display().to_string())),
                 Err(_) => files.push((p, rel)),
             }
+        }
+    }
+    if have_dropbear {
+        files.push((dropbear_license, "usr/lib/dropbear/LICENSE".to_string()));
+        for n in ["dropbear", "ssh", "dbclient", "scp", "ssh-keygen", "dropbearkey", "dropbearconvert"] {
+            links.push((format!("bin/{}", n), "dropbearmulti".to_string()));
         }
     }
     files.sort();

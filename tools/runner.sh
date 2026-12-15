@@ -379,11 +379,12 @@ if $test_mode; then
   esac
 else
   # Host localhost:8080 -> guest :80 (try `httpd -f -p 80 -h /etc &`, then curl
-  # localhost:8080/motd), localhost:2323 -> guest :23 (telnetd / nc -l -p 23).
+  # localhost:8080/motd), localhost:2323 -> guest :23 (telnetd / nc -l -p 23),
+  # localhost:2222 -> guest :22 (ssh; docs/ssh.md).
   disk="${KELLOS_DISK:-$ROOT/disk.img}"
   snap=""; [ "${KELLOS_SNAPSHOT:-0}" = 1 ] && snap=",snapshot=on"
   [ "$disk" != none ] && q+=(-drive "file=$disk,format=raw,if=ide,index=1$snap")
-  fwd="hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23"
+  fwd="hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:2222-:22"
   case "${KELLOS_NIC:-e1000}" in
     e1000) q+=(-netdev "user,id=net0,$fwd" -device e1000,netdev=net0) ;;
     igb)   q+=(-netdev "user,id=net0,$fwd" -device igb,netdev=net0) ;;
