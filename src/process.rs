@@ -283,6 +283,9 @@ pub struct Process {
     /// Seccomp mode and filters: inherited by clone, kept by execve, never taken away.
     /// Changed under SCHED only (other threads may do it, see `seccomp`).
     pub seccomp: crate::seccomp::Seccomp,
+    /// Coverage tracing into an open kcov descriptor (per thread, not inherited).
+    #[cfg(kellos_kcov)]
+    pub kcov: Option<Arc<crate::kcov::Trace>>,
     /// prctl(PR_SET_NO_NEW_PRIVS): inherited, never cleared.
     pub no_new_privs: bool,
     /// User and group ids (identity only, see `cred`).
@@ -310,6 +313,8 @@ impl Process {
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
             caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false,
             cred: crate::cred::Cred::ROOT,
+            #[cfg(kellos_kcov)]
+            kcov: None,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
@@ -722,6 +727,8 @@ pub fn schedule() {
             cpu.current.store(next, Ordering::Relaxed);
             cpu.abi.store(n.abi as u8, Ordering::Relaxed);
             cpu.seccomp.store(n.seccomp.mode != 0, Ordering::Relaxed);
+            #[cfg(kellos_kcov)]
+            crate::kcov::switch_to(n.kcov.as_deref());
             Some((save, load))
         }
     };
@@ -1017,6 +1024,8 @@ pub fn exit_current(wstatus: i32) -> ! {
 /// exit(): end the current thread. The process ends with its last thread: the leader
 /// stays as a zombie until then, other threads are freed at once.
 pub fn exit_thread(wstatus: i32) -> ! {
+    #[cfg(kellos_kcov)]
+    crate::kcov::stop_current();
     let (tid, clear_tid, robust, vfork) =
         with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list), p.vfork_done.take()));
     if let Some(v) = vfork { v.complete(); }

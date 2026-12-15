@@ -265,6 +265,12 @@ fn build_kernel_c(root: &std::path::Path) {
     flags.push(format!("-I{}", csrc.join("include").display()));
     if let Ok(extra) = env::var("KELLOS_KC_CFLAGS") { flags.extend(extra.split_whitespace().map(String::from)); }
 
+    // A coverage build for fuzzing (tools/build-kcov.sh passes --cfg kellos_kcov).
+    println!("cargo::rustc-check-cfg=cfg(kellos_kcov)");
+    if env::var_os("CARGO_CFG_KELLOS_KCOV").is_some() {
+        flags.extend(["-DKELLOS_KCOV", "-fsanitize-coverage=trace-pc,trace-cmp"].map(String::from));
+    }
+
     let mut objs = Vec::new();
     for dir in ["lib", "drivers", "tests"] {
         let Ok(rd) = fs::read_dir(csrc.join(dir)) else { continue };

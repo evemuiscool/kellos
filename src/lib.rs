@@ -29,6 +29,8 @@ pub mod hw;
 pub mod interrupts;
 pub mod iommu;
 pub mod kc;
+#[cfg(kellos_kcov)]
+pub mod kcov;
 pub mod klog;
 pub mod logdisk;
 pub mod futex;

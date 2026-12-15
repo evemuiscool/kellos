@@ -146,6 +146,13 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
     tmpfs::add_symlink(&r, "lib64", "/disk/lib64");
     let lib = tmpfs::add_dir(&r, "lib", 0o755);
     tmpfs::add_symlink(&lib, "x86_64-linux-gnu", "/disk/lib/x86_64-linux-gnu");
+    // A fuzzing kernel has Linux's path to kcov (and syzkaller's sandbox binds /sys).
+    #[cfg(kellos_kcov)]
+    {
+        let sys = tmpfs::add_dir(&r, "sys", 0o755);
+        let debug = tmpfs::add_dir(&tmpfs::add_dir(&sys, "kernel", 0o755), "debug", 0o700);
+        crate::kcov::init(&debug);
+    }
     mount::set_root(sb, r);
 
     let root = mount::root_path();
