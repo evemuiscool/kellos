@@ -178,8 +178,9 @@ enum Next { Nothing, Kill(u8), Stop(u8), Park, Zap, Handler(u8, SigAction) }
 
 /// Take the next deliverable signal: default actions are resolved here (ignored ones
 /// are dropped), a handled one is returned (and removed from pending only if `take`).
+/// With `keep_fatal` one that kills the process stays pending too, for `deliver`.
 /// Thread-directed signals come first, like Linux.
-fn next_signal(take: bool) -> Next {
+fn next_signal(take: bool, keep_fatal: bool) -> Next {
     let mut rearm = None;
     let next = process::with_sched(|s| {
         let cur = process::current_pid();
@@ -200,6 +201,8 @@ fn next_signal(take: bool) -> Next {
             let a = g.actions[sig as usize - 1];
             let handled = sig != SIGKILL && a.handler != SIG_DFL && a.handler != SIG_IGN;
             if handled && !take { return Next::Handler(sig, a); }
+            let fatal = sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig) && !is_stop(sig));
+            if fatal && keep_fatal { return Next::Kill(sig); }
             if own { p.sig.pending &= !bit(sig); } else { g.pending &= !bit(sig); }
             if sig == SIGALRM { rearm = alarm_dequeued(&mut g); }
             if handled {
@@ -207,7 +210,7 @@ fn next_signal(take: bool) -> Next {
                 return Next::Handler(sig, a);
             }
             if is_stop(sig) && a.handler == SIG_DFL { return Next::Stop(sig); }
-            if sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig)) { return Next::Kill(sig); }
+            if fatal { return Next::Kill(sig); }
         }
     });
     if let Some(at) = rearm { alarm_timer().mod_timer_earlier(at); }
@@ -234,9 +237,24 @@ fn act(n: &Next) -> bool {
 /// up with EINTR so the handler can run on the way out.
 pub fn check() -> bool {
     loop {
-        match next_signal(false) {
+        match next_signal(false, false) {
             Next::Nothing => return false,
             Next::Handler(..) => return true,
+            n => { act(&n); } // a stop returns once continued: look again
+        }
+    }
+}
+
+/// `check` for a wait inside a system call: a signal that ends the process (or an order
+/// to exit) also returns true, still pending, and `deliver` carries it out on the way
+/// out. Exiting right here would never unwind the system call, leaking what it holds:
+/// the files a killed poll() was waiting on stayed open, so a socket's peer never saw
+/// it close.
+pub fn check_in_wait() -> bool {
+    loop {
+        match next_signal(false, true) {
+            Next::Nothing => return false,
+            Next::Handler(..) | Next::Kill(_) | Next::Zap => return true,
             n => { act(&n); } // a stop returns once continued: look again
         }
     }
@@ -320,7 +338,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
     let restart_sys = ret == (-ERESTARTSYS) as u64;
     let restart = restart_sys || ret == (-ERESTARTNOHAND) as u64;
     let next = loop {
-        let n = next_signal(true);
+        let n = next_signal(true, false);
         if !act(&n) { break n; }
     };
     let Next::Handler(sig, a) = next else {

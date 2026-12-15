@@ -240,11 +240,13 @@ impl FileOps for TtyDev {
 fn open_tty_minor(_minor: u32) -> Result<Arc<dyn FileOps>> { Ok(Arc::new(TtyDev)) }
 
 /// Major 5: /dev/tty (0: the caller's controlling terminal: its pty, else the
-/// console), /dev/console (1), /dev/ptmx (2: a new pseudo-terminal).
+/// console for processes of its session, 0), /dev/console (1), /dev/ptmx (2: a new pseudo-terminal).
 fn open_ttyaux(minor: u32) -> Result<Arc<dyn FileOps>> {
     match minor {
         0 => match process::with_current(|p| p.ctty.clone()) {
             Some(pty) => Ok(crate::pty::slave_of(&pty)),
+            // After setsid() there is none until TIOCSCTTY.
+            None if process::with_current(|p| p.sid) != 0 => Err(ENXIO),
             None => Ok(Arc::new(TtyDev)),
         },
         1 => Ok(Arc::new(TtyDev)),

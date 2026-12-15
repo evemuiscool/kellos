@@ -724,7 +724,7 @@ pub fn schedule() {
 
 /// Runs in the task we just switched to (also first thing in a new task): the previous
 /// task is now off its stack. Free it if it was a dead kernel thread, requeue it if it
-/// was woken while switching out, tell the parent if it became a zombie.
+/// was woken while switching out, tell the parent if its process is now a zombie to reap.
 pub(crate) extern "C" fn finish_task_switch() {
     let prev = this_cpu().prev.load(Ordering::Relaxed);
     let mut dead = None;
@@ -736,8 +736,13 @@ pub(crate) extern "C" fn finish_task_switch() {
             State::Dead | State::Zombie(_) if user => {
                 // Wake the parent (wait4: maybe the whole process is gone now) and the
                 // group's own child_wq (an execve waiting for the other threads).
-                let (parent, own) = (p.ppid, p.child_wq.clone());
+                let (parent, own, tgid) = (p.ppid, p.child_wq.clone(), p.tgid);
                 if p.state == State::Dead { dead = s.procs.remove(&prev); }
+                // SIGCHLD only now that wait4 can reap it (true once per process: after
+                // the switch away from its last thread). Sent any earlier, a parent on
+                // another CPU could get it, find nothing with WNOHANG, and wait forever.
+                let told = s.procs.get(&tgid).filter(|l| reapable(s, l).is_some()).map(|l| (l.ppid, l.exit_signal));
+                if let Some((pp, esig)) = told { if esig != 0 { s.send_signal(pp, esig); } }
                 if let Some(pp) = s.procs.get(&parent) { let q = pp.child_wq.clone(); s.defer_wake(&q); }
                 s.defer_wake(&own);
             }
@@ -844,8 +849,9 @@ pub fn cond_resched() {
 pub fn has_runnable() -> bool { SCHED.lock().as_ref().is_some_and(|s| s.has_runnable()) }
 
 /// An interruptible wait for a system call. Signals with default actions (stop and
-/// continue, ignored ones; fatal ones don't return) are dealt with here and the wait
-/// goes on, deadline unchanged. A signal with a handler ends the wait with `Err(intr)`.
+/// continue, ignored ones) are dealt with here and the wait goes on, deadline unchanged.
+/// A signal with a handler, or one that kills the process, ends the wait with
+/// `Err(intr)`: the caller must return, and the signal acts as the system call ends.
 /// Returns Ok(true) once `cond` holds, Ok(false) at the deadline.
 pub fn wait_interruptible(queues: &[&WaitQueue], deadline_ns: Option<u64>, intr: i64, mut cond: impl FnMut() -> bool) -> Result<bool, i64> {
     use crate::sync::{wait_on, WaitError, WaitOpts};
@@ -853,7 +859,7 @@ pub fn wait_interruptible(queues: &[&WaitQueue], deadline_ns: Option<u64>, intr:
         match wait_on(queues, WaitOpts { interruptible: true, deadline_ns }, &mut cond) {
             Ok(()) => return Ok(true),
             Err(WaitError::TimedOut) => return Ok(false),
-            Err(WaitError::Interrupted) => if check_signals() { return Err(intr) },
+            Err(WaitError::Interrupted) => if crate::signal::check_in_wait() { return Err(intr) },
         }
     }
 }
@@ -1026,7 +1032,8 @@ pub fn exit_thread(wstatus: i32) -> ! {
         let (tgid, leader) = { let p = &s.procs[&cur]; (p.tgid, p.pid == p.tgid) };
         let last = !s.procs.values().any(|t| t.tgid == tgid && t.pid != cur && !t.is_dead());
         if last {
-            // The process is gone: re-parent its children and tell its parent.
+            // The process is gone: re-parent its children (finish_task_switch tells its
+            // parent).
             let init = INIT_PID.load(Ordering::Relaxed);
             let new_parent = if init != tgid && s.procs.contains_key(&init) { init } else { 0 };
             let orphans: Vec<(Pid, bool)> = s.procs.values().filter(|p| p.ppid == tgid && p.tgid != tgid)
@@ -1044,8 +1051,6 @@ pub fn exit_thread(wstatus: i32) -> ! {
             }
             let p = &s.procs[&cur];
             p.sig.group.lock().alarm = None;
-            let (parent, esig) = s.procs.get(&tgid).map(|l| (l.ppid, l.exit_signal)).unwrap_or((p.ppid, p.exit_signal));
-            if esig != 0 { s.send_signal(parent, esig); }
         }
         let p = s.procs.get_mut(&cur).unwrap();
         p.state = if leader { State::Zombie(wstatus) } else { State::Dead };
