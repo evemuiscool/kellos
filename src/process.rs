@@ -280,6 +280,11 @@ pub struct Process {
     /// System call personality (Linux or Kellos, see `abi`): set by execve from the
     /// program's ELF branding, inherited by fork and clone.
     pub abi: crate::abi::Abi,
+    /// Seccomp mode and filters: inherited by clone, kept by execve, never taken away.
+    /// Changed under SCHED only (other threads may do it, see `seccomp`).
+    pub seccomp: crate::seccomp::Seccomp,
+    /// prctl(PR_SET_NO_NEW_PRIVS): inherited, never cleared.
+    pub no_new_privs: bool,
     /// User and group ids (identity only, see `cred`).
     pub cred: crate::cred::Cred,
 }
@@ -303,7 +308,8 @@ impl Process {
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
-            caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, cred: crate::cred::Cred::ROOT,
+            caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false,
+            cred: crate::cred::Cred::ROOT,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
@@ -358,6 +364,9 @@ pub struct ProcInfo {
     /// uid, euid, suid, fsuid, gid, egid, sgid, fsgid.
     pub ids: [u32; 8],
     pub abi: crate::abi::Abi,
+    pub no_new_privs: bool,
+    /// Seccomp mode and number of filters.
+    pub seccomp: (u8, usize),
 }
 
 pub fn proc_info(pid: Pid) -> Option<ProcInfo> { procs_info().into_iter().find(|p| p.pid == pid) }
@@ -375,7 +384,7 @@ pub fn procs_info() -> Vec<ProcInfo> {
             cpu: p.cpu,
             threads: s.procs.values().filter(|t| t.tgid == p.tgid && !t.is_dead()).count(),
             ids: { let c = &p.cred; [c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid] },
-            abi: p.abi,
+            abi: p.abi, no_new_privs: p.no_new_privs, seccomp: (p.seccomp.mode, p.seccomp.filters()),
         }).collect()
     })
 }
@@ -712,6 +721,7 @@ pub fn schedule() {
             cpu.prev.store(prev, Ordering::Relaxed);
             cpu.current.store(next, Ordering::Relaxed);
             cpu.abi.store(n.abi as u8, Ordering::Relaxed);
+            cpu.seccomp.store(n.seccomp.mode != 0, Ordering::Relaxed);
             Some((save, load))
         }
     };
@@ -1326,7 +1336,15 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
     let vfork = (f & CLONE_VFORK != 0).then(|| Arc::new(crate::sync::Completion::new()));
     p.vfork_done = vfork.clone();
-    with_sched(|s| { s.procs.insert(pid, Box::new(p)); s.enqueue(pid); });
+    with_sched(|s| {
+        // Read here, not with the rest above: another thread's seccomp TSYNC since then
+        // changed ours, and it can't see the new thread before this.
+        let me = &s.procs[&current_pid()];
+        p.seccomp = me.seccomp.clone();
+        p.no_new_privs = me.no_new_privs;
+        s.procs.insert(pid, Box::new(p));
+        s.enqueue(pid);
+    });
     // vfork: the child borrows our memory until it execs or exits.
     if let Some(v) = vfork { v.wait(); }
     Ok(pid)

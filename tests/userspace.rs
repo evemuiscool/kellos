@@ -184,6 +184,15 @@ fn credentials_and_kill_permissions() {
     assert_eq!(st, exited(0));
 }
 
+/// Seccomp filters (user/c/seccomptest.c): probing, refusing, trapping to a SIGSYS handler,
+/// killing, inheritance by fork and execve, and TSYNC while threads are being started.
+#[test_case]
+fn seccomp_filters() {
+    let (st, out) = run("/usr/bin/seccomptest", &["seccomptest"], "");
+    assert!(out.contains("seccomptest: all ok"), "{}", out);
+    assert_eq!(st, exited(0));
+}
+
 #[test_case]
 fn pipe_eof_and_epipe() {
     // Directly through the syscall layer's building blocks.

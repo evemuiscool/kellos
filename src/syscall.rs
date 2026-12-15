@@ -10,6 +10,7 @@
 use crate::net::unix;
 use crate::net::syscalls as net;
 use crate::process::{self, USER_END, USER_START};
+use crate::seccomp::{self, Verdict};
 use crate::task::timer;
 use crate::{gdt, memory, serial_println, signal};
 use alloc::string::String;
@@ -80,6 +81,7 @@ pub mod nr {
     pub const GETPRIORITY: u64 = 140;
     pub const SETPRIORITY: u64 = 141;
     pub const PRCTL: u64 = 157;
+    pub const SECCOMP: u64 = 317;
     pub const SETRLIMIT: u64 = 160;
     pub const SYNC: u64 = 162;
     pub const TIME: u64 = 201;
@@ -493,9 +495,15 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     }
     // The process's personality picks the syscall table (abi.rs). Linux, the common
     // case, costs one per-CPU load and a branch.
-    let r: SysResult = match crate::abi::current() {
-        crate::abi::Abi::Linux => linux_syscall(f, nr_in),
-        crate::abi::Abi::Kellos => kellos_syscall(f, nr_in),
+    let mut sigsys = None;
+    let verdict = if crate::sync::percpu::this_cpu().seccomp.load(Ordering::Relaxed) { seccomp::check(f) } else { Verdict::Allow };
+    let r: SysResult = match verdict {
+        Verdict::Allow => match crate::abi::current() {
+            crate::abi::Abi::Linux => linux_syscall(f, nr_in),
+            crate::abi::Abi::Kellos => kellos_syscall(f, nr_in),
+        },
+        Verdict::Errno(e) => Err(e),
+        Verdict::Trap { data, nr } => { sigsys = Some((data, nr)); Err(ENOSYS) }
     };
     let ret = match r {
         Ok(v) => v,
@@ -512,7 +520,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     }
     // A safe point (no locks held): bottom halves raised during the call run now.
     if crate::sync::percpu::softirq_pending_fast() { crate::softirq::run_pending(false); }
-    signal::deliver(f, ret)
+    match sigsys {
+        Some((data, nr)) => signal::deliver_sigsys(f, data, nr),
+        None => signal::deliver(f, ret),
+    }
 }
 
 /// The Kellos syscall table: Kellos number -> handler (`abi::kellos`), then the
@@ -560,7 +571,10 @@ fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::SETFSUID => cred::sys_setfsid(cred::Which::User, a0),
         nr::SETFSGID => cred::sys_setfsid(cred::Which::Group, a0),
         nr::SETGROUPS => cred::sys_setgroups(a0, a1),
-        nr::SETPRIORITY | nr::PRCTL | nr::SETRLIMIT | nr::MEMBARRIER => Ok(0),
+        nr::SECCOMP => seccomp::sys_seccomp(a0, a1, a2),
+        // Options other than seccomp's are accepted without effect.
+        nr::PRCTL => seccomp::prctl(a0, [a1, a2, a3, a4]).unwrap_or(Ok(0)),
+        nr::SETPRIORITY | nr::SETRLIMIT | nr::MEMBARRIER => Ok(0),
         nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
         nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
         nr::SCHED_SETAFFINITY => Ok(0), // accepted, not enforced

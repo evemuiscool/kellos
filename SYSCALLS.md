@@ -34,6 +34,8 @@ it shares with Linux, and Kellos-only calls from 1024 (ENOSYS for Linux processe
 | 202 | futex | `WAIT`, `WAKE`, `WAIT_BITSET`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`; private and shared; PI futexes (`LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI`, `UNLOCK_PI`): the ownership protocol, no priority boosting |
 | 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
 | 203 | sched_setaffinity | accepted, not enforced |
+| 317 | seccomp | `SET_MODE_STRICT`, `SET_MODE_FILTER` (`TSYNC`, `TSYNC_ESRCH`; `LOG` and `SPEC_ALLOW` accepted), `GET_ACTION_AVAIL`. Classic BPF filters with Linux's checks and limits; verdicts `KILL_PROCESS`, `KILL_THREAD`, `TRAP` (SIGSYS with `SYS_SECCOMP` siginfo), `ERRNO`, `LOG`, `ALLOW`; `TRACE` and `USER_NOTIF` act as without a tracer or listener (`ENOSYS`). Kept by fork, clone and execve (`src/seccomp.rs`) |
+| 157 | prctl | `PR_SET_SECCOMP`, `PR_GET_SECCOMP`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`; other options return 0 without effect |
 | 187 | readahead | a hint: accepted (pages are read when used) |
 | 251, 252 | ioprio_set, ioprio_get | one I/O class: setting is accepted, getting returns 0 (none set) |
 | 142-145 | sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler | everything is `SCHED_OTHER` priority 0; setting a policy is accepted, not enforced |

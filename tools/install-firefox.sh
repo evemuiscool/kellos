@@ -101,12 +101,11 @@ cp -aL /etc/fonts "$stage/etc/fonts"
 # (FONTCONFIG_FILE, and FONTCONFIG_PATH for its relative include of conf.d).
 mkdir -p "$stage/usr/share/firefox-kellos"
 cat > "$stage/usr/share/firefox-kellos/user.js" <<'JS'
-// kellos: software rendering, no sandbox (no seccomp or namespaces), no telemetry
+// kellos: software rendering, no telemetry
 // or first-run pages, the system title bar (the compositor draws it).
 user_pref("gfx.webrender.software", true);
 user_pref("layers.acceleration.disabled", true);
 user_pref("media.hardware-video-decoding.enabled", false);
-user_pref("security.sandbox.content.level", 0);
 user_pref("browser.tabs.inTitlebar", 0);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.aboutwelcome.enabled", false);
@@ -145,8 +144,16 @@ export GSETTINGS_BACKEND=memory
 export GDK_BACKEND=wayland
 export NO_AT_BRIDGE=1
 export MOZ_CRASHREPORTER_DISABLE=1
-export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1
-export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1
+# Firefox's sandbox is made of seccomp filters: off on a kernel without them (no
+# "Seccomp:" line).
+if grep -q '^Seccomp:' /proc/self/status; then
+    # Older versions of this script turned it off in the profile.
+    [ ! -f "$prof/prefs.js" ] || sed -i '/"security.sandbox.content.level", 0)/d' "$prof/prefs.js"
+else
+    echo 'user_pref("security.sandbox.content.level", 0);' >> "$prof/user.js"
+    export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1
+    export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1
+fi
 export MOZ_SANDBOX_LOGGING=1
 exec /usr/lib/firefox-esr/firefox-esr --no-remote --profile "$prof" "${1:-about:blank}"
 SH

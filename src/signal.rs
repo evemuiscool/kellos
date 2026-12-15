@@ -25,6 +25,7 @@ pub const SIGTTIN: u8 = 21;
 pub const SIGTTOU: u8 = 22;
 pub const SIGURG: u8 = 23;
 pub const SIGWINCH: u8 = 28;
+pub const SIGSYS: u8 = 31;
 
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -353,6 +354,40 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         true => ((-EINTR) as u64, f.rcx),
         false => (ret, f.rcx),
     };
+    let mut info = [0u64; 16];
+    info[0] = sig as u64; // si_signo (si_errno, si_code = 0: SI_USER)
+    push_frame(f, sig, a, ret, rip, info)
+}
+
+/// A seccomp filter trapped the system call in `f`: run the SIGSYS handler, which finds
+/// the call in its siginfo and the registers as they were at the `syscall` instruction
+/// (rax = the number). What it leaves in the saved rax becomes the call's result. Like
+/// Linux's force_sig, a blocked or unhandled SIGSYS kills.
+pub fn deliver_sigsys(f: &mut SyscallFrame, errno: u16, nr: u32) -> u64 {
+    let a = process::with_current(|p| {
+        let blocked = p.sig.blocked & bit(SIGSYS) != 0;
+        let mut g = p.sig.group.lock();
+        let a = g.actions[SIGSYS as usize - 1];
+        if blocked || a.handler == SIG_DFL || a.handler == SIG_IGN { return None; }
+        if a.flags & SA_RESETHAND != 0 { g.actions[SIGSYS as usize - 1] = SigAction::default(); }
+        Some(a)
+    });
+    let Some(a) = a else {
+        crate::serial_println!("[seccomp] pid {} killed: syscall {} trapped, SIGSYS not handled", process::current_pid(), nr);
+        process::exit_current(process::signaled(SIGSYS))
+    };
+    const SYS_SECCOMP: u64 = 1;
+    let mut info = [0u64; 16];
+    info[0] = SIGSYS as u64 | (errno as u64) << 32; // si_signo, si_errno
+    info[1] = SYS_SECCOMP; // si_code
+    info[2] = f.rcx; // si_call_addr
+    info[3] = nr as u64 | (crate::seccomp::AUDIT_ARCH_X86_64 as u64) << 32; // si_syscall, si_arch
+    push_frame(f, SIGSYS, a, f.rax, f.rcx, info)
+}
+
+/// Make the return to user mode enter `a`'s handler for `sig`, on a frame from which
+/// rt_sigreturn resumes at `rip` with `ret` in rax. Returns the handler's rax.
+fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, info: [u64; 16]) -> u64 {
     if a.flags & SA_RESTORER == 0 || a.restorer == 0 {
         crate::serial_println!("[proc] pid {}: handler for signal {} has no restorer", process::current_pid(), sig);
         process::exit_current(process::signaled(SIGSEGV));
@@ -384,8 +419,6 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         if a.flags & SA_NODEFER == 0 { p.sig.blocked |= bit(sig); }
         old
     });
-    let mut info = [0u64; 16];
-    info[0] = sig as u64; // si_signo (si_errno, si_code = 0: SI_USER)
     let fr = SigFrame {
         pretcode: a.restorer,
         uc_flags: 0, uc_link: 0, ss_sp: 0, ss_flags: 2 /* SS_DISABLE */, ss_size: 0,
