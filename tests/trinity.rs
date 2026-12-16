@@ -89,3 +89,8 @@ fn string_pointers_at_the_top_of_memory_fault() { expect_ok(&["repro_badstr"]); 
 /// (syzkaller); and rename took two directory locks in the opposite order of rmdir.
 #[test_case]
 fn rename_locks_parents_first_and_once() { expect_ok(&["repro_rename"]); }
+
+/// connect() of a stream AF_UNIX socket to its own name locked it twice (syzkaller); now
+/// ECONNREFUSED like Linux.
+#[test_case]
+fn unix_connect_to_itself_is_refused() { expect_ok(&["repro_unixself"]); }

@@ -288,9 +288,13 @@ fn connect(s: &Arc<UnixSock>, addr: u64, len: u64, nonblock: bool) -> Result<(),
     }
     let t = find(&name)?;
     if t.kind != s.kind { return Err(EPROTOTYPE); }
+    // Its own name: it wasn't listening a moment ago (and below, t's lock and then s's
+    // would be the same lock).
+    if Arc::ptr_eq(&t, s) { return Err(ECONNREFUSED); }
     let me = current_cred();
     let embryo = UnixSock::new(s.kind, t.owner);
-    let (my_name, t_name) = (s.st.lock().name.clone(), t.st.lock().name.clone());
+    let my_name = s.st.lock().name.clone();
+    let t_name = t.st.lock().name.clone();
     {
         let mut e = embryo.st.lock();
         e.conn = Conn::Connected;
