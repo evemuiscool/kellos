@@ -34,8 +34,9 @@ fn read_rtc() -> Option<RtcTime> {
     if b & 0x02 == 0 && pm { h = (h % 12) + 12; } // 12-hour mode
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
     let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
-    let rtcTime =  RtcTime{tm_sec : s as i32,tm_min: mi as i32,tm_hour:h as i32,tm_mday: days as i32,tm_month: mo as i32, tm_year: y as i32};
-    Some((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64)
+    let daysThisYear = days_from_civil(y,1,1);
+    let rtcTime =  RtcTime{tm_sec : s as i32,tm_min: mi as i32,tm_hour:h as i32,tm_mday: d as i32,tm_month: mo -1 as i32, tm_year: y + 100 as i32,tm_wday: (days+4).rem_euclid(7),tm_yday:daysThisYear,tm_isdst: 0}; //rem_euclid ensures there is never a negative value if someone fucks with the clock and sets it before 1970.
+    Some(rtctime);
     
 }
 
