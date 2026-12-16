@@ -94,3 +94,8 @@ fn rename_locks_parents_first_and_once() { expect_ok(&["repro_rename"]); }
 /// ECONNREFUSED like Linux.
 #[test_case]
 fn unix_connect_to_itself_is_refused() { expect_ok(&["repro_unixself"]); }
+
+/// sendfile with a user offset near 2^64 overflowed adding the bytes copied (syzkaller);
+/// now EINVAL for a negative offset and the count cut at 2^63 - 1.
+#[test_case]
+fn sendfile_offsets_do_not_overflow() { expect_ok(&["repro_sendfile_off"]); }
