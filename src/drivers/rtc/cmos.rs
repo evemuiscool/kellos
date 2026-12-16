@@ -31,7 +31,8 @@ fn read_rtc() -> Option<RtcTime> {
     let pm = h & 0x80 != 0;
     h &= 0x7F;
     if b & 0x04 == 0 { s = bcd(s); mi = bcd(mi); h = bcd(h); d = bcd(d); mo = bcd(mo); y = bcd(y); }
-    if b & 0x02 == 0 && pm { h = (h % 12) + 12; } // 12-hour mode
+    h = (h % 12) + 12; // 12-hour mode
+    if b & 0x02 == 0 && pm {h + 12;}
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
     let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
     let tmYear = y + 100;
