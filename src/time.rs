@@ -5,9 +5,8 @@
 //! frequency comes from CPUID (leaf 0x15/0x16) for the moment and is measured again
 //! against the ACPI PM timer once the ACPI tables are parsed (`calibrate_late`). A
 //! missing CMOS RTC (all registers read 0xFF) leaves the wall clock at the epoch.
-use crate::interrupts::{TICKS, TICKS_PER_SEC_X10000};
+use crate::{drivers::rtc::{self, RtcTime, cmos::{self, read_time}}, interrupts::{TICKS, TICKS_PER_SEC_X10000}};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
 static PIT_OK: AtomicBool = AtomicBool::new(false);
 static RTC_OK: AtomicBool = AtomicBool::new(false);
 /// How the TSC was calibrated (for the log).
@@ -17,18 +16,13 @@ static TSC_SOURCE: crate::sync::SpinLock<&'static str> = crate::sync::SpinLock::
 pub fn pit_present() -> bool { PIT_OK.load(Ordering::Relaxed) }
 pub fn rtc_present() -> bool { RTC_OK.load(Ordering::Relaxed) }
 pub fn tsc_source() -> &'static str { *TSC_SOURCE.lock() }
-use x86_64::instructions::port::Port;
+use x86_64::{instructions::port::Port, registers::rflags::read};
 
 static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TSC_BASE: AtomicU64 = AtomicU64::new(0);
 
-fn cmos(reg: u8) -> u8 {
-    unsafe {
-        Port::<u8>::new(0x70).write(reg | 0x80); // bit 7: keep NMIs disabled
-        Port::<u8>::new(0x71).read()
-    }
-}
+
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -39,26 +33,6 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
-}
-
-/// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
-fn read_rtc() -> Option<u64> {
-    if cmos(0x0A) == 0xFF && cmos(0x0B) == 0xFF && cmos(0x00) == 0xFF { return None; }
-    // Wait out an update in progress (it lasts < 2 ms; bounded in case the chip is odd).
-    let raw_end = unsafe { core::arch::x86_64::_rdtsc() } + 50_000_000;
-    while cmos(0x0A) & 0x80 != 0 {
-        if unsafe { core::arch::x86_64::_rdtsc() } > raw_end { return None; }
-    }
-    let (mut s, mut mi, mut h, mut d, mut mo, mut y) = (cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9));
-    let b = cmos(0x0B);
-    let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
-    let pm = h & 0x80 != 0;
-    h &= 0x7F;
-    if b & 0x04 == 0 { s = bcd(s); mi = bcd(mi); h = bcd(h); d = bcd(d); mo = bcd(mo); y = bcd(y); }
-    if b & 0x02 == 0 && pm { h = (h % 12) + 12; } // 12-hour mode
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
-    let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
-    Some((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64)
 }
 
 /// TSC frequency from CPUID: leaf 0x15 (crystal ratio; ECX = crystal Hz if given) or
@@ -76,12 +50,16 @@ fn tsc_hz_from_cpuid() -> Option<u64> {
     }
     None
 }
-
+fn to_unix_seconds(t: RtcTime) -> u64{
+    let days = days_from_civil(t.tm_year as i64 + 1900, (t.tm_month + 1)as u32,t.tm_mday as u32 );
+    let secs = days * 86400 + t.tm_hour as i64 * 3600 + t.tm_min as i64 * 60 + t.tm_sec as i64;
+    secs as u64
+}
 /// Read the RTC and calibrate the TSC over 10 PIT ticks (~100 ms). Needs interrupts on.
 /// Neither may hang: a missing RTC or PIT is noted and worked around.
 pub fn init() {
-    match read_rtc() {
-        Some(t) => { BOOT_UNIX.store(t, Ordering::Relaxed); RTC_OK.store(true, Ordering::Relaxed); }
+    match cmos::read_time() {
+        Some(t) => { BOOT_UNIX.store(to_unix_seconds(t), Ordering::Relaxed); RTC_OK.store(true, Ordering::Relaxed); }
         None => crate::serial_println!("[time] no CMOS RTC answers: wall clock starts at the epoch"),
     }
     // Wait for a PIT tick, but not forever: ~1 s at up to 4 GHz (the TSC isn't known yet;

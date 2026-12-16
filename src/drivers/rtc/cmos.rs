@@ -4,7 +4,7 @@ use super::RtcTime;
 use crate::sync::{SpinLockNoIrq};
 
 
-static  CMOS_LOCK: SpinLockNoIrq<()> = SpinLockNoIrq::new(());
+static CMOS_LOCK: SpinLockNoIrq<()> = SpinLockNoIrq::new(());
 
 //read and write memory values for cmos.
 fn cmos(reg: u8) -> u8 {
@@ -23,9 +23,9 @@ fn cmos_write(reg:u8,value:u8)
 }
 
 /// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
-fn read_rtc() -> Option<RtcTime> {
+pub(crate) fn read_time() -> Option<RtcTime> {
 
-    CMOS_LOCK.lock();
+    let guard = CMOS_LOCK.lock();
     if cmos(0x0A) == 0xFF && cmos(0x0B) == 0xFF && cmos(0x00) == 0xFF { return None; }
     // Wait out an update in progress (it lasts < 2 ms; bounded in case the chip is odd).
     let raw_end = unsafe { core::arch::x86_64::_rdtsc() } + 50_000_000;
@@ -56,6 +56,6 @@ fn read_rtc() -> Option<RtcTime> {
 
 fn write_rtc(t: &RtcTime)
 {
-    CMOS_LOCK.lock();
+    let guard = CMOS_LOCK.lock();
 
 }
