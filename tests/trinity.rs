@@ -99,3 +99,8 @@ fn unix_connect_to_itself_is_refused() { expect_ok(&["repro_unixself"]); }
 /// now EINVAL for a negative offset and the count cut at 2^63 - 1.
 #[test_case]
 fn sendfile_offsets_do_not_overflow() { expect_ok(&["repro_sendfile_off"]); }
+
+/// A user stack segment fault (clone with a non-canonical stack) had no IDT gate and
+/// double faulted (syzkaller); now SIGBUS. #NP and #TS have handlers too.
+#[test_case]
+fn non_canonical_user_stack_is_sigbus() { expect_ok(&["repro_badstack"]); }

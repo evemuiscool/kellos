@@ -218,6 +218,11 @@ lazy_static! {
         idt.general_protection_fault.set_handler_fn(gpf_handler);
         idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
         idt.divide_error.set_handler_fn(divide_error_handler);
+        // Without these a user #SS (e.g. a non-canonical stack pointer) or #NP/#TS found
+        // no gate, and the #GP for that made it a double fault.
+        idt.stack_segment_fault.set_handler_fn(stack_segment_handler);
+        idt.segment_not_present.set_handler_fn(segment_not_present_handler);
+        idt.invalid_tss.set_handler_fn(invalid_tss_handler);
         unsafe {
             idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
             idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(gdt::NMI_IST_INDEX);
@@ -364,6 +369,22 @@ extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
 extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, code: u64) {
     if from_user(&frame) { kill_user(&frame, process::SIGSEGV, format_args!("general protection fault")); }
     panic!("EXCEPTION: GENERAL PROTECTION FAULT (code {:#x})\n{:#?}", code, frame);
+}
+
+// SIGBUS for #SS and #NP, SIGSEGV for #TS, as on Linux.
+extern "x86-interrupt" fn stack_segment_handler(frame: InterruptStackFrame, code: u64) {
+    if from_user(&frame) { kill_user(&frame, process::SIGBUS, format_args!("stack segment fault")); }
+    panic!("EXCEPTION: STACK SEGMENT FAULT (code {:#x})\n{:#?}", code, frame);
+}
+
+extern "x86-interrupt" fn segment_not_present_handler(frame: InterruptStackFrame, code: u64) {
+    if from_user(&frame) { kill_user(&frame, process::SIGBUS, format_args!("segment not present")); }
+    panic!("EXCEPTION: SEGMENT NOT PRESENT (code {:#x})\n{:#?}", code, frame);
+}
+
+extern "x86-interrupt" fn invalid_tss_handler(frame: InterruptStackFrame, code: u64) {
+    if from_user(&frame) { kill_user(&frame, process::SIGSEGV, format_args!("invalid TSS")); }
+    panic!("EXCEPTION: INVALID TSS (code {:#x})\n{:#?}", code, frame);
 }
 
 extern "x86-interrupt" fn page_fault_handler(mut frame: InterruptStackFrame, code: PageFaultErrorCode) {
