@@ -379,9 +379,11 @@ fn sys_sendfile(out_fd: u64, in_fd: u64, offp: u64, count: u64) -> SysResult {
     let input = get_file(in_fd)?;
     let output = get_file(out_fd)?;
     let mut off = if offp != 0 { Some(read_user::<u64>(offp)?) } else { None };
+
     if off.is_some_and(|o| (o as i64) < 0) { return Err(EINVAL); }
     // Not past the largest offset (the end position must not wrap).
     let count = count.min(MAX_RW_COUNT).min(i64::MAX as u64 - off.unwrap_or(0));
+
     let mut buf = alloc::vec![0u8; 64 * 1024];
     let mut done = 0u64;
     while done < count {
