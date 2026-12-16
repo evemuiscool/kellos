@@ -1,0 +1,44 @@
+use x86_64::instructions::port::Port;
+
+
+//read and write memory values for cmos.
+fn cmos(reg: u8) -> u8 {
+    unsafe {
+        Port::<u8>::new(0x70).write(reg | 0x80); // bit 7: keep NMIs disabled
+        Port::<u8>::new(0x71).read()
+    }
+}
+
+fn cmos_write(reg:u8,value:u8)
+{
+    unsafe{
+        Port::<u8>::new(0x70).write(reg);
+        port::<u8>::new(0x71).write(value);
+    }
+}
+
+/// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
+fn read_rtc() -> Option<u64> {
+    if cmos(0x0A) == 0xFF && cmos(0x0B) == 0xFF && cmos(0x00) == 0xFF { return None; }
+    // Wait out an update in progress (it lasts < 2 ms; bounded in case the chip is odd).
+    let raw_end = unsafe { core::arch::x86_64::_rdtsc() } + 50_000_000;
+    while cmos(0x0A) & 0x80 != 0 {
+        if unsafe { core::arch::x86_64::_rdtsc() } > raw_end { return None; }
+    }
+    let (mut s, mut mi, mut h, mut d, mut mo, mut y) = (cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9));
+    let b = cmos(0x0B);
+    let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
+    let pm = h & 0x80 != 0;
+    h &= 0x7F;
+    if b & 0x04 == 0 { s = bcd(s); mi = bcd(mi); h = bcd(h); d = bcd(d); mo = bcd(mo); y = bcd(y); }
+    if b & 0x02 == 0 && pm { h = (h % 12) + 12; } // 12-hour mode
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
+    let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
+    Some((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64)
+}
+
+
+fn write_rtc(t: &RtcTime)
+{
+    
+}
