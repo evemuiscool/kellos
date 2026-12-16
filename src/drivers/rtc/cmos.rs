@@ -1,6 +1,11 @@
 use x86_64::instructions::port::Port;
 use crate::time::days_from_civil;
 use super::RtcTime;
+use crate::sync::{SpinLockNoIrq};
+
+
+static  CMOS_LOCK: SpinLockNoIrq<()> = SpinLockNoIrq::new(());
+
 //read and write memory values for cmos.
 fn cmos(reg: u8) -> u8 {
     unsafe {
@@ -19,6 +24,8 @@ fn cmos_write(reg:u8,value:u8)
 
 /// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
 fn read_rtc() -> Option<RtcTime> {
+
+    CMOS_LOCK.lock();
     if cmos(0x0A) == 0xFF && cmos(0x0B) == 0xFF && cmos(0x00) == 0xFF { return None; }
     // Wait out an update in progress (it lasts < 2 ms; bounded in case the chip is odd).
     let raw_end = unsafe { core::arch::x86_64::_rdtsc() } + 50_000_000;
@@ -41,13 +48,14 @@ fn read_rtc() -> Option<RtcTime> {
     let tmYear = y + 100;
     let month = mo as i32 -1;
     let jan1 = days_from_civil(2000 + y as i64,1,1);
-    let rtcTime =  RtcTime{tm_sec : s as i32,tm_min: mi as i32,tm_hour:h as i32,tm_mday: d as i32,tm_month: month as i32, tm_year: tmYear as i32,tm_wday: (days+4).rem_euclid(7) as i32,tm_yday:(days - jan1) as i32,tm_isdst: 0}; //rem_euclid ensures there is never a negative value if someone fucks with the clock and sets it before 1970.
+    let rtcTime =  RtcTime{tm_sec : s as i32,tm_min: mi as i32,tm_hour:h as i32,tm_mday: d as i32,tm_month: month as i32, tm_year: tmYear as i32,tm_wday: (days+4).rem_euclid(7) as i32,tm_yday:(days - jan1) as i32,tm_isdst: 0}; //rem_euclid ensures there is never a negative value if someone fucks with the clock and sets it before 1970. 
     Some(rtcTime)
-    
+
 }
 
 
 fn write_rtc(t: &RtcTime)
 {
-    
+    CMOS_LOCK.lock();
+
 }
