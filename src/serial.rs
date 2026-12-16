@@ -205,10 +205,42 @@ pub fn _print(args: fmt::Arguments) {
             self.0.write_str(s)
         }
     }
+    // Re-entered on this CPU: an NMI (the hung-task dump syzkaller asks for) or a fault
+    // while formatting landed in a print. Waiting for the lock would wait for ourselves, so
+    // straight to the port, ahead of what the ring still holds.
+    struct Direct;
+    impl fmt::Write for Direct {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            crate::klog::write(s);
+            if PRESENT.load(Ordering::Relaxed) {
+                for &b in s.as_bytes() {
+                    let mut spins = 0u32;
+                    while inb(LSR) & LSR_THRE == 0 && spins < 100_000 { spins += 1; core::hint::spin_loop(); }
+                    outb(DATA, b);
+                }
+            }
+            Ok(())
+        }
+    }
     x86_64::instructions::interrupts::without_interrupts(|| {
+        if SERIAL1.held_here() { let _ = Direct.write_fmt(args); return; }
         let mut s = SERIAL1.lock();
         let _ = Tee(&mut s).write_fmt(args);
     });
+}
+
+#[test_case]
+fn print_reentered_on_the_same_cpu_goes_straight_out() {
+    // What an NMI arriving mid-print does: print again with the lock held. This used to
+    // panic ("SpinLock<Serial> taken recursively").
+    struct Nested;
+    impl fmt::Display for Nested {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            crate::serial_println!("[serial test] nested print");
+            f.write_str("outer print")
+        }
+    }
+    crate::serial_println!("[serial test] {}", Nested);
 }
 
 /// Raw bytes (the console tty), `\n` sent as `\r\n`.

@@ -49,6 +49,9 @@ impl Ring {
 pub unsafe fn force_unlock() { if RING.is_locked() { unsafe { RING.force_unlock() } } }
 
 pub fn write(s: &str) {
+    // Re-entered on this CPU (an NMI landed in a write): this text stays out of the log
+    // rather than wait for ourselves. The serial port still gets it.
+    if RING.held_here() { return; }
     let mut r = RING.lock();
     for &b in s.as_bytes() {
         if !r.mid_line {

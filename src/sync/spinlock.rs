@@ -44,6 +44,7 @@ impl Raw {
     }
     fn release(&self) { self.owner.store(0, Ordering::Release); }
     fn is_locked(&self) -> bool { self.owner.load(Ordering::Relaxed) != 0 }
+    fn held_here(&self) -> bool { self.owner.load(Ordering::Relaxed) == cpu_id() + 1 }
 }
 
 /// C's `spin_lock`/`spin_lock_irqsave` (src/kc/sync.rs): the same protocol as
@@ -138,6 +139,8 @@ macro_rules! spinlock {
                 }
             }
             pub fn is_locked(&self) -> bool { self.raw.is_locked() }
+            /// Held by this CPU (taking it again would wait for ourselves).
+            pub fn held_here(&self) -> bool { self.raw.held_here() }
             /// Break the lock (panic paths only).
             pub unsafe fn force_unlock(&self) { self.raw.release(); }
             pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
