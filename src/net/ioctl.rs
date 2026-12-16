@@ -203,7 +203,10 @@ fn ifreq(cmd: u64, arg: u64) -> Result<u64, i64> {
                 data[..2].copy_from_slice(&i.hatype().to_ne_bytes());
                 data[2..8].copy_from_slice(&i.mac);
             }
-            SIOCSIFHWADDR => return Err(EOPNOTSUPP),
+            SIOCSIFHWADDR => {
+                if u16::from_ne_bytes([data[0], data[1]]) != super::iface::ARPHRD_ETHER { return Err(EINVAL); }
+                n.set_mac(index, data[2..8].try_into().unwrap())?;
+            }
             SIOCGIFTXQLEN => { data[..4].copy_from_slice(&(n.iface(index).unwrap().txqlen as i32).to_ne_bytes()); }
             SIOCSIFTXQLEN => { let q = i32::from_ne_bytes(data[..4].try_into().unwrap()); n.iface_mut(index).unwrap().txqlen = q.max(0) as u32; }
             SIOCGIFMAP => { data.fill(0); }

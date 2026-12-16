@@ -15,6 +15,13 @@ ordinary build has none of this.
   `KCOV_ENABLE` (program counters or comparison operands) and `KCOV_DISABLE`, per thread.
   Interrupts and softirqs aren't recorded. `KCOV_REMOTE_ENABLE` isn't supported.
 
+## Packet injection
+
+syzkaller's net injection (`NetInjection`) writes frames to a TAP device, `syz_tun`, which
+it makes through `/dev/net/tun` (`src/drivers/net/tun.rs`) and sets up with rtnetlink.
+Only TAP mode: IFF_TUN, IFF_VNET_HDR and multiqueue are refused, IFF_NAPI is accepted and
+does nothing, and IFF_NAPI_FRAGS is refused, so syzkaller goes on without it.
+
 ## Crashes
 
 syzkaller's `kellos` VM type recognises `KERNEL PANIC:`, symbolizes the `[bt]` lines and

@@ -63,6 +63,8 @@ pub trait NetDevice: Send {
     fn poll_link(&mut self) -> Option<bool> { None }
     /// Receive frames for every MAC address.
     fn set_promisc(&mut self, _on: bool) {}
+    /// Take a new MAC address; false if the card can't.
+    fn set_mac(&mut self, _mac: [u8; 6]) -> bool { false }
 }
 
 /// Counters for /proc/net/snmp.

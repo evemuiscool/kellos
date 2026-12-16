@@ -131,3 +131,12 @@ fn tcp6_half_close_shutdown_keepalive_tcp_info() {
     assert!(out.contains("tcp6 ok"), "{}", out);
     assert_eq!(st, exited(0), "{}", out);
 }
+
+/// TAP devices: /dev/net/tun set up like syzkaller's syz_tun (TUNSETIFF, MAC and IFF_UP by
+/// RTM_NEWLINK), ARP and ping answered through the file, the interface gone on close.
+#[test_case]
+fn tap_device_carries_frames() {
+    let (st, out) = sh("tuntest\nexit\n");
+    assert!(out.contains("tuntest: ok"), "{}", out);
+    assert_eq!(st, exited(0));
+}

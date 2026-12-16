@@ -395,6 +395,30 @@ impl Net {
         }
     }
 
+    /// SIOCSIFHWADDR / RTM_NEWLINK IFLA_ADDRESS. The same address again is always fine.
+    pub fn set_mac(&mut self, index: u32, mac: [u8; 6]) -> Result<(), i64> {
+        let ifc = self.iface_mut(index).ok_or(ENODEV)?;
+        if ifc.mac == mac { return Ok(()); }
+        if mac[0] & 1 != 0 || mac == [0; 6] { return Err(EADDRNOTAVAIL); }
+        let Some(dev) = ifc.dev.as_mut() else { return Err(EOPNOTSUPP) };
+        if !dev.set_mac(mac) { return Err(EOPNOTSUPP); }
+        ifc.mac = mac;
+        self.changed();
+        Ok(())
+    }
+
+    /// Delete an interface that went away (a TAP device whose file was closed): down
+    /// first, which drops its routes and neighbours, then gone. Sockets still naming its
+    /// index find no interface (ENODEV), as on Linux.
+    pub fn remove_iface(&mut self, index: u32) {
+        if index == LO { return; }
+        let _ = self.set_up(index, false);
+        self.ifaces.retain(|i| i.index != index);
+        self.routes.retain(|r| r.ifindex != index);
+        self.neigh.retain(|k, _| k.0 != index);
+        self.changed();
+    }
+
     pub fn rename(&mut self, index: u32, name: &str) -> Result<(), i64> {
         if name.is_empty() || name.len() > 15 { return Err(EINVAL); }
         if self.ifaces.iter().any(|i| i.name == name && i.index != index) { return Err(EEXIST); }

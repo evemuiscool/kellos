@@ -275,6 +275,8 @@ pub mod errno {
     pub const EBUSY: i64 = 16;
     pub const EINTR: i64 = 4;
     pub const EAGAIN: i64 = 11;
+    pub const ENFILE: i64 = 23;
+    pub const EBADFD: i64 = 77;
     pub const ENOTSOCK: i64 = 88;
     pub const EDESTADDRREQ: i64 = 89;
     pub const EMSGSIZE: i64 = 90;

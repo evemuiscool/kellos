@@ -230,6 +230,9 @@ impl Net {
                     if self.iface(index).ok_or(ENODEV)?.name != name { self.rename(index, &name)?; }
                 }
                 if let Some(mtu) = get_u32(&a, IFLA_MTU) { self.set_mtu(index, mtu as usize)?; }
+                if let Some(mac) = get(&a, IFLA_ADDRESS) {
+                    self.set_mac(index, mac.try_into().map_err(|_| EINVAL)?)?;
+                }
                 let change = if change == 0 { 0xffff_ffff } else { change };
                 if change & super::iface::IFF_UP != 0 { self.set_up(index, fl & super::iface::IFF_UP != 0)?; }
                 if change & super::iface::IFF_PROMISC != 0 {

@@ -141,6 +141,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Raw and packet sockets ✅
 - Unix domain sockets ✅
 - Netlink (`ip` works) ✅
+- TAP devices (`/dev/net/tun`; IFF_TUN ❌) ✅
 - `ifconfig`, `route`, `arp`, `netstat` ✅
 - `/proc/net` ✅
 - DHCP client ✅
