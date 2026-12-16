@@ -1,6 +1,8 @@
 # Kellos
 
-OS coded in Rust with Linux-compatible syscalls and userland.
+unix-like OS coded in Rust with Linux-compatibility layer.
+
+Native rust and GCC toolchain is used to build the kernel.
 
 Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodified. See
 [SYSCALLS.md](SYSCALLS.md) for the system call list and details.
