@@ -1,5 +1,5 @@
 use x86_64::instructions::port::Port;
-
+use crate::time::days_from_civil;
 
 //read and write memory values for cmos.
 fn cmos(reg: u8) -> u8 {
@@ -12,13 +12,13 @@ fn cmos(reg: u8) -> u8 {
 fn cmos_write(reg:u8,value:u8)
 {
     unsafe{
-        Port::<u8>::new(0x70).write(reg);
-        port::<u8>::new(0x71).write(value);
+        Port::<u8>::new(0x70).write(reg | 0x80); //bit 7 keep NMIs disabled
+        Port::<u8>::new(0x71).write(value);
     }
 }
 
 /// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
-fn read_rtc() -> Option<u64> {
+fn read_rtc() -> Option<RtcTime> {
     if cmos(0x0A) == 0xFF && cmos(0x0B) == 0xFF && cmos(0x00) == 0xFF { return None; }
     // Wait out an update in progress (it lasts < 2 ms; bounded in case the chip is odd).
     let raw_end = unsafe { core::arch::x86_64::_rdtsc() } + 50_000_000;
@@ -34,7 +34,9 @@ fn read_rtc() -> Option<u64> {
     if b & 0x02 == 0 && pm { h = (h % 12) + 12; } // 12-hour mode
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
     let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
+    let rtcTime =  RtcTime{tm_sec : s as i32,tm_min: mi as i32,tm_hour:h as i32,tm_mday: days as i32,tm_month: mo as i32, tm_year: y as i32};
     Some((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64)
+    
 }
 
 

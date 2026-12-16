@@ -1,17 +1,25 @@
-pub mod rtc;
+pub mod cmos;
+pub mod rtctime;
 
-
-#[repr(c)]
-struct rtc_time
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct RtcTime
 {
-    int tm_sec;
-    int tm_min;
-    int tm_hour;
-    int tm_mday;
-    int tm_month;
-    int tm_year;
-    int tm_wday;
-    int tm_yday;
-    int tm_isdst;
+    pub tm_sec: i32,
+    pub tm_min: i32,
+    pub tm_hour: i32,
+    pub tm_mday: i32,
+    pub tm_month: i32,
+    pub tm_year: i32,
+    pub tm_wday: i32,
+    pub tm_yday: i32,
+    pub tm_isdst: i32,
 
+}
+
+
+pub trait RtcDevice
+{
+    fn read_time(&self) -> Option<RtcTime>;
+    fn set_time(&self, t: &RtcTime) -> Result<(),i64>;
 }
