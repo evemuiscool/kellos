@@ -16,7 +16,6 @@ static TSC_SOURCE: crate::sync::SpinLock<&'static str> = crate::sync::SpinLock::
 pub fn pit_present() -> bool { PIT_OK.load(Ordering::Relaxed) }
 pub fn rtc_present() -> bool { RTC_OK.load(Ordering::Relaxed) }
 pub fn tsc_source() -> &'static str { *TSC_SOURCE.lock() }
-use x86_64::{instructions::port::Port, registers::rflags::read};
 
 static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);

@@ -1,3 +1,5 @@
+use core::intrinsics::AtomicOrdering::SeqCst;
+
 use x86_64::instructions::port::Port;
 use crate::time::days_from_civil;
 use super::RtcTime;
@@ -22,7 +24,7 @@ fn cmos_write(reg:u8,value:u8)
     }
 }
 
-/// Unix time from the CMOS RTC, None if there is no RTC (floating bus: 0xFF).
+/// RTC time from CMOS 
 pub(crate) fn read_time() -> Option<RtcTime> {
 
     let guard = CMOS_LOCK.lock();
@@ -57,5 +59,17 @@ pub(crate) fn read_time() -> Option<RtcTime> {
 fn write_rtc(t: &RtcTime)
 {
     let guard = CMOS_LOCK.lock();
+    let secs= t.tm_sec as u8;
+    let mins = t.tm_min as u8;
+    let hours=t.tm_hour as u8;
+    let days =t.tm_mday as u8;
+    let months=(t.tm_month + 1) as u8;
+    let years= (t.tm_year - 100) as u8;
 
+    cmos_write(0, secs);
+    cmos_write(2, mins);
+    cmos_write(4, hours);
+    cmos_write(7, days);
+    cmos_write(8, months);
+    cmos_write(9, years);
 }
