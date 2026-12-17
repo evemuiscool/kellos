@@ -1,4 +1,3 @@
-use core::intrinsics::AtomicOrdering::SeqCst;
 
 use x86_64::instructions::port::Port;
 use crate::time::days_from_civil;
