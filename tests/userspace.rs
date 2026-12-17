@@ -302,3 +302,11 @@ fn timer_irqs() -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
     kellos::interrupts::COUNTS[kellos::lapic::TIMER_VECTOR as usize].load(Relaxed) + kellos::interrupts::COUNTS[0x20].load(Relaxed)
 }
+
+/// /dev/rtc0 on QEMU's CMOS clock: read, set and read back, bad dates refused, root-only set.
+#[test_case]
+fn rtc_device_reads_and_sets_the_clock() {
+    let (st, out) = run("/usr/bin/rtctest", &["rtctest"], "");
+    assert!(out.contains("rtctest: ok"), "{}", out);
+    assert_eq!(st, exited(0));
+}
