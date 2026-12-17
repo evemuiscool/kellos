@@ -34,7 +34,7 @@ pub(crate) fn read_time() -> Option<RtcTime> {
         if unsafe { core::arch::x86_64::_rdtsc() } > raw_end { return None; }
     }
     let (mut s, mut mi, mut h, mut d, mut mo, mut y) = (cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9));
-    let b = cmos(0x0B);
+    let b = cmos(0x0B); //stop clock
     let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
     let pm = h & 0x80 != 0;
     h &= 0x7F;
@@ -58,12 +58,29 @@ pub(crate) fn read_time() -> Option<RtcTime> {
 fn write_rtc(t: &RtcTime)
 {
     let guard = CMOS_LOCK.lock();
-    let secs= t.tm_sec as u8;
-    let mins = t.tm_min as u8;
-    let hours=t.tm_hour as u8;
-    let days =t.tm_mday as u8;
-    let months=(t.tm_month + 1) as u8;
-    let years= (t.tm_year - 100) as u8;
+    let b = cmos(0x0B); //stop clock
+    let mut h = cmos(4);
+    let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
+    let pm = h & 0x80 != 0;
+
+    h &= 0x7F;
+
+
+    let mut secs= t.tm_sec as u8;
+    let mut mins = t.tm_min as u8;
+    let mut hours=t.tm_hour as u8;
+    let mut days =t.tm_mday as u8;
+    let mut months=(t.tm_month + 1) as u8;
+    let mut years= (t.tm_year - 100) as u8;
+
+    if b & 0x04 == 0 { secs = bcd(secs); mins = bcd(mins); hours = bcd(hours); days = bcd(days); months = bcd(months); years = bcd(years); }
+    if b & 0x02 == 0 { hours = (hours % 12);
+       if(pm){
+            hours = ( hours + 12);
+       } 
+       } // 12-hour mode
+
+
 
     cmos_write(0, secs);
     cmos_write(2, mins);
