@@ -38,13 +38,17 @@ impl Hpet {
 }
 
 
-fn init() -> Option<u64>
+pub(crate) fn init() -> Option<Hpet>
 {
     let physAddr = find()?;
     let mapped = Hpet::new(physAddr)?;
     let h = Hpet {reg: mapped,period_fs: 0};
-    let period_fs = h.read(CAPABLITIES);
-    let newH = Hpet{reg: mapped, period_fs:period_fs};
+    let period_fs = h.read(CAPABLITIES) >> 32;
+    let hpet = Hpet{reg: mapped, period_fs:period_fs};
 
-    Some(physAddr)
+
+    let config = hpet.read(CONFIG); //read config
+    hpet.write(CONFIG, config | 1); //set bit 0 to 1 using OR. This enables it.
+    
+    Some(hpet)
 }
