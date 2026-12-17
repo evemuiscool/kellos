@@ -62,10 +62,7 @@ fn write_rtc(t: &RtcTime)
     cmos_write(0x0B, b | 0x80);//stop updates
     cmos_write(0x0B, b & !0x80); //stop clock
     let mut h = cmos(4);
-    let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
-    let pm = h & 0x80 != 0;
-
-    h &= 0x7F;
+    let mut pm = false;
 
 
     let mut secs= t.tm_sec as u8;
@@ -75,7 +72,8 @@ fn write_rtc(t: &RtcTime)
     let mut months=(t.tm_month + 1) as u8;
     let mut years= (t.tm_year - 100) as u8;
 
-    if b & 0x04 == 0 { secs = bcd(secs); mins = bcd(mins); hours = bcd(hours); days = bcd(days); months = bcd(months); years = bcd(years); }
+    if b & 0x02 == 0 {let (n,p) = hour_to_12h(hours); hours = n; pm=p;}
+    if b & 0x04 == 0 { secs = bcd_encode(secs); mins = bcd_encode(mins); hours = bcd_encode(hours); days = bcd_encode(days); months = bcd_encode(months); years = bcd_encode(years); }
     if b & 0x02 == 0 { hours = (hours % 12);
        if(pm){
             hours = ( hours + 12);
