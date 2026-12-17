@@ -1,3 +1,7 @@
+const CAPABLITIES: u64 = 0x000;
+const CONFIG: u64 = 0x010;
+const COUNTER: u64 = 0x0F0;
+
 pub struct Hpet 
 {
     pub address: u8,
