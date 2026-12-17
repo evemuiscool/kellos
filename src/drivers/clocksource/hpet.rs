@@ -67,7 +67,7 @@ pub(crate) fn init() -> Option<()>
 
     let config = hpet.read(CONFIG); //read config
     hpet.write(CONFIG, config | 1); //set bit 0 to 1 using OR. This enables it.
-    serial_print!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
+    serial_print1n!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
     HPET.call_once(||hpet);
     Some(())
 }
