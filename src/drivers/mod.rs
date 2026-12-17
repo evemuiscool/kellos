@@ -13,3 +13,4 @@ pub mod net;
 pub mod sound;
 pub mod usb;
 pub mod rtc;
+pub mod clocksource;

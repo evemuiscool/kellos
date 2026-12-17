@@ -4,45 +4,28 @@ const COUNTER: u64 = 0x0F0;
 
 pub struct Hpet 
 {
-    pub address: u8,
-    pub virtualAddr: u8,
-    pub number: u8,
-    pub min_tick: u16,
+    pub reg: u64,  //virtual address
+    pub period_fs: u64, //femtoseconds per tick from CAPABILITES
 }
 
 impl Hpet {
 
-    fn find() -> Option<u64>
-    {
-        address = crate::acpi::get().hpet;
-        let x = match addr 
-        {
-            some(v) => v,
-            None => return none,
-        };
+    fn read(&self,offset:u64) ->  u64{
+        let addr: u64 = self.reg;
+        unsafe { core::ptr::read_volatile(addr+offset) as  u64}
     }
-
-    fn map() -> option<u64>
-    {
-         virtualAddr = crate::vmm::ioremap(addr,0x400, crate::pat::CacheType::Uncached)?;  //virtally map this address to virtual addr space
-        some(virtualAddr)
-    }
-
-    fn read(&self, offset:u64) -> u64{
-        unsafe { core::ptr::read_volatile(virtualAddr+offset) as *const u64}
-    }
-    fn write(&self, offset:u64, data: u64)
-    {
-        unsafe { core::ptr::write_volatile(virtualAddr+offset,data)}
+    fn write(&self,offset:u64, data: u64){
+        let addr: u64 = self.reg;
+        unsafe { core::ptr::write_volatile(addr+offset,data)}
     }
 }
+ fn find() -> Option<u64>{
+        let acpi = crate::acpi::get()?;
+        let hpet = acpi.hpet?;
+        Some(hpet.address)
+}
 
-fn init()
-{
-    let addr = find()?;  //phsycial address
-    
-
-
-
-
+ fn map(physAddr: u64) -> Option<u64>{
+        let virtualAddr = crate::vmm::ioremap(physAddr,0x400, crate::pat::CacheType::Uncached).ok()?;  //virtally map this address to virtual addr space
+        Some(virtualAddr)
 }
