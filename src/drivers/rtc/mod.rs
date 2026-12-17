@@ -1,5 +1,6 @@
 pub mod cmos;
 pub mod rtctime;
+pub mod dev;
 
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -18,7 +19,7 @@ pub struct RtcTime
 }
 
 
-pub trait RtcDevice
+pub trait RtcDevice : Sync
 {
     fn read_time(&self) -> Option<RtcTime>;
     fn set_time(&self, t: &RtcTime) -> Result<(),i64>;
