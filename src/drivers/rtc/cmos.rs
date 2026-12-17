@@ -1,5 +1,6 @@
 
 use x86_64::instructions::port::Port;
+use crate::drivers::rtc::RtcDevice;
 use crate::time::days_from_civil;
 use super::RtcTime;
 use crate::sync::SpinLockNoIrq;
@@ -103,7 +104,20 @@ pub(crate) fn write_time(t: &RtcTime) -> Result<(), i64> {
     Ok(())
 }
 
-
+pub struct Cmos;
+impl RtcDevice for Cmos{
+    
+    fn read_time(&self) -> Option<RtcTime>
+    {
+       let value = read_time();
+       return  value;
+    }
+    fn set_time(&self, t:&RtcTime) -> Result<(), i64> 
+    {
+       let value =  write_time(t);
+       return  value;
+    }
+}
 /// A number (0-99) in BCD, the chip's format when register B's DM bit is 0:
 /// the tens digit in the top four bits, the units in the bottom four (45 -> 0x45).
 fn bcd_encode(v: u8) -> u8 {
