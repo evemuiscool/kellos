@@ -71,6 +71,7 @@ pub fn init() {
     crate::fbdev::init();
     crate::drivers::input::init(); // input (13): /dev/input/mice, /dev/input/eventN
     crate::drivers::net::tun::init(); // misc (10): /dev/net/tun
+    crate::drivers::rtc::dev::init(); // rtc (dynamic major): /dev/rtc0
 }
 
 // ---------------- mem ----------------
