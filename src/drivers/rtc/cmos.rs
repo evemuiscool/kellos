@@ -34,7 +34,7 @@ pub(crate) fn read_time() -> Option<RtcTime> {
         if unsafe { core::arch::x86_64::_rdtsc() } > raw_end { return None; }
     }
     let (mut s, mut mi, mut h, mut d, mut mo, mut y) = (cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9));
-    let b = cmos(0x0B); //stop clock
+    let b = cmos(0x0B);
     let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
     let pm = h & 0x80 != 0;
     h &= 0x7F;
@@ -58,7 +58,9 @@ pub(crate) fn read_time() -> Option<RtcTime> {
 fn write_rtc(t: &RtcTime)
 {
     let guard = CMOS_LOCK.lock();
-    let b = cmos(0x0B); //stop clock
+    let b = cmos(0x0B);
+    cmos_write(0x0B, b | 0x80);//stop updates
+    cmos_write(0x0B, b & !0x80); //stop clock
     let mut h = cmos(4);
     let bcd = |v: u8| (v & 0x0F) + (v >> 4) * 10;
     let pm = h & 0x80 != 0;
