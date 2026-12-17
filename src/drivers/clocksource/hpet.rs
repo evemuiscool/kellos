@@ -35,9 +35,13 @@ pub struct Hpet
 
 impl Hpet {
 
-    fn new(phys:u64) -> Option<u64>{
+    fn new(phys:u64) -> Option<Hpet>{
         let mapped: u64 = map(phys)?;
-        Some(mapped)
+        let h = Hpet {reg: mapped,period_fs: 0};    //create temp hpet with a 0 period fs while we grab it
+        let period_fs = h.read(CAPABLITIES) >> 32;
+        let hpet = Hpet{reg: mapped, period_fs:period_fs};
+
+        Some(hpet)
     }
     fn read(&self,offset:u64) ->  u64{
         unsafe { core::ptr::read_volatile((self.reg+offset) as *const u64)}
@@ -59,15 +63,11 @@ impl Hpet {
 pub(crate) fn init() -> Option<()>
 {
     let physAddr = find()?;
-    let mapped = Hpet::new(physAddr)?;
-    let h = Hpet {reg: mapped,period_fs: 0};
-    let period_fs = h.read(CAPABLITIES) >> 32;
-    let hpet = Hpet{reg: mapped, period_fs:period_fs};
-
-
+    let hpet = Hpet::new(physAddr)?;
     let config = hpet.read(CONFIG); //read config
     hpet.write(CONFIG, config | 1); //set bit 0 to 1 using OR. This enables it.
-    serial_println!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
+    serial_println!("[hpet] at {:#X}, period {} fs",physAddr,hpet.period_fs);
+
     HPET.call_once(||hpet);
     Some(())
 }
