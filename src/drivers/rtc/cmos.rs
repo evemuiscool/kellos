@@ -91,3 +91,37 @@ fn write_rtc(t: &RtcTime)
     cmos_write(8, months);
     cmos_write(9, years);
 }
+
+/// A number (0-99) in BCD, the chip's format when register B's DM bit is 0:
+/// the tens digit in the top four bits, the units in the bottom four (45 -> 0x45).
+fn bcd_encode(v: u8) -> u8 {
+    ((v / 10) << 4) | (v % 10)
+}
+
+/// A 24-hour hour (0-23) as the chip holds it in 12-hour mode: the hour number
+/// (1-12) and whether it is PM. Midnight is 12 AM, noon is 12 PM.
+fn hour_to_12h(h: u8) -> (u8, bool) {
+    let pm = h >= 12;
+    let n = match h % 12 { 0 => 12, n => n };
+    (n, pm)
+}
+
+#[test_case]
+fn bcd_encode_puts_tens_in_the_top_nibble() {
+    assert_eq!(bcd_encode(0), 0x00);
+    assert_eq!(bcd_encode(9), 0x09);
+    assert_eq!(bcd_encode(10), 0x10);
+    assert_eq!(bcd_encode(45), 0x45);
+    assert_eq!(bcd_encode(59), 0x59);
+    assert_eq!(bcd_encode(99), 0x99);
+}
+
+#[test_case]
+fn hour_to_12h_handles_midnight_and_noon() {
+    assert_eq!(hour_to_12h(0), (12, false));  // midnight: 12 AM
+    assert_eq!(hour_to_12h(1), (1, false));
+    assert_eq!(hour_to_12h(11), (11, false));
+    assert_eq!(hour_to_12h(12), (12, true));  // noon: 12 PM
+    assert_eq!(hour_to_12h(13), (1, true));
+    assert_eq!(hour_to_12h(23), (11, true));
+}
