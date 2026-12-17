@@ -21,9 +21,10 @@ fn map(physAddr: u64) -> Option<u64>{
         let virtualAddr = crate::vmm::ioremap(physAddr,0x400, crate::pat::CacheType::Uncached).ok()?;  //virtally map this address to virtual addr space
         Some(virtualAddr)
 }
-fn now_ns() -> Option<u64>{
+
+pub fn now_ns() -> Option<u64>{
     let hpet = HPET.get()?;
-    Some(hpet.ns());
+    Some(hpet.ns())
 }
 
 pub struct Hpet 
