@@ -2,7 +2,8 @@
 use x86_64::instructions::port::Port;
 use crate::time::days_from_civil;
 use super::RtcTime;
-use crate::sync::{SpinLockNoIrq};
+use crate::sync::SpinLockNoIrq;
+use crate::syscall::errno::EINVAL;
 
 
 static CMOS_LOCK: SpinLockNoIrq<()> = SpinLockNoIrq::new(());
@@ -55,40 +56,53 @@ pub(crate) fn read_time() -> Option<RtcTime> {
 }
 
 
-fn write_rtc(t: &RtcTime)
-{
-    let guard = CMOS_LOCK.lock();
-    let b = cmos(0x0B);
-    cmos_write(0x0B, b | 0x80);//stop updates
-    cmos_write(0x0B, b & !0x80); //stop clock
-    let mut h = cmos(4);
-    let mut pm = false;
+/// Set the clock to `t`. EINVAL, with the clock untouched, if a field is out of range
+/// or the year isn't 2000-2099 (the chip keeps two digits).
+pub(crate) fn write_time(t: &RtcTime) -> Result<(), i64> {
+    // Check everything before touching the chip: never half-write the clock.
+    let year = t.tm_year + 1900;
+    let month = t.tm_month + 1;
+    let month_days = match month {
+        2 => if year % 4 == 0 { 29 } else { 28 }, // every 4th year is a leap year in 2000-2099
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(0..=59).contains(&t.tm_sec) || !(0..=59).contains(&t.tm_min) || !(0..=23).contains(&t.tm_hour)
+        || !(1..=12).contains(&month) || !(1..=month_days).contains(&t.tm_mday) || !(2000..=2099).contains(&year)
+    {
+        return Err(EINVAL);
+    }
 
-
-    let mut secs= t.tm_sec as u8;
+    // In range, so these fit in a u8.
+    let mut secs = t.tm_sec as u8;
     let mut mins = t.tm_min as u8;
-    let mut hours=t.tm_hour as u8;
-    let mut days =t.tm_mday as u8;
-    let mut months=(t.tm_month + 1) as u8;
-    let mut years= (t.tm_year - 100) as u8;
+    let mut hours = t.tm_hour as u8;
+    let mut days = t.tm_mday as u8;
+    let mut months = month as u8;
+    let mut years = (year - 2000) as u8;
 
-    if b & 0x02 == 0 {let (n,p) = hour_to_12h(hours); hours = n; pm=p;}
-    if b & 0x04 == 0 { secs = bcd_encode(secs); mins = bcd_encode(mins); hours = bcd_encode(hours); days = bcd_encode(days); months = bcd_encode(months); years = bcd_encode(years); }
-    if b & 0x02 == 0 { hours = (hours % 12);
-       if(pm){
-            hours = ( hours + 12);
-       } 
-       } // 12-hour mode
+    let _guard = CMOS_LOCK.lock();
+    let b = cmos(0x0B);
+    // Encode for the chip's format: 24h -> 12h first, then BCD, then the PM bit.
+    let mut pm = false;
+    if b & 0x02 == 0 { let (n, p) = hour_to_12h(hours); hours = n; pm = p; } // 12-hour mode
+    if b & 0x04 == 0 { // BCD
+        secs = bcd_encode(secs); mins = bcd_encode(mins); hours = bcd_encode(hours);
+        days = bcd_encode(days); months = bcd_encode(months); years = bcd_encode(years);
+    }
+    if pm { hours |= 0x80; }
 
-
-
+    cmos_write(0x0B, b | 0x80); // SET: stop updates while the six registers change
     cmos_write(0, secs);
     cmos_write(2, mins);
     cmos_write(4, hours);
     cmos_write(7, days);
     cmos_write(8, months);
     cmos_write(9, years);
+    cmos_write(0x0B, b & !0x80); // resume updates
+    Ok(())
 }
+
 
 /// A number (0-99) in BCD, the chip's format when register B's DM bit is 0:
 /// the tens digit in the top four bits, the units in the bottom four (45 -> 0x45).
