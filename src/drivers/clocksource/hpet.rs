@@ -1,5 +1,12 @@
 use core::result;
 
+use spin::Once;
+
+use crate::serial_print;
+
+
+static HPET:Once<Hpet> = Once::new();
+
 const CAPABLITIES: u64 = 0x000;
 const CONFIG: u64 = 0x010;
 const COUNTER: u64 = 0x0F0;
@@ -14,7 +21,10 @@ fn map(physAddr: u64) -> Option<u64>{
         let virtualAddr = crate::vmm::ioremap(physAddr,0x400, crate::pat::CacheType::Uncached).ok()?;  //virtally map this address to virtual addr space
         Some(virtualAddr)
 }
-
+fn now_ns() -> Option<u64>{
+    let hpet = HPET.get()?;
+    Some(hpet.ns());
+}
 
 pub struct Hpet 
 {
@@ -34,8 +44,15 @@ impl Hpet {
     fn write(&self,offset:u64, data: u64){
         unsafe { core::ptr::write_volatile(((self.reg+offset)as *mut u64) ,data)}
     }
+    fn ns(&self) -> u64
+    {
+        let ticks = self.read(COUNTER);
+        return (ticks * self.period_fs) / 1_000_000   //ticks returns fentoseconds so we convert to nano seconds
+     }
 
 }
+
+
 
 
 pub(crate) fn init() -> Option<Hpet>
@@ -49,6 +66,7 @@ pub(crate) fn init() -> Option<Hpet>
 
     let config = hpet.read(CONFIG); //read config
     hpet.write(CONFIG, config | 1); //set bit 0 to 1 using OR. This enables it.
-    
+    serial_print!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
+
     Some(hpet)
 }

@@ -85,6 +85,7 @@ pub fn init() {
     interrupts::init_pic(); // 8259 + PIT until init_memory switches to the APIC
     x86_64::instructions::interrupts::enable();
     time::init(); // RTC + TSC calibration (needs the timer running)
+
 }
 
 pub use boot::BOOTLOADER_CONFIG;
@@ -163,6 +164,7 @@ pub fn init_platform(rsdp: Option<u64>) {
         Ok(a) => serial_println!("[acpi] {}", a.summary()),
         Err(e) => serial_println!("[acpi] unavailable: {}", e),
     }
+    let _ = drivers::clocksource::hpet::init();
     time::calibrate_late(); // no PIT: TSC from the ACPI PM timer, before the LAPIC timer
     if let Err(e) = interrupts::init_apic() {
         serial_println!("[apic] not used ({}), staying on the 8259 PIC", e);
@@ -180,6 +182,7 @@ pub fn init_platform(rsdp: Option<u64>) {
     drivers::usb::handoff_all();
     drivers::input::ps2::init();
     serial::init_irq();
+
     // DMA remapping before any driver gives a device an address (and after the USB
     // handoff: until then the firmware's USB DMA is still running).
     serial_println!("[iommu] {}", iommu::init());
