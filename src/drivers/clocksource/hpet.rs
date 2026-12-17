@@ -48,7 +48,7 @@ impl Hpet {
     fn ns(&self) -> u64
     {
         let ticks = self.read(COUNTER);
-        return (ticks * self.period_fs) / 1_000_000   //ticks returns fentoseconds so we convert to nano seconds
+        return ((ticks as u128 * self.period_fs as u128) / 1_000_000) as u64  //ticks returns fentoseconds so we convert to nano seconds
      }
 
 }
@@ -56,7 +56,7 @@ impl Hpet {
 
 
 
-pub(crate) fn init() -> Option<Hpet>
+pub(crate) fn init() -> Option<()>
 {
     let physAddr = find()?;
     let mapped = Hpet::new(physAddr)?;
@@ -68,6 +68,6 @@ pub(crate) fn init() -> Option<Hpet>
     let config = hpet.read(CONFIG); //read config
     hpet.write(CONFIG, config | 1); //set bit 0 to 1 using OR. This enables it.
     serial_print!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
-
-    Some(hpet)
+    HPET.call_once(||hpet);
+    Some(())
 }
