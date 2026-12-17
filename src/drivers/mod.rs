@@ -14,3 +14,4 @@ pub mod sound;
 pub mod usb;
 pub mod rtc;
 pub mod clocksource;
+pub mod virtio;
