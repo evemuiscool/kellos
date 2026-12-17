@@ -2,7 +2,7 @@ use core::result;
 
 use spin::Once;
 
-use crate::serial_print;
+use crate::serial_println;
 
 
 static HPET:Once<Hpet> = Once::new();
@@ -67,7 +67,36 @@ pub(crate) fn init() -> Option<()>
 
     let config = hpet.read(CONFIG); //read config
     hpet.write(CONFIG, config | 1); //set bit 0 to 1 using OR. This enables it.
-    serial_print1n!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
+    serial_println!("[hpet] at {:#X}, period {} fs",physAddr,period_fs);
     HPET.call_once(||hpet);
     Some(())
+}
+
+/// init ran at boot (init_platform) and found a sane HPET: the spec allows a period of
+/// at most 100 ns (100,000,000 fs), and 0 would mean nothing is there.
+#[test_case]
+fn hpet_was_found_with_a_valid_period() {
+    let hpet = HPET.get().expect("no HPET: init didn't find, map or store it");
+    assert!(hpet.period_fs > 0 && hpet.period_fs <= 100_000_000, "period {} fs", hpet.period_fs);
+    assert!(hpet.read(CONFIG) & 1 != 0, "ENABLE bit not set");
+}
+
+/// The counter runs: two reads with a spin between them go up.
+#[test_case]
+fn hpet_counter_goes_up() {
+    let a = now_ns().expect("no HPET");
+    for _ in 0..100_000 { core::hint::spin_loop(); }
+    let b = now_ns().expect("no HPET");
+    assert!(b > a, "counter didn't move: {} then {}", a, b);
+}
+
+/// The ticks-to-nanoseconds maths is right: over 50 ms, the HPET and the kernel's own
+/// clock (the TSC, calibrated separately at boot) agree to within 25%.
+#[test_case]
+fn hpet_agrees_with_the_tsc_clock() {
+    let (h0, t0) = (now_ns().expect("no HPET"), crate::time::monotonic_ns());
+    crate::time::delay_ms(50);
+    let (h1, t1) = (now_ns().expect("no HPET"), crate::time::monotonic_ns());
+    let (hpet, tsc) = (h1 - h0, t1 - t0);
+    assert!(hpet > tsc * 3 / 4 && hpet < tsc * 5 / 4, "HPET says {} ns, TSC says {} ns", hpet, tsc);
 }
