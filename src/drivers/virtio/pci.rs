@@ -42,7 +42,7 @@ pub fn read_capabilty(d: &crate::pci::Device) -> Option<Vec<Virtio>>
             let bar = d.read8(off+4);
             let offset = d.read(off+8);
             let length = d.read(off+12);
-            let notify = d.read(off+16);
+            let notify = if cfg == 2 { d.read(off+16)} else {0};
             let  v = Virtio {
                 cap_vndr: cap_v,
                 cap_next:cap_n,
@@ -59,7 +59,7 @@ pub fn read_capabilty(d: &crate::pci::Device) -> Option<Vec<Virtio>>
 
 }
 
-pub fn map(d:&crate::pci::Device,c: Vec<Virtio>) -> Option<VirtioPci>
+pub fn map(d:&crate::pci::Device,c: &Vec<Virtio>) -> Option<VirtioPci>
 {
     let mut common = 0;
     let mut notify = 0;
@@ -67,7 +67,7 @@ pub fn map(d:&crate::pci::Device,c: Vec<Virtio>) -> Option<VirtioPci>
     let mut device_cfg = 0;
     let mut notify_mult = 0;
     for v in c{
-        let phys_addr = d.bar(v.bar);
+        let phys_addr = d.bar_address(v.bar)? + v.offset as u64;
         let virtual_addr = ioremap(phys_addr as u64, v.length as u64, Uncached).ok()?;
 
         match v.cfg_type{
