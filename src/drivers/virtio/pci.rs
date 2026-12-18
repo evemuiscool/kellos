@@ -22,20 +22,20 @@ pub fn find(device_id: u16) -> Option<crate::pci::Device>
     Some(device)
 }
 
-pub fn read_capabilty(d: crate::pci::Device) -> Option<Vec<Virtio>>
+pub fn read_capabilty(d: &crate::pci::Device) -> Option<Vec<Virtio>>
 {
     let capabilites = d.capabilities();
     let mut virt = Vec::new();
-    for i in &capabilites
+    for (id,off) in &capabilites
     {
-        if(i.0 == 0x09)
+        if(id == 0x09)
         {
-            let cap_v = d.read(0) as u8;
-            let cap_n = d.read(1) as u8;
-            let cfg = d.read(3) as u8 ;
-            let bar = d.read(4) as u8;
-            let offset = d.read(8);
-            let length = d.read(12);
+            let cap_v = d.read8(off+0) as u8;
+            let cap_n = d.read8(off+1) as u8;
+            let cfg = d.read8(off+3) as u8 ;
+            let bar = d.read8(off+4) as u8;
+            let offset = d.read(off+8);
+            let length = d.read(off+12);
             let  v = Virtio {
                 cap_vndr: cap_v,
                 cap_next:cap_n,
