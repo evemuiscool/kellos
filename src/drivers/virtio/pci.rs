@@ -1,8 +1,5 @@
 use alloc::vec::{self, Vec};
 
-use crate::pipe::new;
-
-
 pub struct Virtio{
     cap_vndr: u8,
     cap_next: u8,
@@ -28,12 +25,12 @@ pub fn read_capabilty(d: &crate::pci::Device) -> Option<Vec<Virtio>>
     let mut virt = Vec::new();
     for (id,off) in capabilites
     {
-        if(id == 0x09)
+        if id == 0x09
         {
-            let cap_v = d.read8(off+0) as u8;
-            let cap_n = d.read8(off+1) as u8;
-            let cfg = d.read8(off+3) as u8 ;
-            let bar = d.read8(off+4) as u8;
+            let cap_v = d.read8(off+0);
+            let cap_n = d.read8(off+1);
+            let cfg = d.read8(off+3);
+            let bar = d.read8(off+4);
             let offset = d.read(off+8);
             let length = d.read(off+12);
             let  v = Virtio {
