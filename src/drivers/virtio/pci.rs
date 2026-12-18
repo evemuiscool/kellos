@@ -26,7 +26,7 @@ pub fn read_capabilty(d: &crate::pci::Device) -> Option<Vec<Virtio>>
 {
     let capabilites = d.capabilities();
     let mut virt = Vec::new();
-    for (id,off) in &capabilites
+    for (id,off) in capabilites
     {
         if(id == 0x09)
         {
