@@ -108,7 +108,7 @@ impl Net {
         let Some(ifc) = self.iface(index) else { return };
         // Martians: 127/8 only on loopback.
         if index != LO && (src[0] == 127 || dst[0] == 127) { self.stats.ip_in_addr_errors += 1; return; }
-        let bcast = ifc.is_bcast4(dst) || pkttype == PACKET_BROADCAST && dst == [255; 4];
+        let bcast = dst == [255; 4] || ifc.is_bcast4(dst) && !self.is_local(&mapped(dst));
         let mcast = is_multicast(&mapped(dst));
         let for_us = self.is_local(&mapped(dst)) || bcast || (mcast && ifc.joined4(dst))
             // The kernel DHCP client takes unicast replies before the address is set.
@@ -204,7 +204,7 @@ impl Net {
         // Never about ICMP errors, fragments past the first, or to broadcast/unspecified.
         if orig[9] == PROTO_ICMP && orig.len() > 20 && !matches!(orig[(orig[0] & 0xf) as usize * 4], 0 | 8) { return; }
         if be16(orig, 6) & 0x1FFF != 0 || src == [0; 4] || is_multicast(&mapped(src)) || src == [255; 4] { return; }
-        if self.ifaces.iter().any(|i| i.is_bcast4(src)) { return; }
+        if self.is_bcast4(src) { return; }
         let Ok(d) = self.route(&mapped(src), None) else { return };
         let from = if self.is_local(&mapped(dst)) { dst } else { v4(&d.src).unwrap_or([0; 4]) };
         let n = orig.len().min(576 - 28);

@@ -65,7 +65,7 @@ impl Net {
             return Ok(Dest { ifindex: LO, next_hop: *dst, src, mtu, multi: false });
         }
         // Broadcast and multicast: out of `oif`, or the first running Ethernet interface.
-        let bcast = v4dst.is_some_and(|ip| ip == [255; 4] || self.ifaces.iter().any(|i| i.is_bcast4(ip)));
+        let bcast = v4dst.is_some_and(|ip| self.is_bcast4(ip));
         if bcast || is_multicast(dst) || (is_link_local6(dst) && v4dst.is_none()) {
             let ifc = match oif {
                 Some(i) => self.iface(i).ok_or(ENODEV)?,

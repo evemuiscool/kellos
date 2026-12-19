@@ -22,6 +22,9 @@ it makes through `/dev/net/tun` (`src/drivers/net/tun.rs`) and sets up with rtne
 Only TAP mode: IFF_TUN, IFF_VNET_HDR and multiqueue are refused, IFF_NAPI is accepted and
 does nothing, and IFF_NAPI_FRAGS is refused, so syzkaller goes on without it.
 
+There are no network namespaces, so fuzzed programs see the VM's real interfaces. A kcov
+kernel refuses to take eth0 down (EPERM): it carries syzkaller's own connection.
+
 ## Crashes
 
 syzkaller's `kellos` VM type recognises `KERNEL PANIC:`, symbolizes the `[bt]` lines and

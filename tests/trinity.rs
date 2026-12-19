@@ -106,3 +106,12 @@ fn sendfile_offsets_do_not_overflow() { expect_ok(&["repro_sendfile_off"]); }
 #[test_case]
 fn non_canonical_user_stack_is_sigbus() { expect_ok(&["repro_badstack"]); }
 
+/// An empty write to a full pipe (writev with an empty iovec) waited for 0 bytes of room
+/// and spun forever with interrupts off (syzkaller, "no output from test machine").
+#[test_case]
+fn empty_writes_to_a_full_pipe_return() { expect_ok(&["repro_pipefull"]); }
+
+/// With 127.0.0.1 set as lo's broadcast address (SIOCSIFBRDADDR), TCP to it was dropped
+/// as broadcast (syzkaller, "no output from test machine"): a local address wins.
+#[test_case]
+fn local_address_is_never_broadcast() { expect_ok(&["repro_lobcast"]); }

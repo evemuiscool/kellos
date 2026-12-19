@@ -109,8 +109,10 @@ pub fn read(p: &PipeRef, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
 
 /// Write everything (blocking while the pipe is full). Writing with no readers left
 /// raises SIGPIPE and fails with EPIPE. A signal after some bytes went in returns the
-/// count written so far.
+/// count written so far. An empty write does nothing and succeeds, like Linux: it must not
+/// wait for room in a full pipe (it would spin, needing none).
 pub fn write(p: &PipeRef, data: &[u8], nonblock: bool) -> Result<usize, i64> {
+    if data.is_empty() { return Ok(0); }
     let mut done = 0;
     loop {
         {

@@ -640,7 +640,7 @@ pub fn connect(id: u32, a: SockAddr) -> Result<bool, i64> {
                 });
             }
         }
-        if is_v4(&addr) && v4(&addr).is_some_and(|ip| n.ifaces.iter().any(|i| i.is_bcast4(ip))) && !n.sock(id)?.opts.broadcast
+        if is_v4(&addr) && v4(&addr).is_some_and(|ip| n.is_bcast4(ip)) && !n.sock(id)?.opts.broadcast
             && !n.sock(id)?.is_tcp() {
             return Err(EACCES);
         }
@@ -893,7 +893,7 @@ impl Net {
         };
         let dst = if is_any(&dst) && !matches!(s.kind, Kind::Raw) { if is_v4(&dst) { mapped([127, 0, 0, 1]) } else { LOOPBACK6 } } else { dst };
         let v4dst = is_v4(&dst);
-        let bcast = v4(&dst).is_some_and(|ip| ip == [255; 4] || self.ifaces.iter().any(|i| i.is_bcast4(ip)));
+        let bcast = v4(&dst).is_some_and(|ip| self.is_bcast4(ip));
         let s = self.sock(id)?;
         if bcast && !s.opts.broadcast && !(matches!(s.kind, Kind::Raw) && s.opts.hdrincl) { return Err(EACCES); }
         let mcast = is_multicast(&dst);

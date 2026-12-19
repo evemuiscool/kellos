@@ -199,6 +199,11 @@ impl Net {
         }
     }
     pub fn is_local(&self, a: &Addr) -> bool { self.local_iface(a).is_some() }
+    /// Is `ip` a broadcast address (of any interface)? Our own addresses never are, even
+    /// if one was also set as a broadcast address (SIOCSIFBRDADDR).
+    pub fn is_bcast4(&self, ip: Ip) -> bool {
+        ip == [255; 4] || !self.is_local(&mapped(ip)) && self.ifaces.iter().any(|i| i.is_bcast4(ip))
+    }
 
     // ---------------- IPv4 addresses ----------------
 
@@ -293,6 +298,10 @@ impl Net {
     // ---------------- up / down ----------------
 
     pub fn set_up(&mut self, index: u32, up: bool) -> Result<(), i64> {
+        // A fuzzed program must not cut the VM off from syzkaller: without network
+        // namespaces it has the real eth0.
+        #[cfg(kellos_kcov)]
+        if !up && index != LO && self.primary().is_some_and(|i| i.index == index) { return Err(EPERM); }
         let ifc = self.iface_mut(index).ok_or(ENODEV)?;
         if ifc.up() == up { return Ok(()); }
         if up { ifc.flags |= IFF_UP; } else { ifc.flags &= !IFF_UP; }
