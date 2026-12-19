@@ -58,6 +58,10 @@ int main(void) {
     check("hour 24", set(fd, 2030, 1, 1, 24, 0, 0), -EINVAL);
     check("year 1999", set(fd, 1999, 1, 1, 0, 0, 0), -EINVAL);
     check("year 2100", set(fd, 2100, 1, 1, 0, 0, 0), -EINVAL);
+    /* Syzkaller: converting these to a calendar year and month overflowed and panicked. */
+    struct rtc_time big_year = { 0, 0, 0, 1, 0, 0x7fffffff, 0, 0, 0 }, big_month = { 0, 0, 0, 1, 0x7fffffff, 130, 0, 0, 0 };
+    check("huge year", ioctl(fd, RTC_SET_TIME, &big_year), -EINVAL);
+    check("huge month", ioctl(fd, RTC_SET_TIME, &big_month), -EINVAL);
     check("bad pointer", ioctl(fd, RTC_RD_TIME, (void *)8), -14);  /* EFAULT */
     check("unknown ioctl", ioctl(fd, 0x7001, &t), -ENOTTY);
 

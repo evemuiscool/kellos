@@ -48,7 +48,7 @@ pub(crate) fn read_time() -> Option<RtcTime> {
        } // 12-hour mode
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 { return None; }
     let days = days_from_civil(2000 + y as i64, mo as u32, d as u32);
-    let tmYear = y + 100;
+    let tmYear = y as i32 + 100; // as i32 first: a bad chip can return more than 155
     let month = mo as i32 -1;
     let jan1 = days_from_civil(2000 + y as i64,1,1);
     let rtcTime =  RtcTime{tm_sec : s as i32,tm_min: mi as i32,tm_hour:h as i32,tm_mday: d as i32,tm_month: month as i32, tm_year: tmYear as i32,tm_wday: (days+4).rem_euclid(7) as i32,tm_yday:(days - jan1) as i32,tm_isdst: 0}; //rem_euclid ensures there is never a negative value if someone fucks with the clock and sets it before 1970. 
@@ -61,8 +61,9 @@ pub(crate) fn read_time() -> Option<RtcTime> {
 /// or the year isn't 2000-2099 (the chip keeps two digits).
 pub(crate) fn write_time(t: &RtcTime) -> Result<(), i64> {
     // Check everything before touching the chip: never half-write the clock.
-    let year = t.tm_year + 1900;
-    let month = t.tm_month + 1;
+    // Saturating: these come straight from the user, and a huge one is just out of range.
+    let year = t.tm_year.saturating_add(1900);
+    let month = t.tm_month.saturating_add(1);
     let month_days = match month {
         2 => if year % 4 == 0 { 29 } else { 28 }, // every 4th year is a leap year in 2000-2099
         4 | 6 | 9 | 11 => 30,
