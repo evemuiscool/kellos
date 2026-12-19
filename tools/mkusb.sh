@@ -102,7 +102,8 @@ if [ -n "${KELLOS_NVIDIA:-}" ]; then
   shopt -s nullglob
   fws=("$ROOT"/target/nvidia/gsp_*.bin "$ROOT"/target/nvidia/ucodes_*.bin)
   shopt -u nullglob
-  [ ${#fws[@]} -gt 0 ] || { echo "mkusb: no firmware in target/nvidia (run tools/build-nvidia.sh)" >&2; exit 1; }
+  fws+=("$ROOT/third_party/nvidia/LICENSE.firmware")   # it has to come with the files
+  [ ${#fws[@]} -gt 1 ] || { echo "mkusb: no firmware in target/nvidia (run tools/build-nvidia.sh)" >&2; exit 1; }
   for fw in "${fws[@]}"; do
     debugfs -w -R "rm $fwdir/$(basename "$fw")" "$out/ramdisk.img" >/dev/null 2>&1 || true
     debugfs -w -R "write $fw $fwdir/$(basename "$fw")" "$out/ramdisk.img" >/dev/null 2>&1
