@@ -62,6 +62,9 @@ they happen, and the default-tracking above still lets updates change `/etc`.
 
 ## Installing software
 
+The easy way is `kpkg install <name>` ([packages.md](packages.md)), which follows the
+layout below. By hand:
+
 - **One program**: put it in `/usr/local/bin` (on everyone's `PATH`, before
   `/bin` and `/usr/bin`, so it can override a built-in one).
 - **Shared libraries**: `/usr/local/lib` is searched by both dynamic linkers (musl's

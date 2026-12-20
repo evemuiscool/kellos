@@ -157,9 +157,13 @@ fn main() {
     // ... and the static disk tools (tools/build-disktools.sh), the same way.
     let disktools = user.join("prebuilt/disktools");
     println!("cargo:rerun-if-changed={}", disktools.display());
+    // ... and kpkg with ldconfig (tools/build-kpkg.sh).
+    let kpkg = user.join("prebuilt/kpkg");
+    println!("cargo:rerun-if-changed={}", kpkg.display());
+    if !kpkg.exists() { println!("cargo:warning=kpkg not built (run tools/build-kpkg.sh): no package manager in this image"); }
     let mut files = Vec::new();
     let mut links = Vec::new();
-    for tree in [&dynroot, &disktools] {
+    for tree in [&dynroot, &disktools, &kpkg] {
         let mut f = Vec::new();
         collect_files(tree, &mut f);
         for p in f {

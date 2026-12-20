@@ -80,8 +80,12 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     };
     let etc = tmpfs::add_dir(&r, "etc", 0o755);
     ETC_DEFAULTS.lock().clear();
+    // `name` may be in a subdirectory of /etc ("kpkg/repos").
     let f = |name: &'static str, data: &'static [u8]| {
-        tmpfs::add_static(&etc, name, 0o644, data);
+        let mut parts: Vec<&str> = name.split('/').collect();
+        let file = parts.pop().unwrap();
+        let dir = parts.iter().fold(etc.clone(), |d, c| tmpfs::add_dir(&d, c, 0o755));
+        tmpfs::add_static(&dir, file, 0o644, data);
         ETC_DEFAULTS.lock().push((name, data));
     };
     f("motd", motd);
@@ -113,6 +117,12 @@ PROMPT_COMMAND='history -a'
 alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
 [ -f ~/.bashrc ] && . ~/.bashrc
 "#);
+    // kpkg (docs/packages.md): where packages come from, and the key their lists must
+    // be signed with (the secret half is kept by whoever builds the packages).
+    f("kpkg/repos", b"# Package repositories for kpkg: one URL per line. Each one's list\n\
+# (index.json) must be signed by a key in /etc/kpkg/keys.\n\
+https://kellos.org/pkg/\n");
+    f("kpkg/keys/kellos.pub", include_bytes!("../../pkg/keys/kellos.pub"));
     tmpfs::add_dir(&etc, "profile.d", 0o755);
     // The DNS server comes from DHCP (option 6), so resolv.conf is generated, in /run
     // (/etc may be the data partition's).

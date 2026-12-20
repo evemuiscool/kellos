@@ -4,7 +4,8 @@ Kellos runs Debian's glibc programs unchanged. Small ones can go in the ramdisk
 (`tools/install-glibc.sh [img] /usr/bin/prog`); bigger ones, and anything you want to
 keep across Kellos updates, go on the data partition under `/opt/<name>`
 ([persistence.md](persistence.md)). Claude Code is one ([claude-code.md](claude-code.md));
-git is another.
+git is another. Packaged, they install on Kellos itself with `kpkg install git`
+([packages.md](packages.md)); the scripts below do it from Debian instead.
 
 ## git
 
@@ -55,7 +56,8 @@ from a login shell and from a plain environment (as Claude Code's Bash tool runs
 
 ## Notes for a package installer
 
-What installing Debian programs onto the data partition takes, learnt from git:
+What installing Debian programs onto the data partition takes, learnt from git (kpkg
+and its recipes, [packages.md](packages.md), follow these):
 
 - **Libraries:** put them in `/opt/<pkg>/lib` (or one shared directory), list the
   directory in `/etc/ld.so.conf.d/<pkg>.conf`, and regenerate `/etc/ld.so.cache`.

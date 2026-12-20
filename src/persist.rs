@@ -244,6 +244,17 @@ pub fn layout(data: &str) -> Result<String, &'static str> {
 pub fn sync_etc(data: &str, defaults: &[(&str, &[u8])]) -> Result<(usize, usize), &'static str> {
     let (mut installed, mut kept) = (0, 0);
     for (name, new) in defaults {
+        // A default in a subdirectory ("kpkg/repos"): make its directories, in /etc
+        // and in .kellos-defaults.
+        let mut dir = String::new();
+        for c in name.split('/').rev().skip(1).collect::<Vec<_>>().into_iter().rev() {
+            if !dir.is_empty() { dir.push('/'); }
+            dir.push_str(c);
+            for base in ["etc", "etc/.kellos-defaults"] {
+                let p = format!("{}/{}/{}", data, base, dir);
+                if !exists(&p) { mkdir(&p, 0o755)?; }
+            }
+        }
         let file = format!("{}/etc/{}", data, name);
         let saved = format!("{}/etc/.kellos-defaults/{}", data, name);
         let side = format!("{}.kellos-new", file);

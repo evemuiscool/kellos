@@ -175,6 +175,53 @@ GPT
       fi
       # A writable copy: the test makes repositories in /root.
       cp --sparse=always "$git_img" "$OUT/git-run.img" ;;
+    pkg*)
+      # kpkg (tests/pkg.rs, docs/packages.md): a USB stick with a fresh KELLOS-DATA
+      # partition whose /etc/kpkg points at test repositories, target/test-pkg-repo/,
+      # signed by target/test-pkg.key and served over HTTPS at 10.0.2.100 by
+      # pkg/test/serve.py, with a certificate from a test CA (target/pkg-tls) that the
+      # stick's /etc/kpkg/ca trusts. a: hello 1.0 (pkg/test), ca-certificates and git
+      # (pkg/recipes); b: hello 2.0 and the same; c: b with its list changed after
+      # signing; d: b with hello's package changed after signing.
+      KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
+      [ -w /dev/kvm ] && use_kvm=1
+      [ -x "$ROOT/user/prebuilt/kpkg/usr/bin/kpkg" ] || { echo "runner: no kpkg in the image: run tools/build-kpkg.sh, then build again" >&2; exit 1; }
+      pkg_repo="$ROOT/target/test-pkg-repo"; pkg_key="$ROOT/target/test-pkg.key"
+      if [ ! -f "$pkg_repo/d/index.json" ] || [ -n "$(find "$ROOT/pkg/test" "$ROOT/pkg/recipes" "$ROOT/pkg/kpkg/src" "$ROOT/tools/pkg-build.sh" /usr/bin/git -newer "$pkg_repo/d/index.json" | head -1)" ]; then
+        rm -rf "$pkg_repo"
+        HELLO_VERSION=1.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/a" "$ROOT/pkg/test/hello.sh" \
+          "$ROOT/pkg/recipes/ca-certificates.sh" "$ROOT/pkg/recipes/git.sh" >/dev/null || { echo "runner: building the test packages failed" >&2; exit 1; }
+        HELLO_VERSION=2.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/b" "$ROOT/pkg/test/hello.sh" >/dev/null
+        cp "$pkg_repo"/a/ca-certificates_* "$pkg_repo"/a/git_* "$pkg_repo/b/"
+        kr="$ROOT/target/kpkg-host/release/kpkg-repo"
+        [ -f "$pkg_key" ] || "$kr" keygen "$pkg_key" >/dev/null
+        "$kr" index "$pkg_repo/a" "$pkg_key" >/dev/null
+        "$kr" index "$pkg_repo/b" "$pkg_key" >/dev/null
+        cp -r "$pkg_repo/b" "$pkg_repo/c"; sed -i 's/Says hello/Says HELLO/' "$pkg_repo/c/index.json"
+        cp -r "$pkg_repo/b" "$pkg_repo/d"; printf X | dd of="$pkg_repo/d/hello_2.0.kpkg" bs=1 seek=100 conv=notrunc 2>/dev/null
+      fi
+      bash "$ROOT/pkg/test/tls.sh" "$ROOT/target/pkg-tls" 10.0.2.100
+      pkg_img="$OUT/pkg-run.img"
+      rm -f "$pkg_img"
+      truncate -s 512M "$pkg_img"
+      PATH="$PATH:/sbin:/usr/sbin" sfdisk -q "$pkg_img" <<'GPT'
+label: gpt
+first-lba: 2048
+start=2048, size=1044480, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"
+GPT
+      PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA -E offset=$((2048 * 512)) "$pkg_img" $((1044480 / 8))
+      pkg_tmp="$(mktemp -d)"
+      echo "https://10.0.2.100/a/" > "$pkg_tmp/repos"
+      printf 'mkdir /root\nsif /root mode 040700\nmkdir /etc\nmkdir /etc/kpkg\nmkdir /etc/kpkg/keys\nmkdir /etc/kpkg/ca\nwrite %s /etc/kpkg/repos\nwrite %s /etc/kpkg/keys/test.pub\nwrite %s /etc/kpkg/ca/test.pem\n' \
+        "$pkg_tmp/repos" "$pkg_key.pub" "$ROOT/target/pkg-tls/ca.crt" > "$pkg_tmp/cmds"
+      PATH="$PATH:/sbin:/usr/sbin" debugfs -w -f "$pkg_tmp/cmds" "$pkg_img?offset=$((2048 * 512))" >/dev/null 2>&1
+      rm -rf "$pkg_tmp"
+      rm -f "$OUT/pkg-port"
+      python3 "$ROOT/pkg/test/serve.py" "$pkg_repo" "$ROOT/target/pkg-tls/server.crt" "$ROOT/target/pkg-tls/server.key" "$OUT/pkg-port" &
+      tls_pid=$!
+      for _ in $(seq 50); do [ -s "$OUT/pkg-port" ] && break; sleep 0.1; done
+      [ -s "$OUT/pkg-port" ] || { echo "runner: the test HTTPS server didn't start" >&2; exit 1; }
+      pkg_port=$(cat "$OUT/pkg-port") ;;
     persist*)
       # A USB stick with only a KELLOS-DATA partition (ext3, 4 KiB blocks, as the
       # installer makes it): fresh for persist1*, holding a file at its top level as
@@ -280,7 +327,7 @@ if $test_mode; then
       # the MSI-X test device. See tests/msi.rs.
       -device edu -device nvme,serial=kellos-msix)
   case "$name" in
-    igb*|nohw*|nettools*|wifi*) ;;
+    igb*|nohw*|nettools*|wifi*|pkg*) ;;
     *) q+=(-netdev user,id=net0 -device e1000,netdev=net0) ;;
   esac
   case "$name" in
@@ -359,6 +406,11 @@ if $test_mode; then
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$OUT/git-run.img,if=none,id=stick,format=raw,cache=unsafe"
           -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
+    pkg*)
+      q+=(-device qemu-xhci,id=xhci
+          -drive "file=$OUT/pkg-run.img,if=none,id=stick,format=raw,cache=unsafe"
+          -device usb-storage,bus=xhci.0,port=1,drive=stick
+          -netdev "user,id=net0,guestfwd=tcp:10.0.2.100:443-cmd:socat - TCP:127.0.0.1:$pkg_port" -device e1000,netdev=net0) ;;
     persist*)
       q+=(-device qemu-xhci,id=xhci
           -drive "file=$ROOT/target/test-persist.img,if=none,id=stick,format=raw,cache=unsafe"
@@ -467,6 +519,12 @@ if [ "$rc" = 33 ]; then
   case "$name" in
     sound*) python3 "$ROOT/tools/wavcheck.py" "$ROOT/target/test-sound.wav" 1000:600 1500:600 2500:600 \
               || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
+    pkg*)
+      # The test unmounts the stick at its end: the partition must be clean.
+      dd if="$OUT/pkg-run.img" of="$OUT/pkg-check.img" bs=512 skip=2048 count=1044480 status=none
+      PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$OUT/pkg-check.img" \
+        || { echo "runner: $name: the data partition is not clean after kpkg's work" >&2; exit 1; }
+      rm -f "$OUT/pkg-check.img" ;;
     fat*) "$ROOT/tools/fatcheck.sh" "$ROOT/target/test-fat.img" || { echo "runner: $name: the FAT partitions are not as the test left them" >&2; exit 1; } ;;
     selfhost*)
       # The kernel Kellos built: off the disk, into a boot image, and booted.
