@@ -8,12 +8,15 @@ mod ap;
 mod crypto;
 #[path = "../../../src/net/wifi/frame.rs"]
 mod frame;
+#[path = "../../../src/net/wifi/ibss.rs"]
+mod ibss;
 #[path = "../../../src/net/wifi/station.rs"]
 mod station;
 #[path = "../../../src/net/wifi/wpa.rs"]
 mod wpa;
 
 mod crypto_tests;
+mod ibss_tests;
 mod station_tests;
 mod intel;
 

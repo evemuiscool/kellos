@@ -547,6 +547,7 @@ pub fn close(id: u32) {
         super::bump();
         Ok(())
     });
+    super::genetlink::closed(id);
     super::poll();
 }
 
@@ -731,6 +732,8 @@ pub fn send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, src: Option<
                 if matches!(r, Ok(Some(_))) { n.tcp_push(id); }
                 r
             }
+            // Generic netlink families may sleep: answered below, without the lock.
+            Kind::Netlink { .. } if s.protocol == super::netlink::NETLINK_GENERIC => Ok(Some(data.len())),
             Kind::Netlink { .. } => {
                 super::netlink::request(n, id, data);
                 Ok(Some(data.len()))
@@ -750,6 +753,9 @@ pub fn send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, src: Option<
             _ => n.dgram_send(id, data, to, flags, src).map(Some),
         }
     });
+    if r.is_ok() && with(|n| Ok(n.sock(id)?.protocol == super::netlink::NETLINK_GENERIC && matches!(n.sock(id)?.kind, Kind::Netlink { .. }))).unwrap_or(false) {
+        super::genetlink::request(id, data);
+    }
     super::poll();
     r
 }
