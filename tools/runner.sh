@@ -182,17 +182,19 @@ GPT
       # pkg/test/serve.py, with a certificate from a test CA (target/pkg-tls) that the
       # stick's /etc/kpkg/ca trusts. a: hello 1.0 (pkg/test), ca-certificates and git
       # (pkg/recipes); b: hello 2.0 and the same; c: b with its list changed after
-      # signing; d: b with hello's package changed after signing.
+      # signing; d: b with hello's package changed after signing. a and b also hold
+      # hello-native (pkg/test), a native Kellos program with its own library.
+      case "$name" in pkg_rust*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
       [ -w /dev/kvm ] && use_kvm=1
       [ -x "$ROOT/user/prebuilt/kpkg/usr/bin/kpkg" ] || { echo "runner: no kpkg in the image: run tools/build-kpkg.sh, then build again" >&2; exit 1; }
       pkg_repo="$ROOT/target/test-pkg-repo"; pkg_key="$ROOT/target/test-pkg.key"
       if [ ! -f "$pkg_repo/d/index.json" ] || [ -n "$(find "$ROOT/pkg/test" "$ROOT/pkg/recipes" "$ROOT/pkg/kpkg/src" "$ROOT/tools/pkg-build.sh" /usr/bin/git -newer "$pkg_repo/d/index.json" | head -1)" ]; then
         rm -rf "$pkg_repo"
-        HELLO_VERSION=1.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/a" "$ROOT/pkg/test/hello.sh" \
+        HELLO_VERSION=1.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/a" "$ROOT/pkg/test/hello.sh" "$ROOT/pkg/test/hello-native.sh" \
           "$ROOT/pkg/recipes/ca-certificates.sh" "$ROOT/pkg/recipes/git.sh" >/dev/null || { echo "runner: building the test packages failed" >&2; exit 1; }
         HELLO_VERSION=2.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/b" "$ROOT/pkg/test/hello.sh" >/dev/null
-        cp "$pkg_repo"/a/ca-certificates_* "$pkg_repo"/a/git_* "$pkg_repo/b/"
+        cp "$pkg_repo"/a/ca-certificates_* "$pkg_repo"/a/git_* "$pkg_repo"/a/hello-native_* "$pkg_repo/b/"
         kr="$ROOT/target/kpkg-host/release/kpkg-repo"
         [ -f "$pkg_key" ] || "$kr" keygen "$pkg_key" >/dev/null
         "$kr" index "$pkg_repo/a" "$pkg_key" >/dev/null
@@ -200,18 +202,29 @@ GPT
         cp -r "$pkg_repo/b" "$pkg_repo/c"; sed -i 's/Says hello/Says HELLO/' "$pkg_repo/c/index.json"
         cp -r "$pkg_repo/b" "$pkg_repo/d"; printf X | dd of="$pkg_repo/d/hello_2.0.kpkg" bs=1 seek=100 conv=notrunc 2>/dev/null
       fi
+      # pkg_rust*: the native Rust toolchain (pkg/recipes/rust.sh) from repository r,
+      # built from the Kellos toolchain's dist tarballs when they are newer; 3 GiB of
+      # RAM (rustc) and a 2 GiB stick.
+      pkg_sectors=1044480 pkg_list=a
+      case "$name" in
+        pkg_rust*)
+          mem=3G pkg_sectors=4186112 pkg_list=r
+          . "$ROOT/tools/lib/config.sh" "$ROOT"
+          if [ ! -f "$pkg_repo/r/index.json" ] || [ -n "$(find "$KELLOS_TOOLCHAIN_DIST" "$ROOT/pkg/recipes/rust.sh" -newer "$pkg_repo/r/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/r"
+            bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/r" --key "$pkg_key" "$ROOT/pkg/recipes/rust.sh" >/dev/null \
+              || { echo "runner: building the rust package failed (KELLOS_TOOLCHAIN_DIST)" >&2; exit 1; }
+          fi ;;
+      esac
       bash "$ROOT/pkg/test/tls.sh" "$ROOT/target/pkg-tls" 10.0.2.100
       pkg_img="$OUT/pkg-run.img"
       rm -f "$pkg_img"
-      truncate -s 512M "$pkg_img"
-      PATH="$PATH:/sbin:/usr/sbin" sfdisk -q "$pkg_img" <<'GPT'
-label: gpt
-first-lba: 2048
-start=2048, size=1044480, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"
-GPT
-      PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA -E offset=$((2048 * 512)) "$pkg_img" $((1044480 / 8))
+      truncate -s $(( (pkg_sectors + 4096) * 512 )) "$pkg_img"
+      printf 'label: gpt\nfirst-lba: 2048\nstart=2048, size=%s, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"\n' "$pkg_sectors" |
+        PATH="$PATH:/sbin:/usr/sbin" sfdisk -q "$pkg_img"
+      PATH="$PATH:/sbin:/usr/sbin" mkfs.ext3 -q -F -b 4096 -L KELLOS-DATA -E offset=$((2048 * 512)) "$pkg_img" $((pkg_sectors / 8))
       pkg_tmp="$(mktemp -d)"
-      echo "https://10.0.2.100/a/" > "$pkg_tmp/repos"
+      echo "https://10.0.2.100/$pkg_list/" > "$pkg_tmp/repos"
       printf 'mkdir /root\nsif /root mode 040700\nmkdir /etc\nmkdir /etc/kpkg\nmkdir /etc/kpkg/keys\nmkdir /etc/kpkg/ca\nwrite %s /etc/kpkg/repos\nwrite %s /etc/kpkg/keys/test.pub\nwrite %s /etc/kpkg/ca/test.pem\n' \
         "$pkg_tmp/repos" "$pkg_key.pub" "$ROOT/target/pkg-tls/ca.crt" > "$pkg_tmp/cmds"
       PATH="$PATH:/sbin:/usr/sbin" debugfs -w -f "$pkg_tmp/cmds" "$pkg_img?offset=$((2048 * 512))" >/dev/null 2>&1
@@ -521,7 +534,7 @@ if [ "$rc" = 33 ]; then
               || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
     pkg*)
       # The test unmounts the stick at its end: the partition must be clean.
-      dd if="$OUT/pkg-run.img" of="$OUT/pkg-check.img" bs=512 skip=2048 count=1044480 status=none
+      dd if="$OUT/pkg-run.img" of="$OUT/pkg-check.img" bs=512 skip=2048 count="$pkg_sectors" status=none
       PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$OUT/pkg-check.img" \
         || { echo "runner: $name: the data partition is not clean after kpkg's work" >&2; exit 1; }
       rm -f "$OUT/pkg-check.img" ;;

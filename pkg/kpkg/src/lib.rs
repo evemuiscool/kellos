@@ -33,9 +33,9 @@ pub struct Manifest {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<Dep>,
-    /// What its programs need to run: "static", "glibc" (Debian's, in the ramdisk),
-    /// "musl" or "kellos" (the Kellos libc). Informational, except "glibc", which kpkg
-    /// checks is there.
+    /// What its programs need to run: "static" (or empty), "glibc" (Debian's), "musl",
+    /// or "kellos" (the Kellos C library, for native Kellos programs). kpkg refuses a
+    /// package whose runtime's dynamic linker isn't there ([`runtime_loader`]).
     #[serde(default)]
     pub runtime: String,
     /// Files under /etc that the user may edit: an upgrade keeps an edited one and puts
@@ -83,6 +83,7 @@ impl Manifest {
             if !valid_name(&d.name) { return Err(format!("{}: bad dependency name {:?}", self.name, d.name)); }
             if let Some(m) = &d.min { if !valid_version(m) { return Err(format!("{}: bad version {:?} for {}", self.name, m, d.name)); } }
         }
+        runtime_loader(&self.runtime).map_err(|e| format!("{}: {}", self.name, e))?;
         for c in &self.conffiles {
             if !c.starts_with("etc/") || check_path(&self.name, c, false) != Ok(Place::Etc) {
                 return Err(format!("{}: conffile {:?} is not a file kpkg may put in /etc", self.name, c));
@@ -144,12 +145,26 @@ pub fn check_path(name: &str, path: &str, is_dir: bool) -> Result<Place, String>
     match parts.as_slice() {
         ["opt", n, ..] if *n == name => Ok(Place::Opt),
         ["usr", "local", _, ..] => Ok(Place::Local),
-        ["etc", "profile.d" | "ld.so.conf.d" | "ssl", _, ..] => Ok(Place::Etc),
+        ["etc", "profile.d" | "ld.so.conf.d" | "ld-kellos-x86_64.path.d" | "ssl", _, ..] => Ok(Place::Etc),
         ["etc", n, _, ..] if *n == name => Ok(Place::Etc),
-        _ if above(&["opt", "usr", "usr/local", "etc", "etc/profile.d", "etc/ld.so.conf.d", "etc/ssl"]) => Ok(Place::Above),
+        _ if above(&["opt", "usr", "usr/local", "etc", "etc/profile.d", "etc/ld.so.conf.d",
+                     "etc/ld-kellos-x86_64.path.d", "etc/ssl"]) => Ok(Place::Above),
         ["etc", n] if *n == name && is_dir => Ok(Place::Above),
         _ => Err(format!("{:?}: a package named {} may only install into /opt/{}, /usr/local, \
-                          /etc/{}, /etc/profile.d, /etc/ld.so.conf.d and /etc/ssl", path, name, name, name)),
+                          /etc/{}, /etc/profile.d, /etc/ld.so.conf.d, /etc/ld-kellos-x86_64.path.d \
+                          and /etc/ssl", path, name, name, name)),
+    }
+}
+
+/// The dynamic linker (relative to /) a runtime needs, or None if it needs none;
+/// Err for a runtime kpkg doesn't know.
+pub fn runtime_loader(runtime: &str) -> Result<Option<&'static str>, String> {
+    match runtime {
+        "" | "static" => Ok(None),
+        "glibc" => Ok(Some("lib64/ld-linux-x86-64.so.2")),
+        "musl" => Ok(Some("lib/ld-musl-x86_64.so.1")),
+        "kellos" => Ok(Some("lib/ld-kellos-x86_64.so.1")),
+        r => Err(format!("unknown runtime {:?} (static, glibc, musl, kellos)", r)),
     }
 }
 
@@ -191,6 +206,9 @@ mod tests {
         assert_eq!(check_path("git", "usr/local/bin", true), Ok(Place::Local));
         assert_eq!(check_path("git", "etc/ld.so.conf.d/opt-git.conf", false), Ok(Place::Etc));
         assert_eq!(check_path("git", "etc/git/config", false), Ok(Place::Etc));
+        assert_eq!(check_path("x", "etc/ld-kellos-x86_64.path.d/x.path", false), Ok(Place::Etc));
+        assert_eq!(check_path("x", "etc/ld-kellos-x86_64.path.d", true), Ok(Place::Above));
+        assert!(check_path("x", "etc/ld-kellos-x86_64.path", false).is_err());
         assert_eq!(check_path("git", "etc/git", true), Ok(Place::Above));
         assert_eq!(check_path("git", "usr/local", true), Ok(Place::Above));
         assert_eq!(check_path("git", "etc", true), Ok(Place::Above));

@@ -20,7 +20,7 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Wired Ethernet (Intel), Wi-Fi (Realtek RTL8192EE), IPv4 and IPv6 ✅
 - Builds its own kernel ✅
 - File permission checks and set-user-ID programs ✅
-- Package manager: `kpkg install git` from signed repositories ([docs/packages.md](docs/packages.md)) ✅
+- Package manager, kpkg: native and Linux programs from signed repositories ✅
 
 The full list, with what doesn't work yet, is at **[kellos.org/features](https://kellos.org/features.html)**.
 

@@ -67,7 +67,7 @@ fn a_setup() {
 #[test_case]
 fn b_update_and_search() {
     let (st, out) = sh("kpkg update && kpkg search HELLO && kpkg list -a\nexit $?\n");
-    expect(&out, &["https://10.0.2.100/a/: 3 packages", "hello ", "Says hello", "git "]);
+    expect(&out, &["https://10.0.2.100/a/: 4 packages", "hello ", "Says hello", "git "]);
     assert_eq!(st, exited(0), "{}", out);
 }
 
@@ -101,6 +101,22 @@ fn e_git_and_its_dependency() {
         git init -q -b main; git config user.name Kellos; git config user.email kellos@example.invalid\n\
         echo one > a; git add a; git commit -q -m first-commit; git log --oneline\nexit 0\n");
     expect(&out, &["ca-certificates 2", "(new)", "installed ca-certificates", "installed git", "git version 2.", "first-commit"]);
+    assert_eq!(st, exited(0), "{}", out);
+}
+
+/// A native Kellos program (the Kellos C library) whose own library is found through
+/// the path file its package put in /etc/ld-kellos-x86_64.path.d; refused while the
+/// Kellos dynamic linker is missing. kpkg itself is native too, so it runs then.
+#[test_case]
+fn e2_native_package() {
+    let (st, out) = sh("mv /lib/ld-kellos-x86_64.so.1 /lib/ld-kellos.away\n\
+        kpkg install hello-native\necho rc=$?\nmv /lib/ld-kellos.away /lib/ld-kellos-x86_64.so.1\n\
+        kpkg install hello-native || exit 1\nhello-native || exit 1\n\
+        cat /etc/ld-kellos-x86_64.path.d/hello-native.path\n\
+        kpkg remove hello-native || exit 1\n\
+        [ ! -e /etc/ld-kellos-x86_64.path.d/hello-native.path ] && [ ! -e /opt/hello-native ] && echo native-gone\nexit 0\n");
+    expect(&out, &["needs the Kellos C library", "rc=1", "installed hello-native 1.0",
+                   "hello native Kellos, from libkgreet.so", "/opt/hello-native/lib", "native-gone"]);
     assert_eq!(st, exited(0), "{}", out);
 }
 

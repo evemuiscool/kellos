@@ -232,7 +232,7 @@ kernel image as `/lib/ld-kellos-x86_64.so.1`). Its differences from musl:
 | `libc.so` (the dynamic linker) | carries the note too (it is a program when run as a command) | no note |
 | System call numbers | from `src/abi/kellos.tbl`, in C and in the assembly that had literal numbers (`clone`, `vfork`, `__restore_rt`, `__unmapself`, `__set_thread_area`) | Linux's |
 | Dynamic linker | `/lib/ld-kellos-x86_64.so.1` | `/lib/ld-musl-x86_64.so.1` |
-| Library path file | `/etc/ld-kellos-x86_64.path` | `/etc/ld-musl-x86_64.path` |
+| Library path file | `/etc/ld-kellos-x86_64.path`, then every `/etc/ld-kellos-x86_64.path.d/*.path` in name order (packages add their library directories there: [packages.md](packages.md)) | `/etc/ld-musl-x86_64.path` |
 | gcc wrapper | `kellos-gcc` | `musl-gcc` |
 
 So a program linked against it is a Kellos program with nothing added to it:

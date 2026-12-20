@@ -224,6 +224,22 @@ impl Ctx {
             println!("{}", if upgrade_all { "everything is up to date" } else { "already installed: nothing to do" });
             return Ok(());
         }
+        // Nothing that can't run here: its C library's dynamic linker must be there.
+        for s in &plan {
+            let m = s.manifest();
+            if let Some(ld) = kpkg::runtime_loader(&m.runtime)? {
+                if self.on_kellos() && !self.p(ld).exists() {
+                    let what = match m.runtime.as_str() {
+                        "glibc" => "glibc (tools/install-glibc.sh)",
+                        "kellos" => "the Kellos C library",
+                        _ => "musl",
+                    };
+                    let msg = format!("{} needs {}, whose /{} this Kellos doesn't have", m.name, what, ld);
+                    if !self.force { return Err(format!("{} (--force installs it anyway)", msg)); }
+                    self.notes.push(msg);
+                }
+            }
+        }
         for s in &plan {
             let m = s.manifest();
             match installed.get(&m.name) {
@@ -241,9 +257,6 @@ impl Ctx {
         }
         for (s, f) in plan.iter().zip(files) {
             let m = s.manifest();
-            if m.runtime == "glibc" && self.on_kellos() && !exists(&self.p("lib64/ld-linux-x86-64.so.2")) {
-                self.notes.push(format!("{} needs glibc, which this Kellos doesn't have (tools/install-glibc.sh)", m.name));
-            }
             let explicit = explicit.contains(&m.name);
             self.install_one(&f, m, explicit, installed.get(&m.name))?;
             println!("installed {} {}", m.name, m.version);

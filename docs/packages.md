@@ -26,16 +26,43 @@ A package named `<name>` may install only into:
 |---|---|
 | `/opt/<name>/` | its own tree: programs, libraries, data. Replaced whole on upgrade |
 | `/usr/local/...` | links to its programs (`/usr/local/bin/git -> /opt/git/bin/git`) |
-| `/etc/<name>/`, `/etc/profile.d/`, `/etc/ld.so.conf.d/`, `/etc/ssl/` | configuration |
+| `/etc/<name>/`, `/etc/profile.d/`, `/etc/ld.so.conf.d/`, `/etc/ld-kellos-x86_64.path.d/`, `/etc/ssl/` | configuration |
 
 Anything else in a package (`/etc/passwd`, `/usr/bin`, `..`) is refused, both when
 the repository is built and when kpkg installs it. Setuid and setgid bits are dropped,
 and nothing is written through a symbolic link.
 
-Programs linked against Debian's glibc find their libraries through `/etc/ld.so.cache`.
-A package lists its library directory in `/etc/ld.so.conf.d/<name>.conf`, and kpkg runs
-`/sbin/ldconfig` (Debian's, static, in the ramdisk) after every change (see
-[software.md](software.md), "Notes for a package installer").
+## Native Kellos programs and Linux ones
+
+A package says what its programs need in its manifest's `runtime`. kpkg refuses to
+install it if that C library's dynamic linker isn't there (`--force` installs it
+anyway):
+
+| runtime | programs | dynamic linker | where their libraries are found |
+|---|---|---|---|
+| `kellos` | native Kellos programs, on the Kellos C library ([abi.md](abi.md)) | `/lib/ld-kellos-x86_64.so.1` | `/etc/ld-kellos-x86_64.path.d/<name>.path` |
+| `glibc` | Debian's programs | `/lib64/ld-linux-x86-64.so.2` | `/etc/ld.so.conf.d/<name>.conf`, then `ldconfig` |
+| `musl` | Linux musl programs | `/lib/ld-musl-x86_64.so.1` | `/usr/local/lib`, or an rpath |
+| `static` | anything statically linked | none | |
+
+- **Native programs** (`runtime: kellos`): a package lists its library directories,
+  one per line, in `/etc/ld-kellos-x86_64.path.d/<name>.path`. The Kellos dynamic
+  linker reads those after `/etc/ld-kellos-x86_64.path`. An rpath of
+  `$ORIGIN/../lib` works too, and is what the Rust toolchain uses.
+  `pkg/test/hello-native.sh` is a small example built with `kellos-gcc`.
+  `pkg/recipes/rust.sh` packages the native Rust toolchain (`kpkg install rust`).
+- **Debian's programs** (`runtime: glibc`) find their libraries through
+  `/etc/ld.so.cache`. A package lists its library directory in
+  `/etc/ld.so.conf.d/<name>.conf`, and kpkg runs `/sbin/ldconfig` (Debian's, static,
+  in the ramdisk) after every change. See [software.md](software.md), "Notes for a
+  package installer".
+
+kpkg itself is a native Kellos program. `tools/build-kpkg.sh` cross-builds it for
+`x86_64-unknown-kellos`, statically linked against the Kellos C library, with the Kellos
+toolchain's stage 1 compiler. It does this the way the toolchain builds its own tools:
+the crates are vendored, their Linux code is enabled for Kellos by
+`tools/kellos-toolchain/rewrite-cfgs.py`, and the `libc` crate is the toolchain's Kellos
+port. Without the toolchain, it builds a static Linux (glibc) kpkg instead.
 
 ## Safety
 
@@ -82,7 +109,7 @@ is `.kpkg.json`, the manifest:
 ```
 
 The rest are paths relative to `/`. `depends` entries may have `"min": "<version>"`.
-`runtime` is `static`, `glibc` (kpkg warns if Kellos has no glibc), `musl` or `kellos`.
+`runtime` is `static`, `glibc`, `musl` or `kellos` (see above).
 Versions compare as runs of digits (numerically) and of everything else (byte by byte),
 so `1.9` < `1.10` and `1.0` < `1.0-1`.
 
@@ -94,7 +121,7 @@ file's name, size, SHA-256 and installed size) and `index.json.sig`.
 On the build machine (Debian):
 
     tools/build-kpkg.sh                       kpkg for the ramdisk, and kpkg-repo for the host
-    tools/pkg-build.sh --out REPO --key KEY pkg/recipes/git.sh pkg/recipes/ca-certificates.sh
+    tools/pkg-build.sh --out REPO --key KEY pkg/recipes/*.sh
 
 A recipe (`pkg/recipes/*.sh`) sets `pkg_name`, `pkg_version`, `pkg_summary`,
 `pkg_runtime`, `pkg_depends` and `pkg_conffiles`. It defines `build()`, which lays the
@@ -115,7 +142,10 @@ tree with `etc/kpkg/` in it.
 `cargo test --test pkg` (tests/pkg.rs) runs kpkg in QEMU on a USB stick's data
 partition. It uses test repositories served over HTTPS by the host (tools/runner.sh,
 `pkg*`), signed by a test key. The test covers updating, installing, upgrading with an
-edited conffile, git with its dependency and libraries, a list changed after signing,
-a package changed after signing, and removing. Afterwards the runner checks the
+edited conffile, a native package with its own library (and its refusal without the
+Kellos dynamic linker), git with its dependency and libraries, a list changed after
+signing, a package changed after signing, and removing. `cargo test --test pkg_rust`
+installs the native Rust toolchain package, and builds and runs a cargo project with
+it. Afterwards the runner checks the
 partition with `e2fsck`. `cargo test` in `pkg/kpkg` (from `/`, with
 `--manifest-path`) runs kpkg's own unit tests (versions, path rules, signatures, URLs).

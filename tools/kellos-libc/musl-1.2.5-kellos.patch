@@ -120,7 +120,7 @@ index 901dff6..deec7cb 100644
  weak void _init();
 diff --git a/include/kellos/abi.h b/include/kellos/abi.h
 new file mode 100644
-index 0000000..b0d0099
+index 0000000..c9875f8
 --- /dev/null
 +++ b/include/kellos/abi.h
 @@ -0,0 +1,56 @@
@@ -181,18 +181,75 @@ index 0000000..b0d0099
 +
 +#endif
 diff --git a/ldso/dynlink.c b/ldso/dynlink.c
-index 324aa85..0108a18 100644
+index 324aa85..4ad9ffd 100644
 --- a/ldso/dynlink.c
 +++ b/ldso/dynlink.c
-@@ -21,6 +21,7 @@
+@@ -19,8 +19,10 @@
+ #include <dlfcn.h>
+ #include <semaphore.h>
  #include <sys/membarrier.h>
++#include <dirent.h>
  #include "pthread_impl.h"
  #include "fork_impl.h"
 +#include "kellos_abi.h"	/* Kellos: libc.so is the dynamic linker, a program too */
  #include "dynlink.h"
  
  static size_t ldso_page_size;
-@@ -1140,9 +1141,9 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
+@@ -1052,6 +1054,53 @@ static void makefuncdescs(struct dso *p)
+ 	}
+ }
+ 
++/* Kellos: installed packages add library directories without editing the path file,
++ * one file each in /etc/ld-kellos-<arch>.path.d/ (*.path, read in name order after
++ * the main file; kpkg, docs/packages.md). Returns the combined search path. */
++static char *kellos_path_d(char *sys_path, const char *prefix, size_t prefix_len)
++{
++	char dir[prefix_len + 1 + sizeof "/etc/ld-kellos-" LDSO_ARCH ".path.d"];
++	snprintf(dir, sizeof dir, "%.*s/etc/ld-kellos-" LDSO_ARCH ".path.d",
++		(int)prefix_len, prefix);
++	DIR *d = opendir(dir);
++	if (!d) return sys_path;
++	char *names[64];
++	int n = 0, i, j;
++	struct dirent *de;
++	while (n < 64 && (de = readdir(d))) {
++		size_t l = strlen(de->d_name);
++		if (l <= 5 || de->d_name[0] == '.' || strcmp(de->d_name + l - 5, ".path")) continue;
++		if (!(names[n] = strdup(de->d_name))) break;
++		n++;
++	}
++	closedir(d);
++	for (i = 1; i < n; i++)
++		for (j = i; j > 0 && strcmp(names[j-1], names[j]) > 0; j--) {
++			char *t = names[j]; names[j] = names[j-1]; names[j-1] = t;
++		}
++	size_t len = strlen(sys_path);
++	char *out = malloc(len + 1);
++	if (out) memcpy(out, sys_path, len + 1);
++	for (i = 0; i < n; i++) {
++		char file[sizeof dir + 1 + strlen(names[i])];
++		snprintf(file, sizeof file, "%s/%s", dir, names[i]);
++		free(names[i]);
++		int fd = open(file, O_RDONLY|O_CLOEXEC);
++		struct stat st;
++		if (fd < 0) continue;
++		char *grown;
++		if (out && !fstat(fd, &st) && st.st_size < 65536
++		    && (grown = realloc(out, len + 2 + st.st_size))) {
++			out = grown;
++			out[len] = '\n';
++			if (read_loop(fd, out + len + 1, st.st_size) == st.st_size) len += 1 + st.st_size;
++			out[len] = 0;
++		}
++		close(fd);
++	}
++	return out ? out : sys_path;
++}
++
+ static struct dso *load_library(const char *name, struct dso *needed_by)
+ {
+ 	char buf[2*NAME_MAX+2];
+@@ -1140,9 +1189,9 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
  					prefix_len = 0;
  				}
  				char etc_ldso_path[prefix_len + 1
@@ -204,7 +261,16 @@ index 324aa85..0108a18 100644
  					(int)prefix_len, prefix);
  				fd = open(etc_ldso_path, O_RDONLY|O_CLOEXEC);
  				if (fd>=0) {
-@@ -1890,7 +1891,7 @@ void __dls3(size_t *sp, size_t *auxv)
+@@ -1158,6 +1207,8 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
+ 				} else if (errno != ENOENT) {
+ 					sys_path = "";
+ 				}
++				if (!sys_path) sys_path = "/lib:/usr/local/lib:/usr/lib";
++				sys_path = kellos_path_d(sys_path, prefix, prefix_len);
+ 			}
+ 			if (!sys_path) sys_path = "/lib:/usr/local/lib:/usr/lib";
+ 			fd = path_open(name, sys_path, buf, sizeof buf);
+@@ -1890,7 +1941,7 @@ void __dls3(size_t *sp, size_t *auxv)
  		}
  		argv[-1] = (void *)(argc - (argv-argv_orig));
  		if (!argv[0]) {

@@ -70,7 +70,8 @@ layout below. By hand:
 - **Shared libraries**: `/usr/local/lib` is searched by both dynamic linkers (musl's
   `/lib/ld-musl-x86_64.so.1` and the Kellos libc's `/lib/ld-kellos-x86_64.so.1`). For
   another directory, add a line to `/etc/ld-musl-x86_64.path` or
-  `/etc/ld-kellos-x86_64.path`.
+  `/etc/ld-kellos-x86_64.path`, or, for native Kellos programs, a file of your own
+  in `/etc/ld-kellos-x86_64.path.d/` (`<name>.path`, one directory per line).
 - **A toolchain or package with its own tree**: unpack it to `/opt/<name>`; login
   shells put every `/opt/*/bin` on `PATH`. Environment it needs goes in
   `/etc/profile.d/<name>.sh`, which login shells read.
