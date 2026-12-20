@@ -2,6 +2,8 @@
 
 unix-like OS coded in Rust with Linux-compatibility layer.
 
+**Website: [kellos.org](https://kellos.org)** · [Install](https://kellos.org/install.html) · [Open fuzzing bugs](https://kellos.org/fuzz/) · [Contributing](#contributing)
+
 Native rust and GCC toolchain is used to build the kernel.
 
 Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodified. See
@@ -298,6 +300,42 @@ mtools comes from `tools/get-mtools.sh` if it is not installed), `usbstick*` (a 
 stick with a log partition; the runner reads it back with `tools/usblog.py`).
 
 `cargo run` forwards host `localhost:8080` to guest port 80, `localhost:2323` to guest port 23 and `localhost:2222` to guest port 22.
+
+## Contributing
+
+Bug reports, hardware reports and pull requests are welcome.
+
+**Good places to start**
+
+- Any ❌ in the lists above. For something large, open an issue first so work isn't done twice.
+- A crash from [kellos.org/fuzz](https://kellos.org/fuzz/): each one comes with its report and, usually, a C reproducer.
+- Trying Kellos on real hardware. AMD graphics above all: the driver has never run on a card.
+
+**Reporting a bug**
+
+[Open an issue](https://github.com/evemuiscool/kellos/issues) with what you did, what
+happened, the commit or release, and your hardware (or the QEMU command). For a crash, add
+the kernel log: from a boot stick, `sudo tools/usblog.py`; in QEMU, `serial.log` from
+`./run-headless.sh`. Read a log before you post it: it can name your disks and network.
+
+**Sending a change**
+
+1. Fork the repository and make a branch from `master`.
+2. Set up the tree with `tools/build.sh --check`, then `tools/build.sh` ([Building and running](#building-and-running)).
+3. Make the change. Where Linux has the same feature, behave as Linux does, errno values included.
+4. Add a test: one file per area in `tests/`. A kernel crash gets a small C reproducer,
+   `user/c/repro_*.c`, run by `tests/trinity.rs`.
+5. Run the tests for what you touched, such as `cargo test --test disk`, then `cargo test`.
+   Some tests need optional parts, such as the Rust toolchain or NVIDIA's driver: say in the
+   pull request which ones you couldn't run.
+6. If a feature landed, update its line in this file, and `SYSCALLS.md` for system calls.
+7. Open a pull request that says what changed, why, and what you tested it on.
+
+Keep each pull request to one subject. Contributions are licensed GPL-2.0-only, like the
+rest of the kernel; don't paste code whose license doesn't allow that.
+
+The desktop is in [kellos-gui](https://github.com/evemuiscool/kellos-gui) and the fuzzing
+harness in [kellos-fuzz](https://github.com/evemuiscool/kellos-fuzz).
 
 ## License
 
