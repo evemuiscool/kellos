@@ -316,6 +316,7 @@ impl Net {
         if !up && index != LO && self.primary().is_some_and(|i| i.index == index) { return Err(EPERM); }
         let ifc = self.iface_mut(index).ok_or(ENODEV)?;
         if ifc.up() == up { return Ok(()); }
+        if up { if let Some(d) = &ifc.dev { d.can_up()?; } }
         if up { ifc.flags |= IFF_UP; } else { ifc.flags &= !IFF_UP; }
         crate::serial_println!("[net] {} {}", ifc.name, if up { "up" } else { "down" });
         if up {

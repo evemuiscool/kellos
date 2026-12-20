@@ -4,7 +4,7 @@
 //!
 //! Registered here: mem (1: mem 1, null 3, zero 5, full 7, random 8, urandom 9, kmsg 11),
 //! tty (4: tty0 0) and tty aux (5: tty 0, console 1, ptmx 2), pts (136; pty.rs), input (13: mice 63, eventN
-//! 64 + N; drivers/input), fb (29), misc (10: net/tun 200; drivers/net/tun.rs). C drivers register
+//! 64 + N; drivers/input), fb (29), misc (10: net/tun 200, rfkill 242; drivers/net/tun.rs). C drivers register
 //! through `register_dyn` (src/kc/chrdev.rs, dynamic majors from 254 down); future
 //! /dev/nvidia* (major 195) will come that way.
 use super::file::{File, FileOps, PollState, PollWait, SnapshotFile};

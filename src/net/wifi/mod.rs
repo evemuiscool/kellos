@@ -6,7 +6,11 @@
 //!   station.rs  scanning, joining, staying connected, data frames
 //!   mod.rs      this: the `Radio` trait drivers implement, a kernel thread per radio,
 //!               the `wlanN` interface and /dev/wifiN (programs: user/c/wifi.c)
+//!   ibss.rs     ad-hoc networks, the other thing a radio's thread can run
 //!   sim.rs, ap.rs  a simulated radio and access point for tests
+//!   hwsim.rs    simulated radios made from user space (MAC80211_HWSIM, for syzkaller)
+//!   nl80211.rs  the generic netlink family WiFi tools configure radios with
+//!   rfkill.rs   kill switches and /dev/rfkill
 //!
 //! The first four know nothing about the kernel and are also tested on the host, against
 //! ap.rs: tools/wifi-test/run.sh.
@@ -18,6 +22,10 @@
 pub mod ap;
 pub mod crypto;
 pub mod frame;
+pub mod hwsim;
+pub mod ibss;
+pub mod nl80211;
+pub mod rfkill;
 pub mod sim;
 pub mod station;
 pub mod wpa;
@@ -33,8 +41,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use frame::{Bss, Channel};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use frame::{Bss, Channel, Mac};
+use ibss::Ibss;
 use station::{Act, Caps, Link, Network, RxFrame, State, Station, TxFrame};
 
 /// A chipset driver. Called from the radio's own thread only; every call may sleep.
@@ -81,7 +90,11 @@ pub fn irq_wake() {
     IRQ_TASKLET.schedule();
 }
 
-enum Cmd { Scan, Connect(Network), Disconnect }
+enum Cmd { Scan, Connect(Network), Disconnect, JoinIbss(ibss::Params), LeaveIbss, Reset }
+
+/// nl80211 interface types we do.
+pub const IFTYPE_ADHOC: u32 = 1;
+pub const IFTYPE_STATION: u32 = 2;
 
 /// Between the radio's thread and everyone else.
 #[derive(Default)]
@@ -93,15 +106,42 @@ struct Shared {
     status: Status,
     networks: Vec<Bss>,
     scans: u64,
+    /// IFTYPE_STATION or IFTYPE_ADHOC.
+    iftype: u32,
+    /// The ad-hoc network joined (asked for: the thread may not have got to it yet).
+    ibss: Option<ibss::Params>,
+    /// Remove the radio: its thread switches it off and ends.
+    stop: bool,
+    /// Its kill switch is on.
+    blocked: bool,
 }
 
-struct Dev {
+/// A radio and its interface.
+pub struct Dev {
+    /// Its name when it was made (it may have been renamed since: `ifname()`).
     ifname: String,
-    driver: String,
+    pub driver: String,
+    /// Its /dev/wifiN.
+    pub slot: usize,
+    /// The wiphy index (nl80211), never reused.
+    pub phy: u32,
+    pub phy_name: String,
+    pub mac: Mac,
+    pub ghz5: bool,
+    pub ifindex: u32,
+    rfkill: AtomicU32,
+    /// The MAC80211_HWSIM radio id, for simulated radios.
+    pub hwsim: Option<u32>,
     shared: SpinLockNoIrq<Shared>,
 }
 
-static DEVS: SpinLockNoIrq<Vec<Arc<Dev>>> = SpinLockNoIrq::new(Vec::new());
+static DEVS: SpinLockNoIrq<Vec<Option<Arc<Dev>>>> = SpinLockNoIrq::new(Vec::new());
+static NEXT_PHY: AtomicU32 = AtomicU32::new(0);
+
+/// Every radio there is.
+pub fn devs() -> Vec<Arc<Dev>> { DEVS.lock().iter().flatten().cloned().collect() }
+pub fn by_ifindex(i: u32) -> Option<Arc<Dev>> { devs().into_iter().find(|d| d.ifindex == i) }
+pub fn by_phy(p: u32) -> Option<Arc<Dev>> { devs().into_iter().find(|d| d.phy == p) }
 
 pub fn now_ms() -> u64 { crate::time::monotonic_ns() / 1_000_000 }
 
@@ -155,19 +195,57 @@ impl NetDevice for WlanDev {
         let up = self.dev.shared.lock().carrier;
         (up != self.link).then(|| { self.link = up; up })
     }
+    fn can_up(&self) -> Result<(), i64> { if self.dev.shared.lock().blocked { Err(ERFKILL) } else { Ok(()) } }
 }
 
 /// Take over a radio a driver found: its thread starts the hardware, then adds `wlanN`
 /// and /dev/wifiN.
-pub fn add_radio(radio: Box<dyn Radio>) {
+pub fn add_radio(radio: Box<dyn Radio>) { spawn(radio, None); }
+
+/// How `add_radio_now` makes the interface.
+pub struct Opts {
+    /// Bring it up at once.
+    pub up: bool,
+    /// Run a DHCP client on it.
+    pub dhcp: bool,
+    pub hwsim: Option<u32>,
+    /// The wiphy's name, if not "phyN" (taken if nobody has it).
+    pub phy_name: Option<String>,
+}
+
+/// Add a radio that needs no starting to know its address (a simulated one), with its
+/// interface there when this returns.
+pub fn add_radio_now(radio: Box<dyn Radio>, opts: Opts) -> Result<Arc<Dev>, i64> {
+    let dev = register(&*radio, &radio.caps(), &opts)?;
+    spawn(radio, Some(dev.clone()));
+    Ok(dev)
+}
+
+fn spawn(radio: Box<dyn Radio>, dev: Option<Arc<Dev>>) {
     RUNNING.fetch_add(1, Ordering::Relaxed);
     crate::kthread::spawn("wifi", move || {
         let mut radio = radio;
-        run(&mut *radio);
+        run(&mut *radio, dev);
         radio.stop();
         RUNNING.fetch_sub(1, Ordering::Release);
         0
     });
+}
+
+/// Take a radio away: its interface and /dev/wifiN go now, its thread switches it off.
+pub fn remove(dev: &Arc<Dev>) {
+    {
+        let mut s = dev.shared.lock();
+        if s.stop { return; }
+        s.stop = true;
+        s.carrier = false;
+    }
+    WQ.wake_all();
+    let _ = net::with(|n| { n.remove_iface(dev.ifindex); Ok(()) });
+    rfkill::remove(dev.rfkill.load(Ordering::Relaxed));
+    if let Some(d) = DEVS.lock().get_mut(dev.slot) { *d = None; }
+    crate::vfs::devfs::remove_node(&format!("wifi{}", dev.slot));
+    SCAN_WQ.wake_all();
 }
 
 /// Before the machine restarts: leave the networks and switch the radios off. One left
@@ -184,79 +262,210 @@ pub fn stop() -> bool {
     false
 }
 
-fn register(radio: &dyn Radio, mac: [u8; 6]) -> Arc<Dev> {
-    let (dev, n) = {
-        let mut devs = DEVS.lock();
-        let n = devs.len();
-        let dev = Arc::new(Dev { ifname: format!("wlan{n}"), driver: radio.name(), shared: SpinLockNoIrq::new(Shared::default()) });
-        devs.push(dev.clone());
-        (dev, n)
+fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<Dev>, i64> {
+    let phy = NEXT_PHY.fetch_add(1, Ordering::Relaxed);
+    let phy_name = match &opts.phy_name {
+        Some(n) if !n.is_empty() && n.len() < 64 && !devs().iter().any(|d| &d.phy_name == n) => n.clone(),
+        _ => format!("phy{phy}"),
     };
-    let _ = net::with(|net| {
+    let dev = net::with(|net| {
+        // The lowest free wlanN, as Linux names them.
+        let name = (0..1000).map(|k| format!("wlan{k}")).find(|n| net.iface_by_name(n).is_none()).ok_or(ENFILE)?;
         let index = net.next_index();
-        let mut i = Iface::new(index, dev.ifname.clone(), Some(Box::new(WlanDev { dev: dev.clone(), mac, link: false })));
-        i.dhcp = Some(Dhcp::new(crate::syscall::rand_u64()));
+        let dev = {
+            let mut devs = DEVS.lock();
+            let slot = devs.iter().position(|d| d.is_none()).unwrap_or(devs.len());
+            let dev = Arc::new(Dev {
+                ifname: name.clone(), driver: radio.name(), slot, phy, phy_name: phy_name.clone(), mac: caps.mac, ghz5: caps.ghz5,
+                ifindex: index, rfkill: AtomicU32::new(u32::MAX), hwsim: opts.hwsim,
+                shared: SpinLockNoIrq::new(Shared { iftype: IFTYPE_STATION, ..Shared::default() }),
+            });
+            if slot == devs.len() { devs.push(Some(dev.clone())); } else { devs[slot] = Some(dev.clone()); }
+            dev
+        };
+        let mut i = Iface::new(index, name, Some(Box::new(WlanDev { dev: dev.clone(), mac: caps.mac, link: false })));
+        if opts.dhcp { i.dhcp = Some(Dhcp::new(crate::syscall::rand_u64())); }
         net.ifaces.push(i);
-        net.set_up(index, true)
-    });
+        net.changed();
+        Ok(dev)
+    })?;
+    // Its kill switch: blocking takes the interface down.
+    let weak = Arc::downgrade(&dev);
+    let (idx, blocked) = rfkill::add(rfkill::TYPE_WLAN, Arc::new(move |on| { if let Some(d) = weak.upgrade() { d.block(on); } }));
+    dev.rfkill.store(idx, Ordering::Relaxed);
+    if blocked { dev.block(true); }
+    if opts.up { let _ = net::with(|net| net.set_up(dev.ifindex, true)); }
     net::start_background(); // not running yet if this is the only network card
     static MAJOR: spin::Once<Option<u32>> = spin::Once::new();
     let major = *MAJOR.call_once(|| {
         let m = crate::vfs::chrdev::free_major(254, 234)?;
         crate::vfs::chrdev::register(m, "wifi", open).ok().map(|_| m)
     });
-    if let Some(m) = major { let _ = crate::vfs::devfs::add_char_node(&format!("wifi{n}"), 0o600, m, n as u32); }
-    dev
+    if let Some(m) = major { let _ = crate::vfs::devfs::add_char_node(&format!("wifi{}", dev.slot), 0o600, m, dev.slot as u32); }
+    Ok(dev)
+}
+
+impl Dev {
+    /// The interface's name now.
+    pub fn ifname(&self) -> String {
+        net::with(|n| Ok(n.iface(self.ifindex).map(|i| i.name.clone()))).ok().flatten().unwrap_or_else(|| self.ifname.clone())
+    }
+    /// Is the interface up?
+    pub fn is_up(&self) -> bool { net::with(|n| Ok(n.iface(self.ifindex).is_some_and(|i| i.up()))).unwrap_or(false) }
+    pub fn iftype(&self) -> u32 { self.shared.lock().iftype }
+    pub fn ibss(&self) -> Option<ibss::Params> { self.shared.lock().ibss.clone() }
+    pub fn networks(&self) -> Vec<Bss> { self.shared.lock().networks.clone() }
+    pub fn scans(&self) -> u64 { self.shared.lock().scans }
+    /// (connected, the network's name, its BSSID, channel) of the station.
+    pub fn link(&self) -> (bool, Vec<u8>, Mac, u32) {
+        let s = self.shared.lock();
+        let st = &s.status;
+        (st.ready != 0 && s.ibss.is_none(), st.ssid[..st.ssid_len as usize].to_vec(), st.bssid, st.channel)
+    }
+    pub fn removed(&self) -> bool { self.shared.lock().stop }
+
+    /// Become a station or an ad-hoc member: leaves whatever network there was.
+    pub fn set_iftype(&self, t: u32) -> Result<(), i64> {
+        if t != IFTYPE_STATION && t != IFTYPE_ADHOC { return Err(EOPNOTSUPP); }
+        let mut s = self.shared.lock();
+        if s.iftype == t { return Ok(()); }
+        s.iftype = t;
+        s.ibss = None;
+        drop(s);
+        self.command(Cmd::Reset);
+        Ok(())
+    }
+
+    pub fn join_ibss(&self, p: ibss::Params) -> Result<(), i64> {
+        let mut s = self.shared.lock();
+        if s.iftype != IFTYPE_ADHOC { return Err(EOPNOTSUPP); }
+        if s.ibss.is_some() { return Err(EALREADY); }
+        s.ibss = Some(p.clone());
+        drop(s);
+        self.command(Cmd::JoinIbss(p));
+        Ok(())
+    }
+
+    pub fn leave_ibss(&self) -> Result<(), i64> {
+        let mut s = self.shared.lock();
+        if s.iftype != IFTYPE_ADHOC { return Err(EOPNOTSUPP); }
+        if s.ibss.take().is_none() { return Err(ENOTCONN); }
+        drop(s);
+        self.command(Cmd::LeaveIbss);
+        Ok(())
+    }
+
+    pub fn scan(&self) { self.command(Cmd::Scan); }
+    pub fn connect(&self, n: Network) { self.command(Cmd::Connect(n)); }
+    pub fn disconnect(&self) { self.command(Cmd::Disconnect); }
+
+    /// Back to how it was made: a station on no network, interface down and named as at
+    /// first.
+    pub fn reset(&self) {
+        {
+            let mut s = self.shared.lock();
+            s.iftype = IFTYPE_STATION;
+            s.ibss = None;
+        }
+        self.command(Cmd::Reset);
+        let _ = net::with(|n| {
+            n.set_up(self.ifindex, false)?;
+            let renamed = n.iface(self.ifindex).is_some_and(|i| i.name != self.ifname);
+            if renamed && n.iface_by_name(&self.ifname).is_none() { n.rename(self.ifindex, &self.ifname)?; }
+            Ok(())
+        });
+    }
+
+    /// Its kill switch changed.
+    fn block(&self, on: bool) {
+        {
+            let mut s = self.shared.lock();
+            s.blocked = on;
+            if on { s.ibss = None; }
+        }
+        if on {
+            self.command(Cmd::Reset);
+            let _ = net::with(|n| n.set_up(self.ifindex, false));
+        }
+    }
 }
 
 // ---------------- the radio's thread ----------------
 
-/// Until `stop`, or the hardware doesn't start.
-fn run(radio: &mut dyn Radio) {
+/// Until `stop`, or the hardware doesn't start. `dev`: registered already.
+fn run(radio: &mut dyn Radio, dev: Option<Arc<Dev>>) {
     let name = radio.name();
     if let Err(e) = radio.start() {
         crate::serial_println!("[wifi] {}: {}", name, e);
+        if let Some(d) = dev { remove(&d); }
         return;
     }
     let caps = radio.caps();
-    crate::serial_println!("[wifi] {}: {}, {}{}", name, net::fmt_mac(caps.mac), if caps.ghz5 { "2.4 and 5 GHz" } else { "2.4 GHz" }, if caps.ht.is_some() { ", 802.11n" } else { "" });
-    let dev = register(radio, caps.mac);
-    let mut sta = Station::new(caps, random);
+    let dev = match dev {
+        Some(d) => d,
+        None => {
+            crate::serial_println!("[wifi] {}: {}, {}{}", name, net::fmt_mac(caps.mac), if caps.ghz5 { "2.4 and 5 GHz" } else { "2.4 GHz" }, if caps.ht.is_some() { ", 802.11n" } else { "" });
+            match register(radio, &caps, &Opts { up: true, dhcp: true, hwsim: None, phy_name: None }) {
+                Ok(d) => d,
+                Err(e) => { crate::serial_println!("[wifi] {}: no interface ({})", name, e); return; }
+            }
+        }
+    };
+    let mut sta = Station::new(caps.clone(), random);
+    let mut adhoc: Option<Ibss> = None;
     let mut rx = Vec::new();
     let mut watchdog = now_ms() + WATCHDOG_MS;
     loop {
         let irqs = IRQS.load(Ordering::Acquire);
-        if STOPPING.load(Ordering::Acquire) {
+        if STOPPING.load(Ordering::Acquire) || dev.shared.lock().stop {
+            if let Some(i) = &mut adhoc { i.leave(); act(&mut i.acts, radio, &dev, &mut Vec::new()); }
             sta.disconnect(now_ms());
-            act(&mut sta, radio, &dev, &mut Vec::new());
-            publish(&dev, &sta);
+            act(&mut sta.acts, radio, &dev, &mut Vec::new());
+            publish(&dev, &sta, adhoc.as_ref());
             return;
         }
         radio.poll(&mut rx);
         let mut to_stack = Vec::new();
         for f in rx.drain(..) {
-            sta.rx(now_ms(), &f);
-            act(&mut sta, radio, &dev, &mut to_stack);
+            match &mut adhoc {
+                Some(i) => { i.rx(now_ms(), &f); act(&mut i.acts, radio, &dev, &mut to_stack); }
+                None => { sta.rx(now_ms(), &f); act(&mut sta.acts, radio, &dev, &mut to_stack); }
+            }
         }
         loop {
             let Some(c) = dev.shared.lock().cmds.pop_front() else { break };
-            match c {
-                Cmd::Scan => sta.start_scan(now_ms()),
-                Cmd::Connect(n) => sta.connect(now_ms(), n),
-                Cmd::Disconnect => sta.disconnect(now_ms()),
+            if matches!(c, Cmd::JoinIbss(_) | Cmd::LeaveIbss | Cmd::Reset) {
+                if let Some(mut i) = adhoc.take() { i.leave(); act(&mut i.acts, radio, &dev, &mut to_stack); }
             }
-            act(&mut sta, radio, &dev, &mut to_stack);
+            match c {
+                Cmd::Scan if adhoc.is_none() => sta.start_scan(now_ms()),
+                Cmd::Connect(n) if adhoc.is_none() => sta.connect(now_ms(), n),
+                Cmd::Scan | Cmd::Connect(_) => {}
+                Cmd::Disconnect | Cmd::LeaveIbss | Cmd::Reset => sta.disconnect(now_ms()),
+                Cmd::JoinIbss(p) => {
+                    sta.disconnect(now_ms());
+                    act(&mut sta.acts, radio, &dev, &mut to_stack);
+                    adhoc = Some(Ibss::join(&caps, now_ms(), p, random));
+                }
+            }
+            act(&mut sta.acts, radio, &dev, &mut to_stack);
+            if let Some(i) = &mut adhoc { act(&mut i.acts, radio, &dev, &mut to_stack); }
         }
         if now_ms() >= sta.deadline() {
             sta.tick(now_ms());
-            act(&mut sta, radio, &dev, &mut to_stack);
+            act(&mut sta.acts, radio, &dev, &mut to_stack);
+        }
+        if let Some(i) = &mut adhoc {
+            if now_ms() >= i.deadline() { i.tick(now_ms()); act(&mut i.acts, radio, &dev, &mut to_stack); }
         }
         let mut full = false;
-        while sta.ready() {
+        while adhoc.is_some() || sta.ready() {
             if !radio.room() { full = true; break; }
             let Some(f) = dev.shared.lock().tx.pop_front() else { break };
-            sta.tx_eth(now_ms(), &f);
-            act(&mut sta, radio, &dev, &mut to_stack);
+            match &mut adhoc {
+                Some(i) => { i.tx_eth(&f); act(&mut i.acts, radio, &dev, &mut to_stack); }
+                None => { sta.tx_eth(now_ms(), &f); act(&mut sta.acts, radio, &dev, &mut to_stack); }
+            }
         }
         if now_ms() >= watchdog {
             radio.watchdog();
@@ -266,23 +475,25 @@ fn run(radio: &mut dyn Radio) {
             }
             watchdog = now_ms() + WATCHDOG_MS;
         }
-        let was = publish(&dev, &sta);
-        if !to_stack.is_empty() || was != sta.ready() {
+        let ready = adhoc.is_some() || sta.ready();
+        let was = publish(&dev, &sta, adhoc.as_ref());
+        if !to_stack.is_empty() || was != ready {
             dev.shared.lock().rx.extend(to_stack);
             net::irq_wake();
         }
         // A full ring: the hardware frees entries without telling us.
-        let until = if full { now_ms() + 1 } else { sta.deadline().min(watchdog) };
-        let ready = sta.ready() && !full;
+        let deadline = adhoc.as_ref().map_or(u64::MAX, |i| i.deadline()).min(sta.deadline()).min(watchdog);
+        let until = if full { now_ms() + 1 } else { deadline };
+        let ready = ready && !full;
         let _ = wait_on(&[&WQ], WaitOpts::PLAIN.timeout_ns(until.saturating_sub(now_ms()).max(1) * 1_000_000), || {
-            IRQS.load(Ordering::Acquire) != irqs || { let s = dev.shared.lock(); !s.cmds.is_empty() || ready && !s.tx.is_empty() }
+            IRQS.load(Ordering::Acquire) != irqs || { let s = dev.shared.lock(); s.stop || !s.cmds.is_empty() || ready && !s.tx.is_empty() }
         });
     }
 }
 
-/// Do what the station decided.
-fn act(sta: &mut Station, radio: &mut dyn Radio, dev: &Dev, to_stack: &mut Vec<Vec<u8>>) {
-    while let Some(a) = sta.acts.pop_front() {
+/// Do what the station or the ad-hoc network decided.
+fn act(acts: &mut VecDeque<Act>, radio: &mut dyn Radio, dev: &Dev, to_stack: &mut Vec<Vec<u8>>) {
+    while let Some(a) = acts.pop_front() {
         match a {
             Act::Tune(c) => radio.tune(c),
             Act::Tx(f) => {
@@ -304,8 +515,9 @@ fn act(sta: &mut Station, radio: &mut dyn Radio, dev: &Dev, to_stack: &mut Vec<V
     }
 }
 
-/// Refresh what /dev/wifiN shows. Returns whether the station was ready before.
-fn publish(dev: &Dev, sta: &Station) -> bool {
+/// Refresh what /dev/wifiN shows. Returns whether the station (or ad-hoc member) was
+/// ready before.
+fn publish(dev: &Dev, sta: &Station, adhoc: Option<&Ibss>) -> bool {
     let mut st = Status { state: sta.state() as u32, scanning: sta.scanning() as u32, ..Status::default() };
     fn put(to: &mut [u8], from: &[u8]) { let n = from.len().min(to.len() - 1); to[..n].copy_from_slice(&from[..n]); }
     put(&mut st.ifname, dev.ifname.as_bytes());
@@ -313,7 +525,14 @@ fn publish(dev: &Dev, sta: &Station) -> bool {
     put(&mut st.error, sta.error.as_deref().unwrap_or("").as_bytes());
     if let Some(n) = sta.wanted() { st.ssid_len = n.ssid.len() as u32; st.ssid[..n.ssid.len()].copy_from_slice(&n.ssid); }
     if let Some(b) = sta.current() { st.bssid = b.bssid; st.signal = b.signal as i32; st.channel = b.channel.0 as u32; }
-    st.ready = sta.ready() as u32;
+    st.ready = (sta.ready() || adhoc.is_some()) as u32;
+    if let Some(i) = adhoc {
+        st.ssid_len = i.ssid.len() as u32;
+        st.ssid = [0; 32];
+        st.ssid[..i.ssid.len()].copy_from_slice(&i.ssid);
+        st.bssid = i.bssid;
+        st.channel = i.channel.0 as u32;
+    }
     let mut s = dev.shared.lock();
     let was = s.status.ready != 0;
     s.status = st;
@@ -322,6 +541,7 @@ fn publish(dev: &Dev, sta: &Station) -> bool {
         s.networks = sta.networks().to_vec();
         drop(s);
         SCAN_WQ.wake_all();
+        nl80211::scan_done(dev);
     }
     was
 }
@@ -374,7 +594,7 @@ const WIFI_DISCONNECT: u64 = 0x5705;
 static SCAN_WQ: WaitQueue = WaitQueue::new();
 
 fn open(minor: u32) -> crate::vfs::Result<Arc<dyn FileOps>> {
-    DEVS.lock().get(minor as usize).map(|d| d.clone() as Arc<dyn FileOps>).ok_or(ENXIO)
+    DEVS.lock().get(minor as usize).cloned().flatten().map(|d| d as Arc<dyn FileOps>).ok_or(ENXIO)
 }
 
 impl Dev {
@@ -424,7 +644,7 @@ impl FileOps for Dev {
 
 /// (has a carrier, state) of wlan`n`, for tests.
 pub fn carrier(n: usize) -> Option<(bool, State)> {
-    let d = DEVS.lock().get(n)?.clone();
+    let d = DEVS.lock().get(n)?.clone()?;
     let s = d.shared.lock();
     let st = [State::Idle, State::Searching, State::Authenticating, State::Associating, State::Handshake, State::Connected];
     Some((s.carrier, st[s.status.state as usize]))

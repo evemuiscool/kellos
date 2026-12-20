@@ -299,6 +299,7 @@ pub mod errno {
     pub const ECONNREFUSED: i64 = 111;
     pub const EHOSTUNREACH: i64 = 113;
     pub const EALREADY: i64 = 114;
+    pub const ERFKILL: i64 = 132;
     pub const EPIPE: i64 = 32;
     pub const ELOOP: i64 = 40;
     pub const ENOSPC: i64 = 28;
