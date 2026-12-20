@@ -251,7 +251,12 @@ impl FileOps for BdevFile {
     }
     fn llseek(&self, _f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
         let size = (self.0.dev.sectors() * 512) as i64;
-        let new = match whence { 0 => off, 1 => *pos as i64 + off, 2 => size + off, _ => return Err(EINVAL) };
+        let new = match whence {
+            super::file::SEEK_SET => off,
+            super::file::SEEK_CUR => (*pos as i64).checked_add(off).ok_or(EINVAL)?,
+            super::file::SEEK_END => size.checked_add(off).ok_or(EINVAL)?,
+            _ => return Err(EINVAL),
+        };
         if new < 0 { return Err(EINVAL); }
         *pos = new as u64;
         Ok(*pos)

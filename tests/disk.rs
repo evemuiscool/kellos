@@ -121,3 +121,12 @@ fn errors_match_linux() {
     assert!(out.contains("No such file or directory"), "{}", out);
     let _ = "x".to_string();
 }
+
+/// The block device half of repro_lseek (see tests/trinity.rs): huge seek offsets on
+/// the disk are EINVAL, not an overflow panic.
+#[test_case]
+fn huge_seek_offsets_on_a_disk_do_not_overflow() {
+    let (st, out) = sh("repro_lseek /dev/ahci0p1\nexit\n");
+    assert_eq!(st, exited(0));
+    assert!(out.contains("repro_lseek: ok"), "{}", out);
+}

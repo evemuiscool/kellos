@@ -115,3 +115,8 @@ fn empty_writes_to_a_full_pipe_return() { expect_ok(&["repro_pipefull"]); }
 /// as broadcast (syzkaller, "no output from test machine"): a local address wins.
 #[test_case]
 fn local_address_is_never_broadcast() { expect_ok(&["repro_lobcast"]); }
+
+/// lseek on a /proc file or a block device added the offset to the size or position
+/// unchecked and panicked on overflow (syzkaller); now EINVAL like Linux.
+#[test_case]
+fn huge_seek_offsets_do_not_overflow() { expect_ok(&["repro_lseek"]); }

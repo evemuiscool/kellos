@@ -305,7 +305,12 @@ impl FileOps for SnapshotFile {
     fn write(&self, _f: &File, _buf: &[u8], _pos: &mut u64) -> Result<usize> { Err(EACCES) }
     fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
         let len = f.private.lock().as_ref().and_then(|b| b.downcast_ref::<Vec<u8>>()).map(|v| v.len()).unwrap_or(0) as i64;
-        let new = match whence { SEEK_SET => off, SEEK_CUR => *pos as i64 + off, SEEK_END => len + off, _ => return Err(EINVAL) };
+        let new = match whence {
+            SEEK_SET => off,
+            SEEK_CUR => (*pos as i64).checked_add(off).ok_or(EINVAL)?,
+            SEEK_END => len.checked_add(off).ok_or(EINVAL)?,
+            _ => return Err(EINVAL),
+        };
         if new < 0 { return Err(EINVAL); }
         *pos = new as u64;
         Ok(*pos)
