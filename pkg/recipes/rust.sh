@@ -8,6 +8,9 @@
 . "$ROOT/tools/lib/config.sh" "$ROOT"
 pkg_name=rust
 pkg_version=$(ls "$KELLOS_TOOLCHAIN_DIST"/rustc-*-x86_64-unknown-kellos.tar.xz 2>/dev/null | sed -n 's|.*/rustc-\(.*\)-x86_64-unknown-kellos.tar.xz|\1|p' | head -1)
+# The package's own revision after the toolchain's version: raise it when the package
+# changes but the toolchain doesn't, so `kpkg upgrade` sees it (2: rust-src added).
+pkg_version=${pkg_version:+$pkg_version-2}
 pkg_summary="Rust compiler, cargo and std for Kellos (native toolchain)"
 pkg_runtime=kellos
 build() {
