@@ -19,7 +19,6 @@ use crate::net::wifi::frame::Channel;
 use crate::net::wifi::station::{Caps, Link, RxFrame, TxFrame};
 use crate::net::wifi::Radio;
 use crate::pci::{self, Device};
-use crate::time::udelay;
 use crate::timer::msleep;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -93,6 +92,26 @@ const ENABLE: &[Step] = &[
     Write(0x0006, 0x01, 0x01), // release the WLAN reset
     Write(0x0005, 0x01, 0x01), // MAC on
     Poll(0x0005, 0x01, 0),
+];
+const RADIO_OFF: &[Step] = &[
+    Write(0x0301, 0xFF, 0xFF), // stop DMA
+    Write(0x0522, 0xFF, 0xFF), // pause transmitting
+    Poll(0x05F8, 0xFF, 0), // nothing on the air
+    Poll(0x05F9, 0xFF, 0),
+    Poll(0x05FA, 0xFF, 0),
+    Poll(0x05FB, 0xFF, 0),
+    Write(0x0002, 0x01, 0), // baseband clocks off
+    Write(0x0002, 0x02, 0), // baseband in reset
+    Write(0x0100, 0xFF, 0x03), // reset the MAC's transmitter and receiver
+    Write(0x0101, 0x02, 0),
+    Write(0x0553, 0x20, 0x20),
+];
+const DISABLE: &[Step] = &[
+    Write(0x001F, 0xFF, 0), // RF off
+    Write(0x004E, 0x80, 0),
+    Write(0x0005, 0x02, 0x02), // MAC off
+    Poll(0x0005, 0x02, 0),
+    Write(0x0005, 0x04, 0x04), // software low power state
 ];
 
 // ---------------- interrupts ----------------
@@ -183,7 +202,7 @@ impl TxRing {
 const TX_DESC_ROOM: usize = 64;
 const _: () = assert!(TX_DESC_ROOM + TX_BUF <= 4096);
 
-struct RxRing { bds: Mem, bufs: Vec<Mem>, next: usize, started: bool }
+struct RxRing { bds: Mem, bufs: Vec<Mem>, next: usize }
 
 impl RxRing {
     fn new(dma: &DmaDevice) -> Result<RxRing, String> {
@@ -193,7 +212,7 @@ impl RxRing {
             let m = alloc(dma, CHUNK * RX_BUF)?;
             bufs.extend((0..CHUNK).map(|i| m.at(i * RX_BUF)));
         }
-        let r = RxRing { bds: alloc(dma, RING * RX_BD)?, bufs, next: 0, started: false };
+        let r = RxRing { bds: alloc(dma, RING * RX_BD)?, bufs, next: 0 };
         for i in 0..RING { r.give(i); }
         Ok(r)
     }
@@ -205,14 +224,16 @@ impl RxRing {
         bd.put(2, 0);
         bd.put(0, RX_BUF as u32);
     }
-    /// How many buffers are filled. The chip's position is that of the buffer it has
-    /// taken to fill next, plus one; equal positions mean it has filled all of them
-    /// (except before the first frame).
-    fn filled(&mut self, chip: &Chip) -> usize {
+    /// Has the chip filled buffer `i`? It marks the descriptor (first and last piece).
+    fn is_filled(&self, i: usize) -> bool { self.bds.at(i * RX_BD).dword(0) & 1 << 15 != 0 }
+    /// How many buffers the chip has started to fill. Linux leaves the newest of them for
+    /// next time, so a frame waits for the one after it: up to a beacon interval.
+    fn taken(&self, chip: &Chip) -> usize {
         let chip_at = (chip.r32(RXQ_IDX) >> 16) as usize & 0x7FF;
-        self.started |= chip_at > 0;
-        if !self.started { return 0; }
-        (chip_at + 2 * RING - self.next - 1) % RING
+        match (chip_at + RING - self.next) % RING {
+            0 if self.is_filled(self.next) => RING, // all of them
+            n => n,
+        }
     }
 }
 
@@ -257,6 +278,10 @@ pub struct Rtl8192ee {
     /// Receiver gain index.
     gain: u8,
     cck_cca: u8,
+    /// For `trace`: data frames for us by rate, good and damaged; other damaged frames.
+    rates: [[u32; 32]; 2],
+    damaged: u32,
+    alarms: u32,
 }
 
 impl Rtl8192ee {
@@ -264,6 +289,7 @@ impl Rtl8192ee {
         Rtl8192ee {
             pci, chip: Chip::new(0, 0), rings: None, mac: [0; 6], power: [None, None], channel_reg: 0, channel: Channel(1),
             peer: None, bcn_ctrl: 0, gain: 0x20, cck_cca: 0,
+            rates: [[0; 32]; 2], damaged: 0, alarms: 0,
         }
     }
 
@@ -789,6 +815,9 @@ fn signal(status: &[u8], rate: u8) -> i8 {
     (dbm + 10).clamp(-110, 0) as i8
 }
 
+/// As far as a possibly damaged header tells.
+fn data_for_us(f: &[u8], mac: &[u8; 6]) -> bool { f[0] & 0x0C == 0x08 && f[4..10] == *mac }
+
 impl Radio for Rtl8192ee {
     fn name(&self) -> String { String::from("rtl8192ee") }
 
@@ -807,6 +836,32 @@ impl Radio for Rtl8192ee {
         self.bring_up()?;
         self.tune(Channel(1));
         Ok(())
+    }
+
+    fn trace(&mut self) -> String {
+        let [good, bad] = core::mem::take(&mut self.rates);
+        let mut s = alloc::format!("signal {} gain {:#x} alarms {} others damaged {}; rate:good/damaged",
+            self.peer.as_ref().map_or(0, |p| p.signal as i32 - 100), self.gain, self.alarms, core::mem::take(&mut self.damaged));
+        for r in 0..32 { if good[r] + bad[r] > 0 { s += &alloc::format!(" {}:{}/{}", r, good[r], bad[r]); } }
+        s
+    }
+
+    fn stop(&mut self) {
+        let c = &self.chip;
+        if c.mmio == 0 { return; } // never got that far
+        c.w32(HIMR, 0);
+        c.w32(HIMRE, 0);
+        for m in &MMIO { let _ = m.compare_exchange(c.mmio, 0, Ordering::Relaxed, Ordering::Relaxed); }
+        self.drain(); // the goodbye to the access point
+        // Every step, even if the hardware doesn't answer one.
+        for s in RADIO_OFF { c.run(core::slice::from_ref(s)); }
+        c.mod8(SYS_FUNC_EN + 1, 1 << 2, 0); // the firmware's processor
+        c.w8(0x0080, 0);
+        for s in DISABLE { c.run(core::slice::from_ref(s)); }
+        c.mod8(RSV_CTRL + 1, 1, 0);
+        c.mod8(RSV_CTRL + 1, 0, 1);
+        c.w8(RSV_CTRL, 0x0E); // lock the power registers
+        crate::serial_println!("[rtl8192ee] off");
     }
 
     fn tune(&mut self, channel: Channel) {
@@ -840,8 +895,10 @@ impl Radio for Rtl8192ee {
         });
         let c = &self.chip;
         for (i, b) in l.bssid.iter().enumerate() { c.w8(BSSID + i as u16, *b); }
-        // Rates of acknowledgements: basic ones up to 24 Mb/s, and always 1, 5.5 and 11.
-        let basic = mask(0x80) & 0x15F & !2 | 0xD;
+        // Rates of acknowledgements and CTS: basic ones up to 24 Mb/s, and always 1, 5.5 and
+        // 11. Also 6, 12 and 24 if the access point knows them: OFDM frames are answered
+        // with OFDM, even where only the old rates are basic.
+        let basic = mask(0x80) & 0x15F & !2 | 0xD | mask(0) & 0x150;
         c.w8(RRSR, basic as u8);
         c.w8(RRSR + 1, (basic >> 8) as u8);
         c.w8(SLOT, if l.short_slot { 9 } else { 20 });
@@ -890,12 +947,11 @@ impl Radio for Rtl8192ee {
     fn poll(&mut self, out: &mut Vec<RxFrame>) {
         let Some(rings) = &mut self.rings else { return };
         let ring = &mut rings.rx;
-        let mut left = ring.filled(&self.chip);
+        let mut left = ring.taken(&self.chip);
         while left > 0 {
             let buf = ring.bufs[ring.next];
             // The chip moves its position a little before the frame has arrived.
-            let bd = ring.bds.at(ring.next * RX_BD);
-            for _ in 0..20 { if bd.dword(0) & 0x7FFF_8000 != 0 { break; } udelay(1); }
+            if !wait_us(200, || ring.is_filled(ring.next)) { break; } // its interrupt will follow
             fence(Ordering::SeqCst);
             let bytes = unsafe { core::slice::from_raw_parts(buf.virt as *const u8, RX_BUF) };
             let (d0, d2, d3) = (buf.dword(0), buf.dword(2), buf.dword(3));
@@ -905,6 +961,9 @@ impl Radio for Rtl8192ee {
             let rate = (d3 & 0x7F) as u8;
             let damaged = d0 & 1 << 14 != 0;
             let message = d2 & 1 << 28 != 0; // from the firmware
+            if !message && len > 24 && data_for_us(&bytes[start..], &self.mac) {
+                self.rates[damaged as usize][(rate as usize).min(31)] += 1;
+            } else if damaged { self.damaged += 1; }
             if !damaged && !message && len > 4 + 10 && start + len <= RX_BUF {
                 let data = bytes[start..start + len - 4].to_vec();
                 let dbm = if d0 & 1 << 26 != 0 && status >= 8 { Some(signal(&bytes[start - status..start], rate)) } else { None };
@@ -924,6 +983,7 @@ impl Radio for Rtl8192ee {
         // Away scanning: what we'd measure isn't about our access point.
         if self.peer.as_ref().is_some_and(|p| p.channel != self.channel) { return; }
         let (alarms, cck) = self.false_alarms();
+        self.alarms = alarms;
         let linked = self.peer.as_ref().filter(|p| p.joined).map(|p| p.signal as u8);
         // Receiver gain: as sensitive as the noise allows, and not more than it takes to
         // hear our access point (with a margin of 10 dB).

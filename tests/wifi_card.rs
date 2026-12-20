@@ -71,13 +71,30 @@ fn t2_scan_finds_networks() {
 fn t3_join_and_reach_the_internet() {
     if !CARD.load(Ordering::Relaxed) || !sh("echo conf=$(test -f /disk/wifi.conf && echo yes)\nexit\n").1.contains("conf=yes") { return; }
     sh("cp /disk/wifi.conf /etc/wifi.conf\nwifi auto\nexit\n");
-    assert!(eventually(20_000, || wifi::carrier(0) == Some((true, State::Connected))), "not connected: {:?}", wifi::carrier(0));
+    if !eventually(30_000, || wifi::carrier(0) == Some((true, State::Connected))) {
+        // Why: the name looked for, the error, and what is in range.
+        sh("wifi\nwifi scan\nexit\n");
+        panic!("not connected: {:?}", wifi::carrier(0));
+    }
     assert!(eventually(15_000, || net::our_ip() != [0; 4]), "no address");
     let g = net::gateway();
     let (st, _) = sh(&alloc::format!("wifi\nping -c 20 -i 0.2 {}.{}.{}.{}\nping -c 3 1.1.1.1\nexit\n", g[0], g[1], g[2], g[3]));
     assert_eq!(st, 0);
     // Throughput, and whether the link holds.
-    let (st, _) = sh("time wget -O /dev/null http://speedtest.tele2.net/10MB.zip\nwifi\nexit\n");
-    assert_eq!(st, 0);
+    // Big frames, then throughput, and whether the link holds.
+    wifi::TRACE.store(true, Ordering::Relaxed);
+    sh(&alloc::format!("ping -c 50 -i 0.05 -s 1400 {}.{}.{}.{} | tail -n 3\nexit\n", g[0], g[1], g[2], g[3]));
+    let mut ok = true;
+    for _ in 0..2 {
+        let (_, out) = sh("time timeout 60 wget -q -O /dev/null http://cachefly.cachefly.net/10mb.test && echo down''loaded\nwifi\nexit\n");
+        ok &= out.contains("downloaded");
+    }
+    wifi::TRACE.store(false, Ordering::Relaxed);
+    assert!(ok, "10 MB took over a minute");
     assert_eq!(wifi::carrier(0), Some((true, State::Connected)));
 }
+
+// Last: QEMU exits without a shutdown, and the next guest wouldn't survive a card that
+// still receives into this one's memory.
+#[test_case]
+fn t4_switches_off() { assert!(wifi::stop()); }

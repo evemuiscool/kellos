@@ -37,6 +37,7 @@ impl Radio for Sim {
     }
     fn tune(&mut self, channel: Channel) { self.channel = channel; }
     fn link(&mut self, _link: Option<&Link>) {}
+    fn stop(&mut self) {}
     fn room(&mut self) -> bool { true }
     fn send(&mut self, f: TxFrame) {
         let mut ap = self.ap.lock();

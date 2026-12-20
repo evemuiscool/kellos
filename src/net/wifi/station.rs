@@ -125,6 +125,21 @@ const MAX_BSS: usize = 200;
 /// Wrong-password signs in a row before we stop trying.
 const MAX_REFUSED: u32 = 3;
 
+/// What became of the data frames sent to us, for `wifi::TRACE`.
+#[derive(Default, Debug)]
+pub struct Counts {
+    pub data: u32,
+    /// Sent again by the access point: it didn't hear our acknowledgement, or we didn't
+    /// hear the frame.
+    pub retries: u32,
+    pub duplicates: u32,
+    /// Sequence numbers that never came.
+    pub missing: u32,
+    pub replayed: u32,
+    pub undecryptable: u32,
+    pub tx: u32,
+}
+
 pub struct Station {
     pub caps: Caps,
     pub acts: VecDeque<Act>,
@@ -143,13 +158,14 @@ pub struct Station {
     pub error: Option<String>,
     /// Finished scans.
     pub scans: u64,
+    pub counts: Counts,
 }
 
 impl Station {
     pub fn new(caps: Caps, rng: fn(&mut [u8])) -> Station {
         Station {
             caps, rng, acts: VecDeque::new(), bss: Vec::new(), scan: None, wanted: None, session: None, tuned: Channel(0),
-            seq: [0; 2], next_try: 0, backoff: 1000, refused: 0, error: None, scans: 0,
+            seq: [0; 2], next_try: 0, backoff: 1000, refused: 0, error: None, scans: 0, counts: Counts::default(),
         }
     }
 
@@ -480,7 +496,13 @@ impl Station {
         if h.fc & 0x40 != 0 { return; } // no data in it
         if !multicast {
             let last = &mut s.last_seq[if h.qos.is_some() { h.tid() as usize } else { 16 }];
-            if h.has(FC_RETRY) && *last == Some(h.seq) { return; }
+            self.counts.data += 1;
+            self.counts.retries += h.has(FC_RETRY) as u32;
+            if h.has(FC_RETRY) && *last == Some(h.seq) { self.counts.duplicates += 1; return; }
+            if let Some(l) = *last {
+                let gap = (h.seq >> 4).wrapping_sub(l >> 4) & 0xFFF;
+                if (2..2048).contains(&gap) { self.counts.missing += gap as u32 - 1; }
+            }
             *last = Some(h.seq);
         }
         // Fragments: nobody sends them, except to attack (CVE-2020-24586, -24587, -26146).
@@ -491,8 +513,8 @@ impl Station {
             let key = if multicast { &mut s.gtk[id as usize] } else if id == 0 { &mut s.ptk } else { return };
             let Some(key) = key else { return };
             let seen = &mut key.rx_pn[h.tid() as usize];
-            if pn <= *seen { return; }
-            let Some(b) = ccmp_decrypt(h, &f.data, &key.aes, pn) else { return };
+            if pn <= *seen { self.counts.replayed += 1; return; }
+            let Some(b) = ccmp_decrypt(h, &f.data, &key.aes, pn) else { self.counts.undecryptable += 1; return };
             *seen = pn;
             b
         } else {
@@ -551,6 +573,7 @@ impl Station {
     /// `encrypt`: with the session's key, if it has one.
     fn send_data(&mut self, now: u64, eth: &[u8], encrypt: bool, robust: bool) {
         let Some(s) = &mut self.session else { return };
+        self.counts.tx += 1;
         s.sent = now;
         let dst: Mac = eth[..6].try_into().unwrap();
         let kind = if s.link.qos { QOS_DATA } else { DATA };

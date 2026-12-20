@@ -82,6 +82,7 @@ fn wait_for_exit(ms: u64) -> bool {
 pub fn finish(action: Action) -> ! {
     serial_println!("[shutdown] syncing and unmounting filesystems");
     crate::vfs::mount::shutdown();
+    crate::net::wifi::stop();
     serial_println!("[shutdown] {}", match action {
         Action::PowerOff => "powering off",
         Action::Restart => "restarting",

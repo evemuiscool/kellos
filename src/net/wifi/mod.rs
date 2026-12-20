@@ -33,7 +33,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use frame::{Bss, Channel};
 use station::{Act, Caps, Link, Network, RxFrame, State, Station, TxFrame};
 
@@ -57,6 +57,10 @@ pub trait Radio: Send {
     fn poll(&mut self, rx: &mut Vec<RxFrame>);
     /// About every two seconds: temperature compensation, gain control.
     fn watchdog(&mut self) {}
+    /// Counters since the last call, for `TRACE`.
+    fn trace(&mut self) -> String { String::new() }
+    /// Switch the hardware off, DMA first. Also after a `start` that failed halfway.
+    fn stop(&mut self);
 }
 
 const QUEUE: usize = 256;
@@ -64,6 +68,11 @@ const WATCHDOG_MS: u64 = 2000;
 
 static WQ: WaitQueue = WaitQueue::new();
 static IRQS: AtomicU64 = AtomicU64::new(0);
+/// Radios whose threads haven't switched them off.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Log each radio's counters every two seconds while connected (tests/wifi_card.rs).
+pub static TRACE: AtomicBool = AtomicBool::new(false);
 static IRQ_TASKLET: crate::tasklet::Tasklet = crate::tasklet::Tasklet::new("wifi-irq", || { WQ.wake_all(); });
 
 /// From radio interrupt handlers: there are frames to `poll`.
@@ -151,7 +160,28 @@ impl NetDevice for WlanDev {
 /// Take over a radio a driver found: its thread starts the hardware, then adds `wlanN`
 /// and /dev/wifiN.
 pub fn add_radio(radio: Box<dyn Radio>) {
-    crate::kthread::spawn("wifi", move || { run(radio); 0 });
+    RUNNING.fetch_add(1, Ordering::Relaxed);
+    crate::kthread::spawn("wifi", move || {
+        let mut radio = radio;
+        run(&mut *radio);
+        radio.stop();
+        RUNNING.fetch_sub(1, Ordering::Release);
+        0
+    });
+}
+
+/// Before the machine restarts: leave the networks and switch the radios off. One left
+/// on keeps writing the frames it receives to where our buffers were, over whatever runs
+/// next (the UEFI firmware, for one). False if a radio didn't stop in time.
+pub fn stop() -> bool {
+    STOPPING.store(true, Ordering::Release);
+    irq_wake();
+    for _ in 0..200 {
+        if RUNNING.load(Ordering::Acquire) == 0 { return true; }
+        crate::timer::msleep(10);
+    }
+    crate::serial_println!("[wifi] a radio didn't stop");
+    false
 }
 
 fn register(radio: &dyn Radio, mac: [u8; 6]) -> Arc<Dev> {
@@ -181,7 +211,8 @@ fn register(radio: &dyn Radio, mac: [u8; 6]) -> Arc<Dev> {
 
 // ---------------- the radio's thread ----------------
 
-fn run(mut radio: Box<dyn Radio>) {
+/// Until `stop`, or the hardware doesn't start.
+fn run(radio: &mut dyn Radio) {
     let name = radio.name();
     if let Err(e) = radio.start() {
         crate::serial_println!("[wifi] {}: {}", name, e);
@@ -189,17 +220,23 @@ fn run(mut radio: Box<dyn Radio>) {
     }
     let caps = radio.caps();
     crate::serial_println!("[wifi] {}: {}, {}{}", name, net::fmt_mac(caps.mac), if caps.ghz5 { "2.4 and 5 GHz" } else { "2.4 GHz" }, if caps.ht.is_some() { ", 802.11n" } else { "" });
-    let dev = register(&*radio, caps.mac);
+    let dev = register(radio, caps.mac);
     let mut sta = Station::new(caps, random);
     let mut rx = Vec::new();
     let mut watchdog = now_ms() + WATCHDOG_MS;
     loop {
         let irqs = IRQS.load(Ordering::Acquire);
+        if STOPPING.load(Ordering::Acquire) {
+            sta.disconnect(now_ms());
+            act(&mut sta, radio, &dev, &mut Vec::new());
+            publish(&dev, &sta);
+            return;
+        }
         radio.poll(&mut rx);
         let mut to_stack = Vec::new();
         for f in rx.drain(..) {
             sta.rx(now_ms(), &f);
-            act(&mut sta, &mut *radio, &dev, &mut to_stack);
+            act(&mut sta, radio, &dev, &mut to_stack);
         }
         loop {
             let Some(c) = dev.shared.lock().cmds.pop_front() else { break };
@@ -208,21 +245,25 @@ fn run(mut radio: Box<dyn Radio>) {
                 Cmd::Connect(n) => sta.connect(now_ms(), n),
                 Cmd::Disconnect => sta.disconnect(now_ms()),
             }
-            act(&mut sta, &mut *radio, &dev, &mut to_stack);
+            act(&mut sta, radio, &dev, &mut to_stack);
         }
         if now_ms() >= sta.deadline() {
             sta.tick(now_ms());
-            act(&mut sta, &mut *radio, &dev, &mut to_stack);
+            act(&mut sta, radio, &dev, &mut to_stack);
         }
         let mut full = false;
         while sta.ready() {
             if !radio.room() { full = true; break; }
             let Some(f) = dev.shared.lock().tx.pop_front() else { break };
             sta.tx_eth(now_ms(), &f);
-            act(&mut sta, &mut *radio, &dev, &mut to_stack);
+            act(&mut sta, radio, &dev, &mut to_stack);
         }
         if now_ms() >= watchdog {
             radio.watchdog();
+            let (c, r) = (core::mem::take(&mut sta.counts), radio.trace());
+            if TRACE.load(Ordering::Relaxed) && sta.ready() {
+                crate::serial_println!("[wifi] {}s {:?} {}", now_ms() / 1000, c, r);
+            }
             watchdog = now_ms() + WATCHDOG_MS;
         }
         let was = publish(&dev, &sta);

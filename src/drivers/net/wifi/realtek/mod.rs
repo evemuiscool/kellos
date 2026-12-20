@@ -175,13 +175,26 @@ impl Chip {
         }
     }
 
+    /// Until two reads agree: one now and then still has the result of the read before.
     pub fn rf_read(&self, path: Path, r: u8) -> u32 {
-        // Through path A's and the path's own "HSSI parameter 2".
+        let mut v = self.rf_read_once(path, r);
+        for _ in 0..5 {
+            let again = self.rf_read_once(path, r);
+            if again == v { break; }
+            v = again;
+        }
+        v
+    }
+
+    fn rf_read_once(&self, path: Path, r: u8) -> u32 {
+        // Each path has its register number in its own "HSSI parameter 2", but both reads
+        // start when bit 31 of path A's goes up. (Linux raises path B's, which does nothing:
+        // it gets the result of an earlier read.)
+        const EDGE: u32 = 1 << 31;
         let (own, pi, back, back_pi) = match path { Path::A => (0x824, 0x820, 0x8A0, 0x8B8), Path::B => (0x82C, 0x828, 0x8A4, 0x8BC) };
-        let a = self.r32(0x824);
-        let v = if path == Path::A { a } else { self.r32(own) };
-        self.w32(0x824, a & !BIT[31]);
-        self.w32(own, v & !0x7F80_0000 | (r as u32) << 23 | BIT[31]);
+        self.w32(0x824, self.r32(0x824) & !EDGE);
+        self.w32(own, self.r32(own) & !(0xFF << 23) & !EDGE | (r as u32) << 23);
+        self.w32(0x824, self.r32(0x824) | EDGE);
         udelay(20);
         self.r32(if self.r32(pi) & BIT[8] != 0 { back_pi } else { back }) & RF_ALL
     }
