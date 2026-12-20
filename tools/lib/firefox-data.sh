@@ -4,6 +4,10 @@
 #
 #   firefox-data.sh DEV-OR-IMAGE OFFSET
 #
+#   FIREFOX_STAGE_TO=DIR firefox-data.sh - -
+#                      only lay the tree out under DIR (DIR/opt/firefox), for the
+#                      firefox package (pkg/recipes/firefox.sh)
+#
 # Layout (Kellos sees the partition's opt/ as /opt):
 #   /opt/firefox/bin/firefox             the launcher: environment, then Firefox; under
 #                                        wlbridge if it isn't already
@@ -134,11 +138,17 @@ else
     export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1
     export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1
 fi
-exec $P/lib/firefox-esr/firefox-esr --no-remote --profile "$prof" "${1:-about:blank}"
+[ $# -gt 0 ] || set -- about:blank
+exec $P/lib/firefox-esr/firefox-esr --no-remote --profile "$prof" "$@"
 SH
 chmod 755 "$o/bin/firefox"
 version=$("$ff/firefox-esr" --version 2>/dev/null | awk '{ print $NF }')
 size=$(du -sb "$st" | cut -f1)
+if [ -n "${FIREFOX_STAGE_TO:-}" ]; then
+    cp -a "$st/." "$FIREFOX_STAGE_TO/"
+    echo "staged Firefox $version ($((size >> 20)) MiB, ${#libs[@]} libraries) in $FIREFOX_STAGE_TO$P"
+    exit 0
+fi
 
 if [ -b "$data" ]; then
     [ "$(id -u)" = 0 ] || die "--data $data needs root (sudo)"

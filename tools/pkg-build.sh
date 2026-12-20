@@ -36,6 +36,9 @@ hostdir="$ROOT/target/kpkg-host"
 ( cd / && cargo +nightly build -q --release --manifest-path "$ROOT/pkg/kpkg/Cargo.toml" --target-dir "$hostdir" )
 repo="$hostdir/release/kpkg-repo"
 
+# Big packages are staged twice over: not in /tmp (often small), beside the build.
+export TMPDIR="$ROOT/target/pkg-tmp"
+mkdir -p "$TMPDIR"
 for r in "${recipes[@]}"; do
   [ -f "$r" ] || die "no recipe $r"
   r="$(cd "$(dirname "$r")" && pwd)/$(basename "$r")"

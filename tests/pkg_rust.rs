@@ -60,13 +60,20 @@ fn a_install_rust() {
     assert_eq!(st, exited(0), "{}", out);
 }
 
-/// A login shell finds it (/etc/profile.d/rust.sh), and cargo builds and runs a project.
+/// A login shell finds it (/etc/profile.d/rust.sh), and cargo builds and runs a project;
+/// the standard library's source is there, and a no_std crate builds for
+/// x86_64-unknown-none (what building Kellos on Kellos needs).
 #[test_case]
 fn b_cargo_run() {
     let (st, out) = sh("set -e\n. /etc/profile\nrustc --version\ncargo --version\n\
         rustc -vV | grep host\ncd /root; rm -rf hello; cargo new -q hello; cd hello\n\
-        cargo run -q --release\nexit 0\n");
-    expect(&out, &["rustc 1.", "cargo 1.", "host: x86_64-unknown-kellos", "Hello, world!"]);
+        cargo run -q --release\n\
+        ls $(rustc --print sysroot)/lib/rustlib/src/rust/library/core/src/lib.rs\n\
+        cd /root; rm -rf bare; cargo new -q --lib bare; cd bare\n\
+        printf '#![no_std]\\npub fn add(a: u32, b: u32) -> u32 { a + b }\\n' > src/lib.rs\n\
+        cargo build -q --target x86_64-unknown-none\nls target/x86_64-unknown-none/debug/libbare.rlib\nexit 0\n");
+    expect(&out, &["rustc 1.", "cargo 1.", "host: x86_64-unknown-kellos", "Hello, world!",
+                   "library/core/src/lib.rs", "libbare.rlib"]);
     assert_eq!(st, exited(0), "{}", out);
 }
 

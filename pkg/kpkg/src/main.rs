@@ -309,7 +309,8 @@ impl Ctx {
         let prev_paths: BTreeSet<&str> = prev.map(|p| p.files.iter().map(|f| f.path.as_str()).collect()).unwrap_or_default();
         let tree = self.p("opt").join(&name);
         if exists(&tree) && prev.is_none() && !self.force {
-            return Err(format!("{} is already there, but not from kpkg (--force replaces it)", tree.display()));
+            return Err(format!("{} is already there, but not from kpkg (put there by the Kellos installer?): \
+                                `kpkg install --force {}` replaces it with the package", tree.display(), name));
         }
         let mut tx = Tx {
             name: name.clone(),

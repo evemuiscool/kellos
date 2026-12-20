@@ -184,7 +184,7 @@ GPT
       # (pkg/recipes); b: hello 2.0 and the same; c: b with its list changed after
       # signing; d: b with hello's package changed after signing. a and b also hold
       # hello-native (pkg/test), a native Kellos program with its own library.
-      case "$name" in pkg_rust*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
+      case "$name" in pkg_rust*|pkg_apps*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
       [ -w /dev/kvm ] && use_kvm=1
       [ -x "$ROOT/user/prebuilt/kpkg/usr/bin/kpkg" ] || { echo "runner: no kpkg in the image: run tools/build-kpkg.sh, then build again" >&2; exit 1; }
@@ -202,11 +202,21 @@ GPT
         cp -r "$pkg_repo/b" "$pkg_repo/c"; sed -i 's/Says hello/Says HELLO/' "$pkg_repo/c/index.json"
         cp -r "$pkg_repo/b" "$pkg_repo/d"; printf X | dd of="$pkg_repo/d/hello_2.0.kpkg" bs=1 seek=100 conv=notrunc 2>/dev/null
       fi
+      # pkg_apps*: native GCC and Firefox (pkg/recipes/{gcc,firefox}.sh) from
+      # repository x; 4 GiB of RAM and a 3 GiB stick.
       # pkg_rust*: the native Rust toolchain (pkg/recipes/rust.sh) from repository r,
       # built from the Kellos toolchain's dist tarballs when they are newer; 3 GiB of
       # RAM (rustc) and a 2 GiB stick.
       pkg_sectors=1044480 pkg_list=a
       case "$name" in
+        pkg_apps*)
+          mem=4G pkg_sectors=6283264 pkg_list=x
+          if [ ! -f "$pkg_repo/x/index.json" ] || [ -n "$(find "$ROOT/pkg/recipes/gcc.sh" "$ROOT/pkg/recipes/firefox.sh" \
+               "$ROOT/tools/lib/firefox-data.sh" /usr/lib/firefox-esr/firefox-esr -newer "$pkg_repo/x/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/x"
+            bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/x" --key "$pkg_key" "$ROOT/pkg/recipes/gcc.sh" "$ROOT/pkg/recipes/firefox.sh" >/dev/null \
+              || { echo "runner: building the gcc and firefox packages failed" >&2; exit 1; }
+          fi ;;
         pkg_rust*)
           mem=3G pkg_sectors=4186112 pkg_list=r
           . "$ROOT/tools/lib/config.sh" "$ROOT"

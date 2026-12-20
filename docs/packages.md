@@ -18,6 +18,19 @@ over the network, with nothing but Kellos itself. Packages go onto the data part
 Changing anything needs root. `--force` installs over files that belong to another
 package (or to none) and removes packages that others need.
 
+## What's in kellos.org/pkg
+
+| package | what | runtime |
+|---|---|---|
+| `rust` | the native Rust toolchain: rustc, cargo, rustdoc, rustfmt, std for `x86_64-unknown-kellos`, plus rust-src and `x86_64-unknown-none` (for building Kellos on Kellos) | kellos |
+| `gcc` | native GCC 14 and binutils (C, C++), with `libstdc++` for the programs it builds | static (Kellos) |
+| `firefox` | Debian's Firefox ESR | glibc |
+| `git` | Debian's git | glibc |
+| `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
+
+The Kellos installer already puts `rust` and `firefox` in `/opt`, not through kpkg. To
+have kpkg update them, take them over once with `kpkg install --force rust firefox`.
+
 ## Where things go
 
 A package named `<name>` may install only into:

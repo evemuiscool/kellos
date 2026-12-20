@@ -1,6 +1,7 @@
 # The native Rust toolchain for Kellos (tools/build-kellos-toolchain.sh's dist tarballs,
 # KELLOS_TOOLCHAIN_DIST): rustc, cargo, rustdoc, rustfmt and the standard library for
-# x86_64-unknown-kellos, all native Kellos programs on the Kellos C library. Laid out as
+# x86_64-unknown-kellos, all native Kellos programs on the Kellos C library; with the
+# standard library's source and x86_64-unknown-none's, so Kellos can build its kernel. Laid out as
 # tools/install-kellos-toolchain.sh --data does it: /opt/rust, and
 # /etc/profile.d/rust.sh (PATH, CARGO_HOME=/root/.cargo). It links programs with its own
 # rust-lld and the Kellos libc files it ships, so it needs nothing else.
@@ -16,6 +17,13 @@ build() {
   for c in rustc rust-std cargo rustfmt; do
     t=$(ls "$dist"/$c-*-$target.tar.xz 2>/dev/null | head -1)
     [ -n "$t" ] || { [ "$c" = rustfmt ] && continue; echo "rust.sh: missing $c" >&2; return 1; }
+    tar -xJf "$t" -C unpack
+  done
+  # The standard library's source (cargo -Zbuild-std, as building Kellos needs) and
+  # core/alloc for x86_64-unknown-none: rustup's rust-src component, in the same package
+  # since a package may only fill its own /opt/<name>.
+  for t in "$dist"/rust-src-*.tar.xz "$dist"/rust-std-*-x86_64-unknown-none.tar.xz; do
+    [ -f "$t" ] || { echo "rust.sh: missing $t" >&2; return 1; }
     tar -xJf "$t" -C unpack
   done
   # Each tarball is <name>/<component>/{bin,lib,...} plus installer files.
