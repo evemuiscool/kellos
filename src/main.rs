@@ -80,17 +80,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().set_color(Color::White, Color::Black));
     statusbar::start();
+    // WiFi cards load firmware from the filesystems; their threads start the network's
+    // background work themselves.
+    let wifi = kellos::drivers::net::wifi::init() > 0;
     if net_up { kellos::net::start_background(); }
     kellos::drivers::usb::start_background();
     kellos::splash::done(); // the login shell starts the GUI
-    init_supervisor(net_up && !installer) // pid 0 from here on
+    init_supervisor((net_up || wifi) && !installer, wifi) // pid 0 from here on
 }
 
 /// Pid 0's job: start the login shell and restart it if it exits; reap orphans. Sleeps
 /// on its child-event queue (woken when a child exits), with 1 s as a safety net.
 /// `sshd`: start the SSH server too, once (user/scripts/kellos-sshd: it only listens if
-/// root has authorized keys).
-fn init_supervisor(mut sshd: bool) -> ! {
+/// root has authorized keys). `wifi`: join a saved WiFi network (user/c/wifi.c).
+fn init_supervisor(mut sshd: bool, mut wifi: bool) -> ! {
     loop {
         // A login shell (argv[0] "-name" makes it read /etc/profile): GNU bash if it was
         // built into the image, else BusyBox ash.
@@ -106,6 +109,11 @@ fn init_supervisor(mut sshd: bool) -> ! {
         if core::mem::take(&mut sshd) && kellos::programs::find("dropbearmulti").is_some() {
             if let Err(e) = process::spawn("/bin/sh", &["sh", "-c", "exec kellos-sshd start >/dev/null 2>>/var/log/sshd.log </dev/null"]) {
                 println!("init: cannot start kellos-sshd (errno {})", e);
+            }
+        }
+        if core::mem::take(&mut wifi) {
+            if let Err(e) = process::spawn("/bin/sh", &["sh", "-c", "exec wifi auto >/dev/null 2>&1 </dev/null"]) {
+                println!("init: cannot start wifi auto (errno {})", e);
             }
         }
         loop {

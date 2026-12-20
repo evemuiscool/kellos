@@ -170,6 +170,39 @@ if [ -n "${KELLOS_AMDGPU:-}" ]; then
   echo "firmware: ${#fws[@]} amdgpu files in /disk/lib/firmware/amdgpu on the ramdisk"
 fi
 
+# WiFi cards' firmware (redistributable, with its licence): what src/drivers/net/wifi asks
+# for, from the host's /lib/firmware (Debian: firmware-realtek) or KELLOS_WIFI_FW.
+wififw="${KELLOS_WIFI_FW:-/lib/firmware}"
+wifi_licence="${KELLOS_WIFI_LICENCE:-/usr/share/doc/firmware-realtek/copyright}"
+fws=()
+for fw in $(sed -n 's/^const FIRMWARE: &str = "\(.*\)";$/\1/p' -- $(find "$ROOT/src/drivers/net/wifi" -name '*.rs')); do
+  if [ -f "$wififw/$fw" ]; then fws+=("$fw"); else echo "mkusb: no $wififw/$fw (firmware-realtek): that WiFi card won't work" >&2; fi
+done
+if [ ${#fws[@]} -gt 0 ] && [ ! -f "$wifi_licence" ]; then
+  echo "mkusb: no $wifi_licence (KELLOS_WIFI_LICENCE), which has to come with the firmware: image without WiFi firmware" >&2
+  fws=()
+fi
+if [ ${#fws[@]} -gt 0 ]; then
+  ramdisk_room 4
+  for d in /lib /lib/firmware $(dirname "${fws[@]}" | sort -u | sed 's|^|/lib/firmware/|'); do
+    debugfs -R "stat $d" "$out/ramdisk.img" 2>/dev/null | grep -q "Type: directory" ||
+      debugfs -w -R "mkdir $d" "$out/ramdisk.img" >/dev/null 2>&1
+  done
+  for fw in "${fws[@]}" ; do
+    debugfs -w -R "rm /lib/firmware/$fw" "$out/ramdisk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $(readlink -f "$wififw/$fw") /lib/firmware/$fw" "$out/ramdisk.img" >/dev/null 2>&1
+    debugfs -R "dump /lib/firmware/$fw $out/fwcheck.bin" "$out/ramdisk.img" >/dev/null 2>&1
+    cmp -s "$wififw/$fw" "$out/fwcheck.bin" || { echo "mkusb: $fw did not copy into the ramdisk" >&2; exit 1; }
+  done
+  debugfs -w -R "rm /lib/firmware/LICENCE.wifi" "$out/ramdisk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "write $wifi_licence /lib/firmware/LICENCE.wifi" "$out/ramdisk.img" >/dev/null 2>&1
+  debugfs -R "dump /lib/firmware/LICENCE.wifi $out/fwcheck.bin" "$out/ramdisk.img" >/dev/null 2>&1
+  cmp -s "$wifi_licence" "$out/fwcheck.bin" || { echo "mkusb: the WiFi firmware's licence did not copy into the ramdisk" >&2; exit 1; }
+  rm -f "$out/fwcheck.bin"
+  e2fsck -fn "$out/ramdisk.img" >/dev/null 2>&1 || { echo "mkusb: ramdisk fails fsck after writing WiFi firmware" >&2; exit 1; }
+  echo "firmware: ${fws[*]} in /disk/lib/firmware on the ramdisk"
+fi
+
 # The GUI: glibc first (the compositor is a dynamic glibc program), then its own
 # installer, which also makes Kellos boot into it.
 if $gui; then

@@ -232,6 +232,8 @@ GPT
       # `echo nmi | socat - UNIX-CONNECT:target/boot/selfhost-monitor.sock` dumps the
       # tasks to the serial log if the build hangs (smp::nmi).
       monitor_sock="$OUT/selfhost-monitor.sock" ;;
+    wifi_card*) # a real card's timing (tools/wifi-test/card.sh)
+      [ -w /dev/kvm ] && use_kvm=1 ;;
     swap*)
       # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
       mem=256M
@@ -278,7 +280,7 @@ if $test_mode; then
       # the MSI-X test device. See tests/msi.rs.
       -device edu -device nvme,serial=kellos-msix)
   case "$name" in
-    igb*|nohw*|nettools*) ;;
+    igb*|nohw*|nettools*|wifi*) ;;
     *) q+=(-netdev user,id=net0 -device e1000,netdev=net0) ;;
   esac
   case "$name" in

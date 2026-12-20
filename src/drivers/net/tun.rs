@@ -18,7 +18,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const MISC_MAJOR: u32 = 10;
 pub const TUN_MINOR: u32 = 200;
@@ -113,10 +112,6 @@ fn open(minor: u32) -> Result<Arc<dyn FileOps>> {
     Ok(Arc::new(TunFile { dev: SpinLockNoIrq::new(None) }))
 }
 
-/// The next interface index to hand out. Indexes aren't reused, so a socket still
-/// holding a closed TAP's index can't end up on another interface.
-static NEXT_INDEX: AtomicU32 = AtomicU32::new(0);
-
 /// Linux's dev_valid_name.
 fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s != "." && s != ".."
@@ -136,8 +131,7 @@ fn create(n: &mut net::Net, want: &str, shared: &Arc<Shared>) -> core::result::R
         _ => return Err(EINVAL),
     };
     if !valid_name(&name) { return Err(EINVAL); }
-    let index = (n.ifaces.iter().map(|i| i.index).max().unwrap_or(0) + 1).max(NEXT_INDEX.load(Ordering::Relaxed));
-    NEXT_INDEX.store(index + 1, Ordering::Relaxed);
+    let index = n.next_index();
     // A random locally administered unicast address, as Linux gives a TAP.
     let r = crate::syscall::rand_u64().to_le_bytes();
     let mac = [(r[0] & 0xfe) | 0x02, r[1], r[2], r[3], r[4], r[5]];

@@ -1,0 +1,10 @@
+[package]
+name = "wifi-test"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+# The kernel's WiFi stack (src/net/wifi), compiled for the host and tested there:
+# tools/wifi-test/run.sh
+[workspace]

@@ -14,6 +14,7 @@ use crate::task::timer;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const IFF_UP: u32 = 0x1;
 pub const IFF_BROADCAST: u32 = 0x2;
@@ -182,8 +183,19 @@ impl Net {
     pub fn iface(&self, index: u32) -> Option<&Iface> { self.ifaces.iter().find(|i| i.index == index) }
     pub fn iface_mut(&mut self, index: u32) -> Option<&mut Iface> { self.ifaces.iter_mut().find(|i| i.index == index) }
     pub fn iface_by_name(&self, name: &str) -> Option<&Iface> { self.ifaces.iter().find(|i| i.name == name) }
-    /// The first Ethernet interface (eth0), if any.
-    pub fn primary(&self) -> Option<&Iface> { self.ifaces.iter().find(|i| !i.is_loopback()) }
+    /// The first interface with an IPv4 address (not loopback), else eth0, if any.
+    pub fn primary(&self) -> Option<&Iface> {
+        let mut cards = self.ifaces.iter().filter(|i| !i.is_loopback());
+        cards.clone().find(|i| !i.v4.is_empty()).or_else(|| cards.next())
+    }
+    /// The index for a new interface. Indexes aren't reused, so a socket still holding a
+    /// closed TAP's index can't end up on another interface.
+    pub fn next_index(&self) -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let index = (self.ifaces.iter().map(|i| i.index).max().unwrap_or(0) + 1).max(NEXT.load(Ordering::Relaxed));
+        NEXT.store(index + 1, Ordering::Relaxed);
+        index
+    }
 
     /// Which interface owns local address `a` (any interface: the weak host model).
     pub fn local_iface(&self, a: &Addr) -> Option<u32> {

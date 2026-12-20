@@ -2,7 +2,8 @@
 //! ICMP/ICMPv6, neighbour discovery, SLAAC, MLD), UDP, TCP (window scaling, SACK,
 //! NewReno congestion control, keepalives), raw IP and packet sockets, rtnetlink, the
 //! classic interface ioctls and the Linux /proc/net files, over any number of
-//! interfaces: `lo` and one `ethN` per network card (e1000, igb).
+//! interfaces: `lo`, one `ethN` per network card (e1000, igb) and one `wlanN` per WiFi
+//! radio (wifi/).
 //!
 //! Addresses are 16 bytes for both families (IPv4 as ::ffff:a.b.c.d), so one socket
 //! table, routing table and neighbour cache serve both.
@@ -33,6 +34,7 @@ pub mod syscalls;
 pub mod tcp;
 pub mod udp;
 pub mod unix;
+pub mod wifi;
 
 use crate::drivers::net::{e1000, igb};
 use crate::sync::SpinLockNoIrq;
