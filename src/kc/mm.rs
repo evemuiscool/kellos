@@ -48,6 +48,8 @@ pub struct CTaskStruct {
     kthread: Option<Kthread>,
     /// kthread_create: the thread waits for wake_up_process (or kthread_stop) first.
     start: Option<Arc<Completion>>,
+    /// Its Linux task_struct, if it ran Linux code (kc/linux.rs).
+    pub linux: *mut c_void,
 }
 const _: () = assert!(core::mem::offset_of!(CTaskStruct, rk) == 48);
 
@@ -56,7 +58,7 @@ impl CTaskStruct {
         Box::new(CTaskStruct {
             mm: core::ptr::null_mut(), pid: 0, tgid: 0, flags: 0, comm: [0; TASK_COMM_LEN],
             stack: core::ptr::null_mut(), rk: core::ptr::null_mut(),
-            refs: AtomicU32::new(refs), kthread: None, start: None,
+            refs: AtomicU32::new(refs), kthread: None, start: None, linux: core::ptr::null_mut(),
         })
     }
     fn refresh(&mut self, p: &process::Process) {
@@ -73,17 +75,22 @@ impl CTaskStruct {
 /// Drop a reference to a task's C view (`Process` drop, kthread_stop).
 pub fn release_ctask(t: usize) {
     let t = t as *mut CTaskStruct;
-    if unsafe { &*t }.refs.fetch_sub(1, Ordering::AcqRel) == 1 { drop(unsafe { Box::from_raw(t) }); }
+    if unsafe { &*t }.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let b = unsafe { Box::from_raw(t) };
+        #[cfg(kellos_amdgpu)]
+        super::linux::release_slot(b.linux);
+        drop(b);
+    }
 }
 
 /// What `current` is before the scheduler runs (boot-time initcalls).
 static mut BOOT_TASK: CTaskStruct = CTaskStruct {
     mm: core::ptr::null_mut(), pid: 0, tgid: 0, flags: PF_KTHREAD, comm: *b"swapper\0\0\0\0\0\0\0\0\0",
-    stack: core::ptr::null_mut(), rk: core::ptr::null_mut(), refs: AtomicU32::new(1), kthread: None, start: None,
+    stack: core::ptr::null_mut(), rk: core::ptr::null_mut(), refs: AtomicU32::new(1), kthread: None, start: None, linux: core::ptr::null_mut(),
 };
 
 #[no_mangle]
-extern "C" fn rk_current() -> *mut CTaskStruct {
+pub(super) extern "C" fn rk_current() -> *mut CTaskStruct {
     if !process::sched_running() { return &raw mut BOOT_TASK; }
     let have = process::with_current(|p| p.ctask);
     let fresh = if have == 0 { Box::into_raw(CTaskStruct::new(1)) as usize } else { 0 };
@@ -522,6 +529,28 @@ unsafe extern "C" fn vm_insert_page(cv: *mut CVma, addr: c_ulong, p: *mut page::
     });
     if r == 0 { m.rss.fetch_add(1, Ordering::Relaxed); }
     r
+}
+
+/// Linux's vmf_insert_pfn_prot: map frame `pfn` at `addr` of `cv` (mmap lock held) with its
+/// own cache type, no page reference. 0 also if something is mapped there already.
+#[no_mangle]
+unsafe extern "C" fn rk_vm_insert_pfn(cv: *mut CVma, addr: c_ulong, pfn: c_ulong, cache: c_uint, write: bool) -> c_int {
+    let cv = unsafe { &*cv };
+    if addr % 4096 != 0 || addr < cv.vm_start || addr >= cv.vm_end { return -EFAULT as c_int; }
+    let m = unsafe { mm_of(cv.vm_mm) };
+    let Some(cache) = super::mem::cache_type(cache) else { return -EINVAL as c_int };
+    let mut flags = pt::USER | pt::PRESENT | pt::SPECIAL | mm::cache_bits(cache);
+    if cv.vm_flags & mm::VM_EXEC as c_ulong == 0 { flags |= pt::NX; }
+    if cv.vm_flags & mm::VM_SHARED as c_ulong != 0 { flags |= pt::SHARED; }
+    if write && cv.vm_flags & mm::VM_WRITE as c_ulong != 0 { flags |= pt::WRITABLE; }
+    crate::memory::with(|mem| {
+        let Some(e) = pt::entry(mem, m.l4, addr, true) else { return -ENOMEM as c_int };
+        if !pt::is_mapped(*e) {
+            *e = (pfn << 12) | flags;
+            pt::flush_page(m.l4, addr);
+        }
+        0
+    })
 }
 
 /// Resolve a fault at `addr` of `cv` as a CPU access would (mmap lock held).

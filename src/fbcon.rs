@@ -182,6 +182,58 @@ pub fn init(virt: u64, info: FrameBufferInfo) -> (usize, usize) {
     (cols, rows)
 }
 
+// ---------------- moving to a display driver's framebuffer ----------------
+
+/// The boot framebuffer (mapping, physical address, format) while `detach`ed.
+static DETACHED: SpinLock<Option<(u64, u64, FrameBufferInfo)>> = SpinLock::new(None);
+
+/// A driver takes over the device whose memory is `[base, base + len)`: if the console's
+/// framebuffer is in it, stop drawing there. What is printed until `attach` or `restore`
+/// goes to the grid (and the serial console). True if it was.
+pub fn detach(base: u64, len: u64) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _w = crate::vga::WRITER.lock(); // nothing is being drawn
+        let phys = PHYS.load(Ordering::Relaxed);
+        if phys == 0 || phys < base || phys - base >= len { return false; }
+        let Some(fb) = FB.lock().fb.take() else { return false };
+        PHYS.store(0, Ordering::Relaxed);
+        *INFO.lock() = None;
+        *DETACHED.lock() = Some((fb.base, phys, fb.info));
+        true
+    })
+}
+
+/// The driver that made the console `detach` failed: draw on the old framebuffer again.
+pub fn restore() {
+    let Some((virt, phys, info)) = x86_64::instructions::interrupts::without_interrupts(|| DETACHED.lock().take()) else { return };
+    if !present() { switch_to(virt, phys, info); }
+}
+
+/// Draw on (and offer as /dev/fb0) a 32-bit XRGB framebuffer in device memory.
+pub fn attach(phys: u64, width: usize, height: usize, pitch: usize) -> Result<(), &'static str> {
+    if width == 0 || height == 0 || pitch < width * 4 || pitch % 4 != 0 { return Err("bad geometry"); }
+    let virt = crate::vmm::ioremap(phys, (pitch * height) as u64, crate::pat::CacheType::WriteCombining)?;
+    x86_64::instructions::interrupts::without_interrupts(|| *DETACHED.lock() = None);
+    switch_to(virt, phys, FrameBufferInfo {
+        byte_len: pitch * height, width, height, pixel_format: PixelFormat::Bgr, bytes_per_pixel: 4, stride: pitch / 4,
+    });
+    Ok(())
+}
+
+fn switch_to(virt: u64, phys: u64, info: FrameBufferInfo) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut w = crate::vga::WRITER.lock();
+        let (cols, rows) = init(virt, info);
+        set_phys(phys);
+        w.attach(crate::vga::Backend::Framebuffer, cols, rows);
+        w.flush();
+    });
+    if crate::splash::active() {
+        crate::splash::begin();
+        crate::splash::show_logo();
+    }
+}
+
 /// Record where the framebuffer is in physical memory (for /dev/fb0).
 pub fn set_phys(phys: u64) { PHYS.store(phys, Ordering::Relaxed); }
 

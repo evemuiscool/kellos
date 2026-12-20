@@ -50,6 +50,15 @@ pub fn install_fd(file: FileRef, cloexec: bool, min: usize) -> SysResult {
     Ok(i as u64)
 }
 
+/// Put `file` in slot `fd`, which the caller reserved, keeping its close-on-exec flag.
+pub fn replace_fd(fd: usize, file: FileRef) {
+    let old = process::with_current(|p| match p.fds.lock().get_mut(fd) {
+        Some(Some(f)) => core::mem::replace(&mut f.file, file),
+        _ => file, // closed meanwhile (by another thread): the new file just goes away
+    });
+    drop(old);
+}
+
 fn dup_into(old: u64, new: Option<u64>, cloexec: bool) -> SysResult {
     let file = get_file(old)?;
     match new {

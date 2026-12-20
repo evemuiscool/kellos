@@ -356,8 +356,15 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code
     panic!("EXCEPTION: DOUBLE FAULT\n{:#?}", frame);
 }
 
-extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
+#[cfg_attr(not(kellos_amdgpu), allow(unused_mut))]
+extern "x86-interrupt" fn invalid_opcode_handler(mut frame: InterruptStackFrame) {
     if from_user(&frame) { kill_user(&frame, process::SIGILL, format_args!("illegal instruction")); }
+    // WARN_ON in Linux's DRM code is a ud2 with an entry in its bug table.
+    #[cfg(kellos_amdgpu)]
+    if let Some(next) = crate::kc::linux::warn_trap(frame.instruction_pointer.as_u64()) {
+        unsafe { frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(next)) };
+        return;
+    }
     panic!("EXCEPTION: INVALID OPCODE\n{:#?}", frame);
 }
 

@@ -209,6 +209,8 @@ struct file_operations {
     long (*unlocked_ioctl)(struct file *f, unsigned int cmd, unsigned long arg);
     int (*mmap)(struct file *f, struct vm_area_struct *vma);
     __poll_t (*poll)(struct file *f, poll_table *pt);
+    /* NULL: the inode's size and the usual arithmetic. Returns the new offset or -errno. */
+    loff_t (*llseek)(struct file *f, loff_t off, int whence);
 };
 
 /* major 0: pick a free one (from 240 down). Returns the major or -errno. `name` and

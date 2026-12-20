@@ -190,6 +190,7 @@ pub struct CFileOps {
     pub unlocked_ioctl: Option<unsafe extern "C" fn(*mut CFile, c_uint, c_ulong) -> c_long>,
     pub mmap: Option<unsafe extern "C" fn(*mut CFile, *mut CVma) -> c_int>,
     pub poll: Option<unsafe extern "C" fn(*mut CFile, *mut PollTable) -> c_uint>,
+    pub llseek: Option<unsafe extern "C" fn(*mut CFile, i64, c_int) -> i64>,
 }
 
 /// An open file of a C character device.
@@ -245,6 +246,13 @@ impl FileOps for CDevFile {
         let r = unsafe { io(self.file(f), cmd as c_uint, arg) };
         if r < 0 { Err(-r) } else { Ok(r as u64) }
     }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        let Some(seek) = self.ops().llseek else { return crate::vfs::file::generic_llseek(f, pos, off, whence) };
+        let r = unsafe { seek(self.file(f), off, whence as c_int) };
+        if r < 0 { return Err(-r); }
+        *pos = r as u64;
+        Ok(*pos)
+    }
     fn mmap_late(&self) -> bool { true }
     fn mmap(&self, f: &File, vma: &mut Vma) -> Result<()> {
         let Some(mm_hook) = self.ops().mmap else { return Err(ENODEV) };
@@ -298,6 +306,37 @@ impl FileOps for CDevFile {
         if let Some(r) = self.ops().release { unsafe { r(self.file(f)) }; }
     }
     fn as_any(&self) -> Option<&dyn core::any::Any> { Some(self) }
+}
+
+/// A descriptor reserved by `rk_fd_reserve`: every operation fails until it is installed.
+struct ReservedFile;
+impl FileOps for ReservedFile {}
+
+/// Linux's get_unused_fd_flags: the lowest free descriptor of the current process, or
+/// -errno. Until rk_fd_install it names a file that does nothing (on Linux: EBADF).
+#[no_mangle]
+extern "C" fn rk_fd_reserve(cloexec: bool) -> c_int {
+    let f = crate::vfs::eventfd::new_anon_file("[reserved]", 2, Arc::new(ReservedFile), alloc::boxed::Box::new(()));
+    match crate::vfs::syscalls::install_fd(f, cloexec, 0) { Ok(fd) => fd as c_int, Err(e) => -e as c_int }
+}
+
+/// put_unused_fd.
+#[no_mangle]
+extern "C" fn rk_fd_unreserve(fd: c_int) { let _ = crate::vfs::syscalls::sys_close(fd as u64); }
+
+/// fd_install: make reserved `fd` an open file without a device node, with C operations
+/// and `private` as its private_data. Its release hook runs when the last descriptor goes.
+#[no_mangle]
+unsafe extern "C" fn rk_fd_install(fd: c_int, name: *const c_char, flags: c_uint, fops: *const CFileOps, private: *mut c_void) {
+    let ops = CDevFile {
+        fops,
+        cf: UnsafeCell::new(CFile {
+            private_data: private, f_flags: flags, major: 0, minor: 0, pad: 0, rk: core::ptr::null_mut(),
+            f_mapping: core::ptr::null_mut(), f_op: fops as *const c_void,
+        }),
+    };
+    let f = crate::vfs::eventfd::new_anon_file(unsafe { super::cstr(name) }, flags, Arc::new(ops), alloc::boxed::Box::new(()));
+    crate::vfs::syscalls::replace_fd(fd as usize, f);
 }
 
 /// The C file behind descriptor `fd` of the current process, if it is a C character

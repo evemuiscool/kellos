@@ -7,6 +7,8 @@
 #   --nvidia            link NVIDIA's driver in (built by tools/build-nvidia.sh the first
 #                       time) and put its firmware and Vulkan in the ramdisk (the
 #                       default when kellos.env sets KELLOS_NVIDIA)
+#   --amdgpu            link Linux's amdgpu in (built by tools/build-amdgpu.sh, which fetches
+#                       the Linux source) and put this host's AMD firmware in the ramdisk
 #   --no-gui            boot image without the GUI (kellos-gui)
 #   --deps              rebuild BusyBox, bash, Dropbear, musl and the Kellos libc even when built
 #   --check             only check the host has what the build needs
@@ -23,6 +25,7 @@
 #      tools/build-disktools.sh      e2fsprogs, dosfstools, sfdisk (/usr/sbin)
 #      tools/build-dynamic.sh        musl + Kellos libc dynamic linkers
 #   3. tools/build-nvidia.sh         with --nvidia: target/nvidia/nv-kernel.o
+#      tools/build-amdgpu.sh        with --amdgpu: target/amdgpu/linux.o
 #   4. kellos-gui                    cloned into KELLOS_GUI if it isn't there
 #   5. tools/mkusb.sh                the kernel (cargo), the ramdisk, the boot image:
 #                                    target/usb/kellos-usb.img
@@ -37,18 +40,19 @@ cd "$ROOT"
 . "$ROOT/tools/lib/config.sh" "$ROOT"
 
 GUI_REPO="${KELLOS_GUI_REPO:-https://github.com/evemuiscool/kellos-gui.git}"
-release=false nvidia=$([ -n "${KELLOS_NVIDIA:-}" ] && echo true || echo false) gui=true deps=false check_only=false update_disk="" flash="" mkusb_args=()
+release=false amdgpu=$([ -n "${KELLOS_AMDGPU:-}" ] && echo true || echo false) nvidia=$([ -n "${KELLOS_NVIDIA:-}" ] && echo true || echo false) gui=true deps=false check_only=false update_disk="" flash="" mkusb_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) release=true; shift ;;
     --nvidia) nvidia=true; shift ;;
+    --amdgpu) amdgpu=true; shift ;;
     --no-gui) gui=false; shift ;;
     --deps) deps=true; shift ;;
     --check) check_only=true; shift ;;
     --update-disk) update_disk="${2:?--update-disk DEV}"; shift 2 ;;
     --flash) flash="${2:?--flash DEV}"; shift 2 ;;
     --) shift; mkusb_args+=("$@"); break ;;
-    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "build: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
 done
@@ -116,6 +120,14 @@ else
   unset KELLOS_NVIDIA
 fi
 
+if $amdgpu; then
+  step "3/5 Linux's amdgpu (tools/build-amdgpu.sh)"
+  bash tools/build-amdgpu.sh
+  export KELLOS_AMDGPU="$ROOT/target/amdgpu/linux.o"
+else
+  unset KELLOS_AMDGPU
+fi
+
 # ---- 4. the GUI ----
 if $gui; then
   step "4/5 kellos-gui ($KELLOS_GUI)"
@@ -140,7 +152,7 @@ img="$ROOT/target/usb/kellos-usb.img"
   echo "built:      $(date -u '+%Y-%m-%d %H:%M UTC') on $(uname -n)"
   echo "kellos:     $(git -C "$ROOT" describe --always --dirty 2>/dev/null) ($(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null))"
   $gui && echo "kellos-gui: $(git -C "$KELLOS_GUI" describe --always --dirty 2>/dev/null) ($(git -C "$KELLOS_GUI" rev-parse --abbrev-ref HEAD 2>/dev/null))"
-  echo "kernel:     $($release && echo release || echo debug)$($nvidia && echo ', NVIDIA')"
+  echo "kernel:     $($release && echo release || echo debug)$($nvidia && echo ', NVIDIA')$($amdgpu && echo ', amdgpu')"
 } > "$ROOT/target/usb/BUILD-INFO"
 step "done"
 cat "$ROOT/target/usb/BUILD-INFO"

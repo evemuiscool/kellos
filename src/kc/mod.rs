@@ -21,6 +21,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 pub mod chrdev;
 pub mod firmware;
+#[cfg(kellos_amdgpu)]
+pub mod linux;
 pub mod mem;
 pub mod pci;
 pub mod mm;

@@ -314,6 +314,10 @@ if $test_mode; then
           -device usb-kbd,id=kbd1,bus=xhci.0,port=2.1,display=vga1
           -qmp "unix:$qmp,server=on,wait=off") ;;
     igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
+    amdgpu*)
+      # No Radeon in QEMU: a second display for Linux's bochs DRM driver, which runs on
+      # the same DRM core, TTM and glue (tests/amdgpu.rs).
+      q+=(-device bochs-display) ;;
     nettools*)
       # eth0 as usual, with 10.0.2.100:443 leading to a TLS server on the host (openssl
       # s_server -www, self-signed; each guest connection runs a socat bridge to it), and

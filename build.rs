@@ -289,6 +289,12 @@ fn build_kernel_c(root: &std::path::Path) {
         objs.extend(build_nvidia_glue(root, &flags, &out, &PathBuf::from(nv)));
         println!("cargo:rustc-cfg=kellos_nvidia");
     }
+    println!("cargo::rustc-check-cfg=cfg(kellos_amdgpu)");
+    println!("cargo:rerun-if-env-changed=KELLOS_AMDGPU");
+    if let Some(linux) = env::var("KELLOS_AMDGPU").ok().filter(|s| !s.is_empty()) {
+        objs.extend(build_amdgpu_shim(&csrc, &flags, &out, &PathBuf::from(linux)));
+        println!("cargo:rustc-cfg=kellos_amdgpu");
+    }
     if let Ok(extra) = env::var("KELLOS_KC_OBJECTS") {
         for o in extra.split_whitespace() {
             let p = PathBuf::from(o);
@@ -302,6 +308,19 @@ fn build_kernel_c(root: &std::path::Path) {
     assert!(st.success(), "ar failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static:+whole-archive=kc");
+}
+
+/// Linux's amdgpu and DRM (`KELLOS_AMDGPU=target/amdgpu/linux.o`, built by
+/// tools/build-amdgpu.sh with the Linux side of the glue in it) and the kellos side of
+/// the glue, csrc/amdgpu/shim.c. Cfg kellos_amdgpu. Nothing is stubbed: a symbol
+/// linux.o needs that neither side has is a link error.
+fn build_amdgpu_shim(csrc: &std::path::Path, flags: &[String], out: &std::path::Path, linux: &std::path::Path) -> Vec<PathBuf> {
+    assert!(linux.exists(), "KELLOS_AMDGPU: {} does not exist (run tools/build-amdgpu.sh)", linux.display());
+    println!("cargo:rerun-if-changed={}", linux.display());
+    let obj = out.join("amdgpu-shim.o");
+    let st = Command::new("gcc").args(flags).arg("-c").arg(csrc.join("amdgpu/shim.c")).arg("-o").arg(&obj).status().expect("gcc");
+    assert!(st.success(), "compiling csrc/amdgpu/shim.c failed");
+    vec![obj, linux.to_path_buf()]
 }
 
 /// NVIDIA's resource manager core (`KELLOS_NVIDIA=target/nvidia/nv-kernel.o`, built by

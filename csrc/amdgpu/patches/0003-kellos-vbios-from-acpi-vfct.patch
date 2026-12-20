@@ -1,0 +1,19 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
+index f28dec363..7e92615e2 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
+@@ -361,7 +361,13 @@ static bool amdgpu_read_disabled_bios(struct amdgpu_device *adev)
+ 		false : amdgpu_asic_read_disabled_bios(adev);
+ }
+ 
+-#ifdef CONFIG_ACPI
++#ifdef KELLOS_LINUX
++/* Kellos: no ACPICA, but the tables themselves (csrc/amdgpu/linux/lk_dev.c). */
++struct acpi_table_header *kellos_acpi_table(const char *sig);
++#define acpi_get_table(sig, n, out) ((*(out) = kellos_acpi_table(sig)) ? AE_OK : AE_NOT_FOUND)
++#define acpi_put_table(hdr) ((void)(hdr))
++#endif
++#if defined(CONFIG_ACPI) || defined(KELLOS_LINUX)
+ /**
+  * amdgpu_acpi_vfct_match() - Check if a VFCT entry matches the device
+  * @adev: AMDGPU device

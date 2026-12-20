@@ -217,6 +217,7 @@ pub fn ioremap(phys: u64, size: u64, cache: CacheType) -> Result<u64, &'static s
     if end > max_phys() { return Err("physical address beyond the CPU's address width"); }
     if frame::overlaps_system_ram(start, end) { return Err("ioremap of RAM"); }
     let mut cache = cache.effective();
+    let mut adopted = false;
     with_region(&IOREMAP, memory::IOREMAP_SLOT, |r| {
         for (_, (len, a)) in r.va.used.iter() {
             if let Alloc::Io { phys: p, cache: c, .. } = a {
@@ -224,8 +225,13 @@ pub fn ioremap(phys: u64, size: u64, cache: CacheType) -> Result<u64, &'static s
                 if ps < end && start < pe && *c != cache {
                     // As Linux's memtype reservation: a UC- request takes on the
                     // type already there (e.g. a GPU driver mapping its BAR UC-
-                    // where the boot framebuffer is mapped WC).
-                    if cache != CacheType::UncachedMinus { return Err("range already mapped with another cache type"); }
+                    // where the boot framebuffer is mapped WC), and a WC request
+                    // settles for UC-. Once only: pieces of different types
+                    // under one range stay a conflict.
+                    if adopted || !(cache == CacheType::UncachedMinus || cache == CacheType::WriteCombining && *c == CacheType::UncachedMinus) {
+                        return Err("range already mapped with another cache type");
+                    }
+                    adopted = true;
                     cache = *c;
                 }
             }

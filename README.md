@@ -118,10 +118,12 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 - Missing hardware skipped cleanly ✅
 - NVIDIA GPU (RTX 2080 Ti, driver 610.43.02, see [csrc/nvidia/README.md](csrc/nvidia/README.md)) ✅
 - NVIDIA display: mode setting, page flips ✅
+- DRM/KMS (`/dev/dri`, Linux's DRM core) ✅
+- AMD GPU (Linux's amdgpu, see [csrc/amdgpu/README.md](csrc/amdgpu/README.md)), on a real card ❌
 - `nvidia-smi` ✅
 - CUDA ✅
 - Vulkan ✅
-- Other GPUs (AMD, Intel) ❌
+- Intel GPUs ❌
 - Sound: Intel HD Audio playback (analog outputs) ✅
 - ALSA (`/dev/snd`, alsa-lib's `aplay`, `amixer`, `speaker-test`) ✅
 - OSS (`/dev/dsp`, `/dev/mixer`) ✅
@@ -228,6 +230,7 @@ tools/install-selfhost.sh img   # disk for building Kellos on Kellos (cargo test
 tools/install-rust.sh [img] # host's rustup toolchain + gcc/ld on disk.img instead (~650 MB)
 tools/install-firefox.sh [img]   # host Firefox ESR + GTK files on disk.img (rebuilds it, ~1.1 GB)
 tools/build-nvidia.sh       # optional: NVIDIA nv-kernel.o + GSP firmware (prebuilt, in third_party/nvidia) into target/nvidia/
+tools/build-amdgpu.sh       # optional: Linux's amdgpu into target/amdgpu/ (fetches the Linux source)
 tools/build.sh              # all of the above that the boot image needs, then the image (--help)
 cargo run                   # boot in QEMU (UEFI, q35, AHCI disks)
 cargo test                  # run the test suite, one QEMU per test binary
@@ -278,6 +281,7 @@ instead of q35), `KELLOS_SMP=N` (CPUs, default 4; tests named `*_up` get 1), `KE
 `KELLOS_NIC=e1000|igb|none`, `KELLOS_USB=1` (xHCI + USB keyboard and mouse).
 Build-time: `KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o` links NVIDIA's resource manager
 and the glue in `csrc/nvidia/` (`cargo test --test nvidia` checks it starts and answers `/dev/nvidiactl` ioctls).
+`KELLOS_AMDGPU=$PWD/target/amdgpu/linux.o` links Linux's amdgpu (`tools/build-amdgpu.sh`; `cargo test --test amdgpu`).
 `KELLOS_IOMMU=on|pt|off`: AMD IOMMU translating (default), passing every device through, or left off.
 
 Some test binaries get their own devices from `tools/runner.sh` (by name): `nvme` (NVMe

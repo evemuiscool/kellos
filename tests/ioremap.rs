@@ -139,6 +139,12 @@ fn framebuffer_write_combining() {
     for i in 0..w * h { unsafe { write_volatile((uc + i * 4) as *mut u32, 0x00FF_FFFF - pixel(i % w, i / w)) }; }
     let uc_cycles = unsafe { core::arch::x86_64::_rdtsc() } - t0;
     vmm::iounmap(uc);
+    // Asking for WC where a UC- mapping exists gives UC-, as on Linux (its bochs driver).
+    let minus = vmm::ioremap(lfb, size, CacheType::UncachedMinus).unwrap();
+    let settled = vmm::ioremap(lfb, 4096, CacheType::WriteCombining).expect("WC over UC-");
+    assert_eq!(mapped_type(settled), Some(CacheType::UncachedMinus));
+    vmm::iounmap(settled);
+    vmm::iounmap(minus);
     // Leave the test pattern on screen for anyone taking a screendump.
     let fb = vmm::ioremap(lfb, size, CacheType::WriteCombining).unwrap();
     for y in 0..h { for x in 0..w { unsafe { write_volatile((fb + (y * w + x) * 4) as *mut u32, pixel(x, y)) }; } }

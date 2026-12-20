@@ -100,6 +100,8 @@ pub const PHYSMAP_SLOTS: core::ops::Range<usize> = 256..272;
 pub const HEAP_SLOT: usize = 288;
 pub const VMALLOC_SLOT: usize = 320;
 pub const IOREMAP_SLOT: usize = 384;
+/// Linux's `struct page` array, for the amdgpu port (src/kc/linux.rs).
+pub const LINUX_VMEMMAP_SLOT: usize = 416;
 
 /// First virtual address of a PML4 slot (sign-extended).
 pub const fn slot_base(slot: usize) -> u64 {
@@ -109,8 +111,8 @@ pub const fn slot_base(slot: usize) -> u64 {
 pub const SLOT_SIZE: u64 = 1 << 39;
 
 /// Physical addresses of the PML3s pre-allocated for kernel regions (index: slot).
-static REGION_L3: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-const RESERVED_SLOTS: [usize; 3] = [HEAP_SLOT, VMALLOC_SLOT, IOREMAP_SLOT];
+static REGION_L3: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const RESERVED_SLOTS: [usize; 4] = [HEAP_SLOT, VMALLOC_SLOT, IOREMAP_SLOT, LINUX_VMEMMAP_SLOT];
 
 /// Give the heap, vmalloc and ioremap slots an empty PML3 in the kernel's PML4 (see the
 /// module docs for why this must happen before any process exists).

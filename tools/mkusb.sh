@@ -24,6 +24,10 @@
 # With KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o in the environment the kernel has
 # the NVIDIA driver, and the ramdisk gets its GSP firmware under /lib/firmware.
 #
+# With KELLOS_AMDGPU=$PWD/target/amdgpu/linux.o (tools/build-amdgpu.sh) it has Linux's
+# amdgpu, and the ramdisk gets the AMD firmware of this host: Debian's firmware-amd-graphics,
+# or any directory of amdgpu .bin files given as KELLOS_AMDGPU_FW. ~90 MiB.
+#
 # --netconsole writes /etc/netconsole.conf into the ramdisk (disk.img itself is
 # not touched), so the kernel log goes out as UDP once DHCP is up. On the receiving
 # machine: `nc -klu PORT` (or socat -u UDP-RECV:PORT -).
@@ -45,7 +49,7 @@ while [ $# -gt 0 ]; do
     --release) profile=release; cargo_flags+=(--release); shift ;;
     --no-gui) gui=false; shift ;;
     --toolchain) toolchain=true; shift ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "mkusb: unknown argument $1" >&2; exit 1 ;;
   esac
 done
@@ -138,6 +142,32 @@ if [ -n "${KELLOS_NVIDIA:-}" ]; then
   else
     echo "mkusb: no NVIDIA $ver .debs (NVIDIA_DEB_DIR): ramdisk without nvidia-smi"
   fi
+fi
+
+# AMD's firmware (redistributable, with its licence), for a kernel built with KELLOS_AMDGPU.
+if [ -n "${KELLOS_AMDGPU:-}" ]; then
+  amdfw="${KELLOS_AMDGPU_FW:-/lib/firmware/amdgpu}"
+  shopt -s nullglob; fws=("$amdfw"/*.bin); shopt -u nullglob
+  [ ${#fws[@]} -gt 0 ] || { echo "mkusb: no amdgpu firmware (*.bin) in $amdfw: install firmware-amd-graphics, or set KELLOS_AMDGPU_FW" >&2; exit 1; }
+  ramdisk_room $(( $(du -cLm "${fws[@]}" | tail -1 | cut -f1) + 16 ))
+  for d in /lib /lib/firmware /lib/firmware/amdgpu; do
+    debugfs -R "stat $d" "$out/ramdisk.img" 2>/dev/null | grep -q "Type: directory" ||
+      debugfs -w -R "mkdir $d" "$out/ramdisk.img" >/dev/null 2>&1
+  done
+  for fw in "${fws[@]}"; do echo "write $(readlink -f "$fw") /lib/firmware/amdgpu/$(basename "$fw")"; done > "$out/amdfw.cmd"
+  for lic in "$amdfw"/LICENSE* /usr/share/doc/firmware-amd-graphics/copyright; do
+    if [ -f "$lic" ]; then echo "write $lic /lib/firmware/amdgpu/LICENSE" >> "$out/amdfw.cmd"; break; fi
+  done
+  debugfs -w -f "$out/amdfw.cmd" "$out/ramdisk.img" >/dev/null 2>&1
+  e2fsck -fn "$out/ramdisk.img" >/dev/null 2>&1 || { echo "mkusb: ramdisk fails fsck after writing amdgpu firmware" >&2; exit 1; }
+  # Check the bytes made it.
+  rm -rf "$out/fwcheck"; mkdir "$out/fwcheck"
+  debugfs -R "rdump /lib/firmware/amdgpu $out/fwcheck" "$out/ramdisk.img" >/dev/null 2>&1
+  for fw in "${fws[@]}"; do
+    cmp -s "$fw" "$out/fwcheck/amdgpu/$(basename "$fw")" || { echo "mkusb: $(basename "$fw") did not copy into the ramdisk" >&2; exit 1; }
+  done
+  rm -rf "$out/fwcheck" "$out/amdfw.cmd"
+  echo "firmware: ${#fws[@]} amdgpu files in /disk/lib/firmware/amdgpu on the ramdisk"
 fi
 
 # The GUI: glibc first (the compositor is a dynamic glibc program), then its own
