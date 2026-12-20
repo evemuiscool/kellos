@@ -187,7 +187,8 @@ Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodifie
 ## Installing
 
 Kellos installs next to another OS (dual boot) from a USB stick with a graphical
-installer:
+installer. Download it from [kellos.org](https://kellos.org/install.html) or
+[Releases](https://github.com/evemuiscool/kellos/releases) and follow the guide there, or build it yourself:
 
 1. Build the installer stick image: `tools/build.sh` (first time), then `tools/mkinstaller.sh`
    (`target/installer/kellos-installer.img`).
