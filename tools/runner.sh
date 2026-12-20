@@ -8,6 +8,8 @@
 #   KELLOS_MACHINE=q35|pc     QEMU machine (default q35; pc = i440fx with PIIX IDE)
 #   KELLOS_SMP=4              CPUs (default 4; tests named *_up get 1)
 #   KELLOS_DISPLAY=...        QEMU -display for `cargo run` (default: QEMU's own choice)
+#   KELLOS_RES=WxH            `cargo run` at this screen size (e.g. 3840x2160, for a sharp
+#                             fullscreen window on a 4K monitor; default: 1280x800)
 #   KELLOS_SERIAL=stdio       QEMU -serial target for `cargo run` (e.g. file:serial.log)
 #   KELLOS_QEMU_EXTRA="..."   extra QEMU arguments
 #   KELLOS_TEST_TIMEOUT=300   seconds before a test kernel is killed
@@ -86,6 +88,12 @@ if $test_mode; then
   case "$name" in ramdisk*) ramdisk="$ROOT/target/test-ramdisk.img" ;; esac
 fi
 [ -n "$ramdisk" ] && ib_args+=(--ramdisk "$ramdisk")
+res=""
+if ! $test_mode && [ -n "${KELLOS_RES:-}" ]; then
+  [[ "$KELLOS_RES" =~ ^[0-9]+x[0-9]+$ ]] || { echo "runner: KELLOS_RES must be WxH, like 3840x2160" >&2; exit 1; }
+  res=$KELLOS_RES
+  ib_args+=(--fb "$res")
+fi
 "$IB" "${ib_args[@]}"
 
 # ---- QEMU command line ----
@@ -393,6 +401,13 @@ else
   esac
   [ "${KELLOS_USB:-0}" = 1 ] && q+=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
   [ -n "${KELLOS_DISPLAY:-}" ] && q+=(-display "$KELLOS_DISPLAY")
+  if [ -n "$res" ]; then
+    # A VGA whose EDID offers this size, with the memory for it; the bootloader asks
+    # the firmware for the mode (image-builder --fb).
+    w=${res%x*} h=${res#*x}
+    vmem=$(( (w * h * 4 + 1048575) / 1048576 + 1 ))
+    q+=(-vga none -device "VGA,edid=on,xres=$w,yres=$h,xmax=$w,ymax=$h,vgamem_mb=$vmem")
+  fi
 fi
 # shellcheck disable=SC2206
 [ -n "${KELLOS_QEMU_EXTRA:-}" ] && q+=($KELLOS_QEMU_EXTRA)

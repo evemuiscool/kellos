@@ -3,7 +3,7 @@
 #
 #   target/usb/kellos-usb.img   GPT disk: a FAT EFI system partition holding
 #                                \EFI\BOOT\BOOTX64.EFI (bootloader 0.11), the kernel and
-#                                the ramdisk (a copy of disk.img: /disk on the machine),
+#                                the ramdisk (a fresh disk, tools/mkdisk.sh: /disk on the machine),
 #                                and a 16 MiB KELLOS-LOG partition the kernel writes its
 #                                log to (the last 8 boots; src/logdisk.rs). Read it back
 #                                on Linux with: sudo tools/usblog.py
@@ -24,7 +24,7 @@
 # With KELLOS_NVIDIA=$PWD/target/nvidia/nv-kernel.o in the environment the kernel has
 # the NVIDIA driver, and the ramdisk gets its GSP firmware under /lib/firmware.
 #
-# --netconsole writes /etc/netconsole.conf into the ramdisk copy (disk.img itself is
+# --netconsole writes /etc/netconsole.conf into the ramdisk (disk.img itself is
 # not touched), so the kernel log goes out as UDP once DHCP is up. On the receiving
 # machine: `nc -klu PORT` (or socat -u UDP-RECV:PORT -).
 #
@@ -58,8 +58,15 @@ kernel="$ROOT/target/x86_64-kellos/$profile/kellos"
 out="${KELLOS_USB_OUT:-$ROOT/target/usb}"   # (tests build theirs elsewhere)
 mkdir -p "$out"
 
-# The ramdisk: a copy of disk.img, so the stick boots with the same /disk.
-cp disk.img "$out/ramdisk.img"
+# The ramdisk: a fresh disk (tools/mkdisk.sh), with what's added below. Not disk.img:
+# that's the QEMU development disk, which collects whatever was tried on it (Firefox put
+# it over a 1 GiB EFI partition). KELLOS_RAMDISK_FROM=disk.img copies that instead.
+rm -f "$out/ramdisk.img"
+if [ -n "${KELLOS_RAMDISK_FROM:-}" ]; then
+  cp "$KELLOS_RAMDISK_FROM" "$out/ramdisk.img"
+else
+  bash "$ROOT/tools/mkdisk.sh" "$out/ramdisk.img" kellos >/dev/null || { echo "mkusb: can't make the ramdisk (tools/mkdisk.sh)" >&2; exit 1; }
+fi
 # Make sure the ramdisk has MiB free (debugfs writes don't grow it).
 ramdisk_room() { # MiB
   local img="$out/ramdisk.img" free
