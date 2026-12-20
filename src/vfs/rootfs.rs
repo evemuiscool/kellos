@@ -149,12 +149,15 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
     // The same for 32-bit programs (tools/install-glibc32.sh).
     tmpfs::add_symlink(&lib, "ld-linux.so.2", "/disk/lib/ld-linux.so.2");
     tmpfs::add_symlink(&lib, "i386-linux-gnu", "/disk/lib/i386-linux-gnu");
-    // A fuzzing kernel has Linux's path to kcov (and syzkaller's sandbox binds /sys).
+    // A fuzzing kernel has Linux's path to kcov (and syzkaller's sandbox binds /sys),
+    // and the class directory Linux's mac80211_hwsim module makes, which is what
+    // syzkaller looks for before injecting WiFi frames (simulated radios: net/wifi/hwsim.rs).
     #[cfg(kellos_kcov)]
     {
         let sys = tmpfs::add_dir(&r, "sys", 0o755);
         let debug = tmpfs::add_dir(&tmpfs::add_dir(&sys, "kernel", 0o755), "debug", 0o700);
         crate::kcov::init(&debug);
+        tmpfs::add_dir(&tmpfs::add_dir(&sys, "class", 0o755), "mac80211_hwsim", 0o755);
     }
     mount::set_root(sb, r);
 
