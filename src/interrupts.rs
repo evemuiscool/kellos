@@ -348,8 +348,8 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     println!("EXCEPTION: BREAKPOINT at {:?} (handled, resuming)", frame.instruction_pointer);
 }
 
-extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
-    crate::smp::nmi();
+extern "x86-interrupt" fn nmi_handler(frame: InterruptStackFrame) {
+    crate::smp::nmi(frame.instruction_pointer.as_u64(), frame.stack_pointer.as_u64());
 }
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {

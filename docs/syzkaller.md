@@ -31,4 +31,9 @@ syzkaller's `kellos` VM type recognises `KERNEL PANIC:`, symbolizes the `[bt]` l
 names the crash after the function. A hang gets an NMI, on which the kernel prints its
 CPUs and tasks.
 
+A CPU that loops with interrupts off would show up as whatever breaks first, such as
+syzkaller's lost connection. So a kcov kernel has a lockup detector (`src/lockup.rs`): after
+about 20 seconds the stuck CPU panics with the backtrace of its loop (`LOCKUP:`), and the
+crash is "lockup in <function>". It can't help when every CPU loops.
+
 A fixed bug gets a minimal C reproducer, `user/c/repro_*.c`, run by `tests/trinity.rs`.

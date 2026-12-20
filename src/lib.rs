@@ -32,6 +32,8 @@ pub mod kc;
 #[cfg(kellos_kcov)]
 pub mod kcov;
 pub mod klog;
+#[cfg(kellos_kcov)]
+pub mod lockup;
 pub mod logdisk;
 pub mod futex;
 pub mod kthread;
@@ -289,6 +291,8 @@ pub fn stack_scan() {
     let (lo, hi) = unsafe { (&__ehdr_start as *const u8 as u64, &etext as *const u8 as u64) };
     let rsp: u64;
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp) };
+    #[cfg(kellos_kcov)]
+    let rsp = lockup::scan_from(rsp);
     let off = memory::phys_offset();
     // Is `va` mapped (4-level walk from CR3 through the direct map)?
     let mapped = |va: u64| -> bool {

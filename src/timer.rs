@@ -338,6 +338,8 @@ fn do_tick(now: u64) -> u8 {
 /// The timer interrupt (PIT IRQ0 in early boot, the LAPIC timer afterwards).
 pub fn interrupt() -> u8 {
     let mut action = IRQ_NONE;
+    #[cfg(kellos_kcov)]
+    crate::lockup::check();
     let now = monotonic_ns();
     let c = this_cpu();
     let boot_cpu = percpu::cpu_id() == 0;

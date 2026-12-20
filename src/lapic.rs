@@ -154,6 +154,10 @@ pub fn send_ipi(apic_id: u32, vector: u8) { icr_send(apic_id, vector as u32) }
 /// An NMI to every other CPU (stopping them after a panic: works with interrupts off).
 pub fn send_nmi_all_but_self() { icr_send(0, ICR_NMI | ICR_ALL_BUT_SELF | ICR_ASSERT) }
 
+/// An NMI to the CPU with APIC ID `apic_id` (lockup.rs).
+#[cfg(kellos_kcov)]
+pub fn send_nmi(apic_id: u32) { icr_send(apic_id, ICR_NMI | ICR_ASSERT) }
+
 /// INIT (assert, then the level de-assert old CPUs want) to `apic_id`.
 pub fn send_init(apic_id: u32) {
     icr_send(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);

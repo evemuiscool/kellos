@@ -128,6 +128,8 @@
 pub fn cpu_relax() {
     core::hint::spin_loop();
     crate::tlb::poll();
+    #[cfg(kellos_kcov)]
+    crate::lockup::check();
 }
 
 pub mod mutex;

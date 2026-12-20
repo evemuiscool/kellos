@@ -87,12 +87,20 @@ pub fn stop_others() {
     while STOPPED.load(Ordering::Relaxed) + 1 < percpu::online_count() && !time::tsc_passed(end) { crate::sync::cpu_relax(); }
 }
 
+/// Is a panicking CPU stopping the others?
+#[cfg(kellos_kcov)]
+pub fn stopping() -> bool { STOPPING.load(Ordering::Relaxed) }
+
 /// The NMI handler: stop if a panic asked for it, otherwise report it.
-pub fn nmi() {
+/// `rip` and `rsp` are the interrupted code's.
+pub fn nmi(rip: u64, rsp: u64) {
     if STOPPING.load(Ordering::SeqCst) {
         STOPPED.fetch_add(1, Ordering::SeqCst);
         loop { x86_64::instructions::interrupts::disable(); x86_64::instructions::hlt(); }
     }
+    #[cfg(kellos_kcov)]
+    if crate::lockup::blamed() { return crate::lockup::nmi(rip, rsp); }
+    let _ = (rip, rsp);
     // `nmi` in the QEMU monitor reaches every CPU: CPU 0 dumps the tasks (hung-task
     // debugging), every CPU says where it was.
     serial_println!("[nmi] cpu {}: NMI", cpu_id());

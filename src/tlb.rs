@@ -104,8 +104,9 @@ fn shootdown(cr3: u64, start: u64, pages: u64) {
     let was_on = interrupts::are_enabled();
     interrupts::disable();
     while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        poll();
-        core::hint::spin_loop();
+        #[cfg(kellos_kcov)]
+        crate::lockup::wait_for(None); // the holder waits for someone itself
+        crate::sync::cpu_relax();
     }
     REQ_CR3.store(cr3, Ordering::Relaxed);
     REQ_START.store(start, Ordering::Relaxed);
@@ -121,11 +122,18 @@ fn shootdown(cr3: u64, start: u64, pages: u64) {
     let mut warned = false;
     while PENDING.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
+        #[cfg(kellos_kcov)]
+        {
+            crate::lockup::wait_for(match PENDING.load(Ordering::Relaxed) { 0 => None, p => Some(p.trailing_zeros() as usize) });
+            crate::lockup::check();
+        }
         if !warned && crate::time::tsc_passed(warn) {
             warned = true;
             crate::serial_println!("[tlb] cpu {}: shootdown still waiting for cpus {:#x}", me, PENDING.load(Ordering::Relaxed));
         }
     }
+    #[cfg(kellos_kcov)]
+    crate::lockup::wait_done();
     LOCK.store(false, Ordering::Release);
     if was_on { interrupts::enable(); }
 }

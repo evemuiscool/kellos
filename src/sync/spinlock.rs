@@ -35,7 +35,13 @@ impl Raw {
                     panic!("{} taken recursively on cpu {} at {}", name, me - 1, core::panic::Location::caller());
                 }
                 // Answer TLB shootdowns while waiting: the holder may be waiting for us (tlb.rs).
-                Err(_) => while self.owner.load(Ordering::Relaxed) != 0 { crate::sync::cpu_relax(); },
+                Err(_) => {
+                    #[cfg(kellos_kcov)]
+                    crate::lockup::wait_for(self.owner.load(Ordering::Relaxed).checked_sub(1));
+                    while self.owner.load(Ordering::Relaxed) != 0 { crate::sync::cpu_relax(); }
+                    #[cfg(kellos_kcov)]
+                    crate::lockup::wait_done();
+                }
             }
         }
     }
