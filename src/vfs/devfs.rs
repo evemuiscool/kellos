@@ -17,6 +17,12 @@ static PENDING: SpinLockNoIrq<Vec<(String, u32, u64)>> = SpinLockNoIrq::new(Vec:
 /// may be in subdirectories ("input/event0"); they are made as needed (and stay). Before
 /// /dev is mounted the node is remembered and made at mount time.
 pub fn add_char_node(name: &str, mode: u32, major: u32, minor: u32) -> Result<()> {
+    add_char_node_owned(name, mode, major, minor, 0, 0)
+}
+
+/// `add_char_node`, owned by `uid` and `gid` (a pty's slave belongs to whoever opened
+/// /dev/ptmx).
+pub fn add_char_node_owned(name: &str, mode: u32, major: u32, minor: u32, uid: u32, gid: u32) -> Result<()> {
     let valid = !name.is_empty() && name.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
     if !valid { return Err(crate::syscall::errno::EINVAL); }
     let Some(root) = ROOT.lock().clone() else {
@@ -25,7 +31,8 @@ pub fn add_char_node(name: &str, mode: u32, major: u32, minor: u32) -> Result<()
     };
     let (dir, leaf) = parent_dir(&root, name, true).ok_or(crate::syscall::errno::ENOTDIR)?;
     if dir.ops.lookup(&dir, leaf).ok().flatten().is_some() { return Err(crate::syscall::errno::EEXIST); }
-    tmpfs::add_node(&dir, leaf, S_IFCHR | (mode & 0o7777), makedev(major, minor));
+    let i = tmpfs::add_node(&dir, leaf, S_IFCHR | (mode & 0o7777), makedev(major, minor));
+    { let mut m = i.meta.lock(); m.uid = uid; m.gid = gid; }
     purge_negative();
     Ok(())
 }

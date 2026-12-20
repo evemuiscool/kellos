@@ -38,7 +38,7 @@ reach the same calls: [docs/abi32.md](docs/abi32.md).
 | 273, 274 | set_robust_list, get_robust_list | robust mutexes held by an exiting thread get `FUTEX_OWNER_DIED` |
 | 203 | sched_setaffinity | accepted, not enforced |
 | 317 | seccomp | `SET_MODE_STRICT`, `SET_MODE_FILTER` (`TSYNC`, `TSYNC_ESRCH`; `LOG` and `SPEC_ALLOW` accepted), `GET_ACTION_AVAIL`. Classic BPF filters with Linux's checks and limits; verdicts `KILL_PROCESS`, `KILL_THREAD`, `TRAP` (SIGSYS with `SYS_SECCOMP` siginfo), `ERRNO`, `LOG`, `ALLOW`; `TRACE` and `USER_NOTIF` act as without a tracer or listener (`ENOSYS`). Kept by fork, clone and execve (`src/seccomp.rs`) |
-| 157 | prctl | `PR_SET_SECCOMP`, `PR_GET_SECCOMP`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`; other options return 0 without effect |
+| 157 | prctl | `PR_SET_SECCOMP`, `PR_GET_SECCOMP`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, `PR_SET_KEEPCAPS`, `PR_GET_KEEPCAPS`; other options return 0 without effect |
 | 187 | readahead | a hint: accepted (pages are read when used) |
 | 251, 252 | ioprio_set, ioprio_get | one I/O class: setting is accepted, getting returns 0 (none set) |
 | 142-145 | sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler | everything is `SCHED_OTHER` priority 0; setting a policy is accepted, not enforced |
@@ -46,7 +46,7 @@ reach the same calls: [docs/abi32.md](docs/abi32.md).
 | 110 | getppid | |
 | 109, 111, 121 | setpgid, getpgrp, getpgid | process groups (used for Ctrl+C job control) |
 | 24 | sched_yield | |
-| 102/104/107/108 | getuid/getgid/geteuid/getegid | always 0 (everyone is root) |
+| 102/104/107/108 | getuid/getgid/geteuid/getegid | the process's ids (`src/cred.rs`); processes start as root |
 | 103 | syslog | kernel log ring (actions 0-10: read, read-all, read-clear, clear, console level, size); used by `dmesg` |
 
 ## Files
@@ -56,8 +56,16 @@ call takes a real `dirfd` (or `AT_FDCWD`), relative paths start at it, absolute 
 at the process root. Paths resolve `.`/`..` (across mount points both ways), symlinks
 (40 at most: `ELOOP`), trailing slashes. Up to 1024 descriptors per process; `dup*`,
 `F_DUPFD` and fork share the open file description (offset, status flags), `open`
-makes a new one. Permission bits, owners and times are stored and reported, but not
-enforced: everyone is root.
+makes a new one. Permissions are Linux's (`vfs::permission`, `src/vfs/namei.rs`): mode
+bits against the filesystem uid, gid and groups; `CAP_DAC_OVERRIDE` and
+`CAP_DAC_READ_SEARCH`; search permission on every directory of a path; w+x on the
+directory to create or remove names; sticky directories; set-group-ID directories; new
+files owned by the filesystem uid/gid. chmod and utimes need ownership or `CAP_FOWNER`,
+chown `CAP_CHOWN`; writes, truncation and chown clear set-user-ID. execve honours
+set-user-ID and set-group-ID bits (not on `nosuid` mounts or after `no_new_privs`) and
+sets `AT_SECURE`. Capabilities follow Linux's rules without file capabilities: leaving
+uid 0 drops them, execve gives root all of them and others none. mount, umount, swapon,
+chroot and device mknod need their capabilities.
 
 | # | Name | Notes |
 |---|------|-------|
@@ -68,7 +76,7 @@ enforced: everyone is root.
 | 4, 5, 6, 262, 332 | stat, fstat, lstat, newfstatat, statx | `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`; real `st_dev`, `st_ino`, `st_nlink`, `st_blocks`, times |
 | 8 | lseek | `SEEK_SET/CUR/END/DATA/HOLE` |
 | 217 | getdents64 | offsets stay valid while the directory changes |
-| 21, 269, 439 | access, faccessat, faccessat2 | existence (everyone is root) |
+| 21, 269, 439 | access, faccessat, faccessat2 | `R_OK W_OK X_OK`, with the real uid and gid unless `AT_EACCESS`; `EROFS` for `W_OK` on a read-only filesystem |
 | 32, 33, 292 | dup, dup2, dup3 | |
 | 72 | fcntl | `F_DUPFD(_CLOEXEC) F_GETFD F_SETFD F_GETFL F_SETFL F_GETPIPE_SZ`; `F_ADD_SEALS`/`F_GET_SEALS` on memfds (shrink, grow, write, future-write, seal; enforced on write, truncate and shared writable mmap); record locks (`F_GETLK/F_SETLK(W)`, OFD variants) succeed but are **not enforced** |
 | 73 | flock | succeeds, **not enforced** |

@@ -68,9 +68,10 @@ const SEND_SHUTDOWN: u8 = 2;
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Cred { pub pid: u32, pub uid: u32, pub gid: u32 }
 
+/// SO_PEERCRED / SCM_CREDENTIALS: the pid and effective ids.
 fn current_cred() -> Cred {
-    // Everyone is root.
-    Cred { pid: process::with_current(|p| p.tgid) as u32, uid: 0, gid: 0 }
+    let (pid, uid, gid) = process::with_current(|p| (p.tgid, p.cred.euid, p.cred.egid));
+    Cred { pid: pid as u32, uid, gid }
 }
 
 /// A socket address: the bytes of sun_path that matter. Empty: unnamed. Leading 0:
@@ -198,6 +199,7 @@ fn find(name: &[u8]) -> Result<Arc<UnixSock>, i64> {
         let p = namei::lookup_path(&crate::vfs::current_root(), &crate::vfs::current_cwd(), &path_str(name)?, namei::FOLLOW)?;
         let inode = p.inode();
         if inode.meta.lock().mode & crate::vfs::S_IFMT != crate::vfs::S_IFSOCK { return Err(ECONNREFUSED); }
+        crate::vfs::permission(&inode, crate::vfs::MAY_WRITE)?; // connecting/sending writes to it
         Key::Inode(inode.sb.dev, inode.ino)
     };
     NAMES.lock().get(&key).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)

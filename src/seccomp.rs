@@ -183,8 +183,7 @@ pub fn prctl(option: u64, a: [u64; 4]) -> Option<SysResult> {
             2 => set_filter(0, a[1]),
             _ => Err(EINVAL),
         },
-        // There is no way to gain privileges by execve here (set-user-ID bits are not
-        // acted on), so the promise only has to be remembered.
+        // execve then ignores set-user-ID and set-group-ID bits (`cred::exec_creds`).
         PR_SET_NO_NEW_PRIVS if a == [1, 0, 0, 0] => { process::with_current(|p| p.no_new_privs = true); Ok(0) }
         PR_GET_NO_NEW_PRIVS if a == [0; 4] => Ok(process::with_current(|p| p.no_new_privs) as u64),
         PR_SET_NO_NEW_PRIVS | PR_GET_NO_NEW_PRIVS => Err(EINVAL),

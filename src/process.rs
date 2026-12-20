@@ -273,8 +273,9 @@ pub struct Process {
     vfork_done: Option<Arc<crate::sync::Completion>>,
     /// The C view of this task (`kc::mm::CTaskStruct`, made on first use; 0 = none).
     pub ctask: usize,
-    /// Capability sets [effective, permitted, inheritable] (capget/capset): kept and
-    /// inherited, not enforced. Everyone starts with all of them.
+    /// Capability sets [effective, permitted, inheritable] (capget/capset), enforced by
+    /// `cred::capable` and the VFS permission checks. Everyone starts with all of them;
+    /// leaving uid 0 and execve change them (see `cred`).
     pub caps: [u64; 3],
     /// personality(2) value (PER_LINUX = 0): stored and inherited, not acted on.
     pub personality: u32,
@@ -289,7 +290,7 @@ pub struct Process {
     pub kcov: Option<Arc<crate::kcov::Trace>>,
     /// prctl(PR_SET_NO_NEW_PRIVS): inherited, never cleared.
     pub no_new_privs: bool,
-    /// User and group ids (identity only, see `cred`).
+    /// User and group ids (see `cred`).
     pub cred: crate::cred::Cred,
 }
 
@@ -439,6 +440,19 @@ pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
 }
 
 pub fn current_pid() -> Pid { this_cpu().current.load(Ordering::Relaxed) }
+
+/// `with_current`, or None before `init` (early boot: the kernel itself).
+pub fn try_with_current<R>(f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    let (r, wakes) = {
+        let mut g = SCHED.lock();
+        let s = g.as_mut()?;
+        let c = current_pid();
+        let r = f(s.procs.get_mut(&c).expect("current task missing"));
+        (r, core::mem::take(&mut s.deferred_wakes))
+    };
+    for q in wakes { q.wake_all(); }
+    Some(r)
+}
 
 /// May the current context sleep (scheduler up, not in an interrupt, softirq or under
 /// a spinlock)? Drivers use it to choose between sleeping and polling.
@@ -1204,7 +1218,7 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
     let tty = vfs::syscalls::open_console()?;
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     let envp: Vec<String> = DEFAULT_ENV.iter().map(|s| s.to_string()).collect();
-    let loaded = crate::mm::exec::load(&exe, path, &argv, &envp).map_err(|e| {
+    let loaded = crate::mm::exec::load(&exe, path, &argv, &envp, &Default::default()).map_err(|e| {
         serial_println!("[proc] spawn {}: {}", path, e);
         e.errno
     })?;
@@ -1436,7 +1450,13 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         new_argv.extend(argv.into_iter().skip(1));
         return execve_depth(frame, &interp, new_argv, envp, depth + 1);
     }
-    let loaded = crate::mm::exec::load(&exe, path, &argv, &envp).map_err(|e| {
+    // The new credentials (set-user-ID and set-group-ID bits, capabilities), installed
+    // at the point of no return.
+    let (mode, fuid, fgid) = { let m = exe.inode.meta.lock(); (m.mode, m.uid, m.gid) };
+    let nosuid = exe_path.mnt.flags.load(Ordering::Relaxed) & vfs::mount::MS_NOSUID != 0;
+    let (new_cred, new_caps, secure) = crate::cred::exec_creds(mode, fuid, fgid, nosuid);
+    let ids = crate::mm::exec::AuxIds { uid: new_cred.uid, euid: new_cred.euid, gid: new_cred.gid, egid: new_cred.egid, secure };
+    let loaded = crate::mm::exec::load(&exe, path, &argv, &envp, &ids).map_err(|e| {
         serial_println!("[proc] execve {}: {}", path, e);
         e.errno
     })?;
@@ -1459,6 +1479,8 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
+        p.cred = new_cred;
+        p.caps = new_caps;
         p.strace = p.strace.max(strace);
         // The new program's personality, for this and every later syscall.
         p.abi = new_abi;

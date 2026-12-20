@@ -155,9 +155,9 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::STATX => sys_statx(a0 as i64, a1, a2, a4),
         nr::LSEEK => get_file(a0).and_then(|f| f.lseek(a1 as i64, a2 as u32)),
         nr::GETDENTS64 => sys_getdents64(a0, a1, a2),
-        nr::ACCESS => sys_faccessat(AT_FDCWD, a0, 0),
-        nr::FACCESSAT => sys_faccessat(a0 as i64, a1, 0),
-        nr::FACCESSAT2 => sys_faccessat(a0 as i64, a1, a3),
+        nr::ACCESS => sys_faccessat(AT_FDCWD, a0, a1, 0),
+        nr::FACCESSAT => sys_faccessat(a0 as i64, a1, a2, 0),
+        nr::FACCESSAT2 => sys_faccessat(a0 as i64, a1, a2, a3),
         nr::DUP => dup_into(a0, None, false),
         nr::DUP2 => if a0 == a1 { get_file(a0).map(|_| a1) } else { dup_into(a0, Some(a1), false) },
         nr::DUP3 => {
@@ -195,7 +195,7 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::UTIMES => sys_utimes(AT_FDCWD, a0, a1),
         nr::FUTIMESAT => sys_utimes(a0 as i64, a1, a2),
         nr::UTIMENSAT => sys_utimensat(a0 as i64, a1, a2, a3),
-        nr::TRUNCATE => lookup_at(AT_FDCWD, a0, 0, true).and_then(|p| truncate_checked(&p.inode(), a1)).map(|_| 0),
+        nr::TRUNCATE => lookup_at(AT_FDCWD, a0, 0, true).and_then(|p| sys_truncate(&p.inode(), a1)).map(|_| 0),
         nr::FTRUNCATE => sys_ftruncate(a0, a1),
         nr::FALLOCATE => sys_fallocate(a0, a1, a2, a3),
         nr::FSYNC => get_file(a0).and_then(|f| f.fsync(false)).map(|_| 0),
@@ -439,12 +439,34 @@ fn sys_statx(dirfd: i64, path: u64, flags: u64, buf: u64) -> SysResult {
     put(buf, &getattr(&p.inode())?.to_statx())
 }
 
-fn sys_faccessat(dirfd: i64, path: u64, flags: u64) -> SysResult {
+/// access/faccessat/faccessat2: checked with the real uid and gid (and, for a real uid
+/// other than 0, no capabilities) unless AT_EACCESS, like Linux: the lookup too.
+fn sys_faccessat(dirfd: i64, path: u64, mode: u64, flags: u64) -> SysResult {
+    const W_OK: u64 = 2;
+    if mode & !7 != 0 { return Err(EINVAL); }
     if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 { return Err(EINVAL); }
-    let p = lookup_at(dirfd, path, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH), true)?;
-    // Root may do anything (permission() allows all), except execute nothing-executable.
-    super::permission(&p.inode(), 0)?;
-    Ok(0)
+    let check = || -> SysResult {
+        let p = lookup_at(dirfd, path, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH), true)?;
+        let i = p.inode();
+        if mode & W_OK != 0 && (i.is_reg() || i.is_dir() || i.is_lnk()) {
+            i.sb.check_writable()?;
+            if p.mnt.flags.load(core::sync::atomic::Ordering::Relaxed) & mount::MS_RDONLY != 0 { return Err(EROFS); }
+        }
+        super::permission(&i, mode as u32)?;
+        Ok(0)
+    };
+    if flags & AT_EACCESS != 0 { return check(); }
+    // Borrow the real ids as the filesystem ones for the check, then put them back.
+    let saved = process::with_current(|p| {
+        let old = (p.cred.fsuid, p.cred.fsgid, p.caps[0]);
+        p.cred.fsuid = p.cred.uid;
+        p.cred.fsgid = p.cred.gid;
+        p.caps[0] = if p.cred.uid == 0 { p.caps[1] } else { 0 };
+        old
+    });
+    let r = check();
+    process::with_current(|p| { (p.cred.fsuid, p.cred.fsgid, p.caps[0]) = saved; });
+    r
 }
 
 fn sys_getdents64(fd: u64, buf: u64, len: u64) -> SysResult {
@@ -547,6 +569,8 @@ fn sys_chdir_path(p: Result<Path>) -> SysResult {
 fn sys_chroot(path: u64) -> SysResult {
     let p = lookup_at(AT_FDCWD, path, 0, true)?;
     if !p.inode().is_dir() { return Err(ENOTDIR); }
+    super::permission(&p.inode(), super::MAY_EXEC)?;
+    if !crate::cred::capable(crate::cred::CAP_SYS_CHROOT) { return Err(EPERM); }
     let old = process::with_current(|pr| pr.fs.as_ref().map(|f| core::mem::replace(&mut f.lock().root, p)));
     drop(old);
     Ok(0)
@@ -604,7 +628,9 @@ fn sys_readlinkat(dirfd: i64, path: u64, buf: u64, size: u64) -> SysResult {
 fn sys_chmod(p: Result<Path>, mode: u64) -> SysResult {
     let i = p?.inode();
     let m = (i.mode() & super::S_IFMT) | (mode as u32 & 0o7777);
-    namei::setattr(&i, &SetAttr { mode: Some(m), ..Default::default() })?;
+    let mut attr = SetAttr { mode: Some(m), ..Default::default() };
+    namei::may_setattr(&i, &mut attr, false)?;
+    namei::setattr(&i, &attr)?;
     i.touch_c();
     Ok(0)
 }
@@ -612,31 +638,37 @@ fn sys_chmod(p: Result<Path>, mode: u64) -> SysResult {
 fn sys_chown(p: Result<Path>, uid: u64, gid: u64) -> SysResult {
     let i = p?.inode();
     let id = |v: u64| (v as u32 != u32::MAX).then_some(v as u32);
-    namei::setattr(&i, &SetAttr { uid: id(uid), gid: id(gid), ..Default::default() })?;
+    let mut attr = SetAttr { uid: id(uid), gid: id(gid), ..Default::default() };
+    namei::may_setattr(&i, &mut attr, false)?;
+    namei::setattr(&i, &attr)?;
     i.touch_c();
     Ok(0)
 }
 
-fn set_times(i: &InodeRef, atime: Option<Timespec>, mtime: Option<Timespec>) -> SysResult {
+/// Set the times. `now`: no explicit time (both "now" or left alone), which write access
+/// to the file allows; explicit times need owning it (or CAP_FOWNER).
+fn set_times(i: &InodeRef, atime: Option<Timespec>, mtime: Option<Timespec>, now: bool) -> SysResult {
     if atime.is_none() && mtime.is_none() { return Ok(0); }
-    namei::setattr(i, &SetAttr { atime, mtime, ..Default::default() })?;
+    let mut attr = SetAttr { atime, mtime, ..Default::default() };
+    namei::may_setattr(i, &mut attr, now)?;
+    namei::setattr(i, &attr)?;
     i.touch_c();
     Ok(0)
 }
 
 fn sys_utime(path: u64, times: u64) -> SysResult {
     let i = lookup_at(AT_FDCWD, path, 0, true)?.inode();
-    if times == 0 { let now = Timespec::now(); return set_times(&i, Some(now), Some(now)); }
+    if times == 0 { let now = Timespec::now(); return set_times(&i, Some(now), Some(now), true); }
     let [a, m]: [i64; 2] = read_user(times)?;
-    set_times(&i, Some(Timespec::from_secs(a)), Some(Timespec::from_secs(m)))
+    set_times(&i, Some(Timespec::from_secs(a)), Some(Timespec::from_secs(m)), false)
 }
 
 fn sys_utimes(dirfd: i64, path: u64, times: u64) -> SysResult {
     let i = lookup_at(dirfd, path, 0, true)?.inode();
-    if times == 0 { let now = Timespec::now(); return set_times(&i, Some(now), Some(now)); }
+    if times == 0 { let now = Timespec::now(); return set_times(&i, Some(now), Some(now), true); }
     let [as_, au, ms, mu]: [i64; 4] = read_user(times)?;
     if !(0..1_000_000).contains(&au) || !(0..1_000_000).contains(&mu) { return Err(EINVAL); }
-    set_times(&i, Some(Timespec { sec: as_, nsec: au as u32 * 1000 }), Some(Timespec { sec: ms, nsec: mu as u32 * 1000 }))
+    set_times(&i, Some(Timespec { sec: as_, nsec: au as u32 * 1000 }), Some(Timespec { sec: ms, nsec: mu as u32 * 1000 }), false)
 }
 
 fn sys_utimensat(dirfd: i64, path: u64, times: u64, flags: u64) -> SysResult {
@@ -645,8 +677,9 @@ fn sys_utimensat(dirfd: i64, path: u64, times: u64, flags: u64) -> SysResult {
     // path NULL: the file dirfd itself (futimens).
     let i = if path == 0 { get_file(dirfd as u64)?.inode.clone() } else { lookup_at(dirfd, path, flags, true)?.inode() };
     let now = Timespec::now();
-    if times == 0 { return set_times(&i, Some(now), Some(now)); }
+    if times == 0 { return set_times(&i, Some(now), Some(now), true); }
     let [as_, an, ms, mn]: [i64; 4] = read_user(times)?;
+    let explicit = |n: i64| n != UTIME_NOW && n != UTIME_OMIT;
     let conv = |s: i64, n: i64| -> Result<Option<Timespec>> {
         match n {
             UTIME_NOW => Ok(Some(now)),
@@ -655,12 +688,22 @@ fn sys_utimensat(dirfd: i64, path: u64, times: u64, flags: u64) -> SysResult {
             _ => Err(EINVAL),
         }
     };
-    set_times(&i, conv(as_, an)?, conv(ms, mn)?)
+    set_times(&i, conv(as_, an)?, conv(ms, mn)?, !explicit(an) && !explicit(mn))
 }
 
 fn truncate_checked(i: &InodeRef, len: u64) -> Result<()> {
     if (len as i64) < 0 { return Err(EINVAL); }
-    namei::truncate(i, len)
+    namei::truncate(i, len)?;
+    let _g = i.lock.lock();
+    super::kill_suid(i)
+}
+
+/// truncate(path): needs write permission (ftruncate goes by the descriptor's mode).
+fn sys_truncate(i: &InodeRef, len: u64) -> Result<()> {
+    if i.is_dir() { return Err(EISDIR); }
+    if !i.is_reg() { return Err(EINVAL); }
+    super::permission(i, super::MAY_WRITE)?;
+    truncate_checked(i, len)
 }
 
 fn sys_ftruncate(fd: u64, len: u64) -> SysResult {
@@ -694,6 +737,7 @@ fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Sy
     const MS_MGC_MSK: u64 = 0xffff_0000;
     const MS_MGC_VAL: u64 = 0xC0ED_0000;
     let flags = if flags & MS_MGC_MSK == MS_MGC_VAL { flags & !MS_MGC_MSK } else { flags };
+    if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EPERM); }
     let src = opt_str(source)?;
     let ty = opt_str(fstype)?;
     let data = opt_str(data)?;
@@ -703,11 +747,13 @@ fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Sy
 }
 
 fn sys_swapon(path: u64, flags: u64) -> SysResult {
+    if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EPERM); }
     let p = lookup_at(AT_FDCWD, path, 0, true)?;
     crate::mm::swap::swapon(&p, flags).map(|_| 0)
 }
 
 fn sys_swapoff(path: u64) -> SysResult {
+    if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EPERM); }
     let p = lookup_at(AT_FDCWD, path, 0, true)?;
     crate::mm::swap::swapoff(&p).map(|_| 0)
 }
@@ -715,6 +761,7 @@ fn sys_swapoff(path: u64) -> SysResult {
 fn sys_umount2(target: u64, flags: u64) -> SysResult {
     const UMOUNT_NOFOLLOW: u64 = 8;
     if flags & !(mount::MNT_FORCE | mount::MNT_DETACH | UMOUNT_NOFOLLOW) != 0 { return Err(EINVAL); }
+    if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EPERM); }
     let p = lookup_at(AT_FDCWD, target, if flags & UMOUNT_NOFOLLOW != 0 { AT_SYMLINK_NOFOLLOW } else { 0 }, true)?;
     mount::do_umount(p, flags & (mount::MNT_FORCE | mount::MNT_DETACH)).map(|_| 0)
 }

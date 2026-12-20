@@ -282,14 +282,14 @@ impl FileOps for BdevFile {
                 Ok(0)
             }
             BLKFLSBUF => {
-                if crate::cred::current().euid != 0 { return Err(EACCES); }
+                if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EACCES); }
                 self.0.sync()?;
                 self.0.flush()?;
                 self.0.mapping.invalidate_clean();
                 Ok(0)
             }
             BLKRRPART => {
-                if crate::cred::current().euid != 0 { return Err(EACCES); }
+                if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EACCES); }
                 if dev.disk().is_some() { return Err(EINVAL); }
                 self.0.sync()?;
                 let mounts = super::mount::mounts();
@@ -306,7 +306,7 @@ impl FileOps for BdevFile {
                 Ok(0)
             }
             KELLOS_BLKUNLOCK => {
-                if crate::cred::current().euid != 0 { return Err(EACCES); }
+                if !crate::cred::capable(crate::cred::CAP_SYS_ADMIN) { return Err(EACCES); }
                 dev.unlock().map_err(|e| { crate::serial_println!("[block] unlock {}: {}", dev.name(), e); EPERM })?;
                 super::devfs::refresh_block_modes();
                 Ok(0)

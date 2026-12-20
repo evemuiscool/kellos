@@ -25,8 +25,8 @@ From then on it starts at every boot. Without a key in that file the server isn'
 started at all, so a new Kellos listens on nothing.
 
 - **Keys only.** The server is built without password login.
-- **A key is full control.** Everyone is root on Kellos, and file permissions aren't
-  enforced, so give a key only to who may do anything on the machine.
+- **A key is full control.** The server logs in as root (Kellos has no other users
+  yet), so give a key only to who may do anything on the machine.
 - **All interfaces, IPv4 and IPv6**, port 22. A global IPv6 address can be reachable from
   the internet, and Kellos has no firewall. To limit it, write options to
   `/etc/dropbear/options`, e.g. `-p 192.168.1.22:22`, then `kellos-sshd restart`.

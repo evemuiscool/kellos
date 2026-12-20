@@ -181,14 +181,16 @@ fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
         Node::PidFile(_, i) if PID_FILES[i] == "comm" => S_IFREG | 0o644,
         Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) | Node::AsoundFile(_) => S_IFREG | 0o444,
     };
-    let t = match n {
+    // A process's files belong to its effective uid and gid (like Linux for a dumpable
+    // process), so it can read its own /proc/<pid>/fd.
+    let (t, uid, gid) = match n {
         Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p)
         | Node::NsDir(p) | Node::Ns(p, _) => process::proc_info(p)
-            .map(|i| Timespec::from_secs(crate::time::boot_unix() as i64 + (i.start_tick / 100) as i64))
-            .unwrap_or_else(Timespec::now),
-        _ => Timespec::from_secs(crate::time::boot_unix() as i64),
+            .map(|i| (Timespec::from_secs(crate::time::boot_unix() as i64 + (i.start_tick / 100) as i64), i.ids[1], i.ids[5]))
+            .unwrap_or_else(|| (Timespec::now(), 0, 0)),
+        _ => (Timespec::from_secs(crate::time::boot_unix() as i64), 0, 0),
     };
-    let meta = InodeMeta { mode, nlink: if super::is_dir(mode) { 2 } else { 1 }, atime: t, mtime: t, ctime: t, ..Default::default() };
+    let meta = InodeMeta { mode, uid, gid, nlink: if super::is_dir(mode) { 2 } else { 1 }, atime: t, mtime: t, ctime: t, ..Default::default() };
     Inode::new(sb, ino_of(n), meta, Box::new(ProcOps(n)), None)
 }
 

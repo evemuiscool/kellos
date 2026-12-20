@@ -32,6 +32,16 @@ static void check(const char *what, long got, long want) {
 
 /* The child: drop to nobody and check what that allows. */
 static int child(long parent) {
+    /* Capabilities follow the effective uid: off when it leaves 0, back when it returns. */
+    struct cap_hdr h0 = {0x20080522, 0};
+    struct cap_data c0[2];
+    check("seteuid nobody", syscall3(SYS_setresuid, -1, NOBODY, -1), 0);
+    check("capget", syscall3(SYS_capget, &h0, c0, 0), 0);
+    check("effective caps off with euid nobody", c0[0].effective, 0);
+    check("permitted caps kept (real uid 0)", c0[0].permitted, 0xffffffffu);
+    check("seteuid 0 again", syscall3(SYS_setresuid, -1, 0, -1), 0);
+    check("capget", syscall3(SYS_capget, &h0, c0, 0), 0);
+    check("effective caps back with euid 0", c0[0].effective, 0xffffffffu);
     unsigned int g[3] = {7, 5, 9}, back[8] = {0};
     check("setgroups", syscall3(SYS_setgroups, 3, g, 0), 0);
     check("getgroups count", syscall3(SYS_getgroups, 0, 0, 0), 3);
@@ -66,11 +76,12 @@ static int child(long parent) {
     int st = 0;
     check("wait own child", wait4(g2, &st, 0, 0), g2);
     check("own child killed", WTERMSIG(st), SIGKILL);
-    /* Capabilities: everyone starts with all; capset lowers, never raises. */
+    /* Capabilities: leaving uid 0 entirely took them all away (Linux's rule without
+     * PR_SET_KEEPCAPS); capset lowers, never raises. */
     struct cap_hdr h = {0x20080522, 0};
     struct cap_data d[2];
     check("capget", syscall3(SYS_capget, &h, d, 0), 0);
-    check("capget effective", d[0].effective == 0xffffffffu, 1);
+    check("caps gone after setresuid(nobody)", d[0].effective | d[0].permitted, 0);
     struct cap_data none[2] = {{0, 0, 0}, {0, 0, 0}};
     check("capset empty", syscall3(SYS_capset, &h, none, 0), 0);
     check("capget again", syscall3(SYS_capget, &h, d, 0), 0);

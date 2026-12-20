@@ -49,11 +49,17 @@ pub const ET_DYN_BASE: u64 = 0x5_5555_4000;
 /// One ELF file mapped into the new address space.
 struct Image { elf: elf::Elf, bias: u64, end: u64 }
 
+/// The ids the new program is told about in its auxiliary vector (AT_UID ... AT_SECURE):
+/// AT_SECURE makes the dynamic linker and libc ignore LD_PRELOAD and the like in a
+/// set-user-ID program.
+#[derive(Clone, Copy, Default)]
+pub struct AuxIds { pub uid: u32, pub euid: u32, pub gid: u32, pub egid: u32, pub secure: bool }
+
 /// Load the program open on `file` with arguments and environment. `path` is the name
 /// it was run by (AT_EXECFN). A program with a PT_INTERP header is started through
 /// its interpreter (the dynamic linker), loaded in the mmap area, which then loads the
 /// program's shared libraries itself.
-pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Result<Loaded, ExecError> {
+pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String], ids: &AuxIds) -> Result<Loaded, ExecError> {
     let e = read_headers(file)?;
     let is32 = e.is32;
     let mm = Mm::new(if is32 { &LAYOUT_32 } else { &LAYOUT_64 }).map_err(|_| "out of memory")?;
@@ -104,7 +110,7 @@ pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Res
     }
     let entry = match &interp { Some(i) => i.elf.entry + i.bias, None => main.elf.entry + main.bias };
     if is32 { crate::compat::signal::map_trampoline(&mm).map_err(|_| "out of memory")?; }
-    let rsp = build_stack(&mm, &main, interp.as_ref(), path, argv, envp)?;
+    let rsp = build_stack(&mm, &main, interp.as_ref(), path, argv, envp, ids)?;
     Ok(Loaded { mm, entry, rsp, abi })
 }
 
@@ -211,7 +217,7 @@ fn map_segment(mm: &Mm, file: &FileRef, h: &elf::ProgramHeader) -> Result<(), &'
 /// System V / Linux process entry stack:
 /// (in words of the program's size)
 ///   rsp -> argc, argv[], NULL, envp[], NULL, auxv pairs..., AT_NULL
-fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: &[String], envp: &[String]) -> Result<u64, ExecError> {
+fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: &[String], envp: &[String], ids: &AuxIds) -> Result<u64, ExecError> {
     if argv.len() + envp.len() > 512 { return Err("too many arguments".into()); }
     let total: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>() + path.len() + 1;
     if total as u64 > STACK_INITIAL / 2 { return Err(ExecError { errno: E2BIG, msg: "arguments too large" }); }
@@ -255,8 +261,8 @@ fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: 
         16, hwcap,                      // AT_HWCAP
         17, 100,                        // AT_CLKTCK
         26, 0,                          // AT_HWCAP2
-        11, 0, 12, 0, 13, 0, 14, 0,     // AT_UID, AT_EUID, AT_GID, AT_EGID
-        23, 0,                          // AT_SECURE
+        11, ids.uid as u64, 12, ids.euid as u64, 13, ids.gid as u64, 14, ids.egid as u64, // AT_UID, AT_EUID, AT_GID, AT_EGID
+        23, ids.secure as u64,          // AT_SECURE
         25, random,                     // AT_RANDOM
         31, execfn,                     // AT_EXECFN
         15, platform,                   // AT_PLATFORM

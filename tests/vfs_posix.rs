@@ -81,3 +81,22 @@ fn mkfifo_between_two_processes() { both("fifo") }
 
 #[test_case]
 fn umount_and_remount_keeps_data() { vfstest("mount", "/") }
+
+/// File permission checks (user/c/permtest.c): mode bits, search and directory write
+/// permission, sticky and set-group-ID directories, chmod/chown/utimes rules, access()
+/// with the real ids, capabilities dropped with uid 0, set-user-ID programs.
+fn permtest(dir: &str) {
+    x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
+    let pid = process::spawn_foreground("/usr/bin/permtest", &["permtest", dir]).expect("spawn permtest");
+    let st = process::wait_blocking(pid);
+    let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+    let out = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(st, exited(0), "permtest {}: {}", dir, out);
+    assert!(out.contains("permtest: ok"), "{}", out);
+}
+
+#[test_case]
+fn file_permissions_on_tmpfs() { permtest("/tmp") }
+
+#[test_case]
+fn file_permissions_on_ext2() { permtest("/disk") }

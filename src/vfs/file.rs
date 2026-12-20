@@ -176,6 +176,7 @@ pub fn generic_file_write(f: &File, data: &[u8], pos: &mut u64) -> Result<usize>
     inode.sb.check_writable()?;
     if inode.swapfile.load(core::sync::atomic::Ordering::Acquire) { return Err(ETXTBSY); }
     let _g = inode.lock.lock();
+    super::kill_suid(inode)?;
     if f.flags() & super::O_APPEND != 0 { *pos = inode.size(); }
     let n = write_locked(inode, m, *pos, data)?;
     *pos += n as u64;

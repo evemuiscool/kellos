@@ -59,6 +59,10 @@ pub const S_IFBLK: u32 = 0o060000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFCHR: u32 = 0o020000;
 pub const S_IFIFO: u32 = 0o010000;
+pub const S_ISUID: u32 = 0o4000;
+pub const S_ISGID: u32 = 0o2000;
+pub const S_ISVTX: u32 = 0o1000;
+pub const S_IXGRP: u32 = 0o010;
 
 pub fn is_dir(mode: u32) -> bool { mode & S_IFMT == S_IFDIR }
 pub fn is_reg(mode: u32) -> bool { mode & S_IFMT == S_IFREG }
@@ -84,6 +88,7 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_NOFOLLOW: u32 = 0o400000;
+pub const O_NOATIME: u32 = 0o1000000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_PATH: u32 = 0o10000000;
 pub const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
@@ -206,9 +211,54 @@ impl StatFs {
     }
 }
 
-/// The permission hook. Everyone is root for now, so this allows everything; mode,
-/// uid and gid are stored and reported properly so real checks can come later.
-pub fn permission(_inode: &Inode, _mask: u32) -> Result<()> { Ok(()) }
+/// May the current process access `inode` as `mask` (MAY_READ | MAY_WRITE | MAY_EXEC)?
+/// EACCES if not. Read-only filesystems are the caller's check (`check_writable`).
+pub fn permission(inode: &Inode, mask: u32) -> Result<()> {
+    if mask & (MAY_READ | MAY_WRITE | MAY_EXEC) == 0 { return Ok(()); }
+    let (mode, uid, gid) = { let m = inode.meta.lock(); (m.mode, m.uid, m.gid) };
+    crate::cred::with_current_cred(|c, caps| access_allowed(c, caps, mode, uid, gid, mask))
+}
+
+/// Linux's generic_permission for credentials `c` with effective capabilities `caps`
+/// on a file with `mode`, `uid` and `gid`: the owner's bits if the filesystem uid owns
+/// it, else the group's if it is in the file's group, else the others'. Failing that,
+/// CAP_DAC_OVERRIDE allows anything but executing a file with no x bit at all, and
+/// CAP_DAC_READ_SEARCH allows reading files and reading and searching directories.
+pub fn access_allowed(c: &crate::cred::Cred, caps: u64, mode: u32, uid: u32, gid: u32, mask: u32) -> Result<()> {
+    use crate::cred::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH};
+    let mask = mask & (MAY_READ | MAY_WRITE | MAY_EXEC);
+    let bits = if c.fsuid == uid { mode >> 6 } else if c.in_group(gid) { mode >> 3 } else { mode } & 7;
+    if mask & !bits == 0 { return Ok(()); }
+    let dir = is_dir(mode);
+    if caps & 1 << CAP_DAC_OVERRIDE != 0 && (mask & MAY_EXEC == 0 || dir || mode & 0o111 != 0) { return Ok(()); }
+    if caps & 1 << CAP_DAC_READ_SEARCH != 0 && (mask == MAY_READ || dir && mask & MAY_WRITE == 0) { return Ok(()); }
+    Err(crate::syscall::errno::EACCES)
+}
+
+/// Does the current process own `inode`, or have CAP_FOWNER (Linux's
+/// inode_owner_or_capable)? Changing modes and times, O_NOATIME and the sticky bit go by it.
+pub fn owner_or_capable(inode: &Inode) -> bool {
+    let uid = inode.meta.lock().uid;
+    crate::cred::with_current_cred(|c, caps| c.fsuid == uid || caps & 1 << crate::cred::CAP_FOWNER != 0)
+}
+
+/// Is the current process in group `gid`, or has CAP_FSETID? Otherwise chmod and file
+/// creation drop the set-group-ID bit.
+pub fn in_group_or_fsetid(gid: u32) -> bool {
+    crate::cred::with_current_cred(|c, caps| c.in_group(gid) || caps & 1 << crate::cred::CAP_FSETID != 0)
+}
+
+/// A write or truncation by someone without CAP_FSETID clears the set-user-ID bit, and
+/// the set-group-ID bit of a group-executable file (Linux's file_remove_privs). Called
+/// with the inode lock held.
+pub fn kill_suid(inode: &InodeRef) -> Result<()> {
+    let mode = inode.mode();
+    if !is_reg(mode) { return Ok(()); }
+    let mut kill = mode & S_ISUID;
+    if mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP { kill |= S_ISGID; }
+    if kill == 0 || crate::cred::capable(crate::cred::CAP_FSETID) { return Ok(()); }
+    inode.ops.setattr(inode, &SetAttr { mode: Some(mode & !kill), ..Default::default() })
+}
 
 /// The root path of the current process (the global root for kernel threads).
 pub fn current_root() -> Path {

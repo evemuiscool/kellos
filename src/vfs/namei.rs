@@ -12,6 +12,13 @@
 //!   then ELOOP. Magic links (/proc/<pid>/fd/N) jump straight to their target.
 //! - A trailing slash requires a directory (ENOTDIR otherwise).
 //!
+//! Permissions (Linux's): searching a directory needs x on it; creating or removing a
+//! name needs w and x on its directory, and in a sticky (+t) directory removing or
+//! replacing a name also needs owning the file or the directory (or CAP_FOWNER);
+//! moving a directory to another parent needs w on it (its ".." changes). New files
+//! belong to the filesystem uid, and to the directory's group if it is set-group-ID
+//! (new directories inherit that bit), else to the filesystem gid.
+//!
 //! Directory changes lock the parent directory's inode (`Inode::lock`), look the name
 //! up under that lock, call the filesystem, then update the dentry cache. Renames
 //! between directories also take the superblock's `rename_lock` first and lock the two
@@ -20,7 +27,8 @@ use super::dentry::{self, d_alloc, d_lookup, DentryRef};
 use super::file::FileRef;
 use super::inode::Link;
 use super::mount::{lookup_mnt, Path};
-use super::{permission, InodeRef, Result, SetAttr, MAY_EXEC, MAY_READ, MAY_WRITE};
+use super::{in_group_or_fsetid, owner_or_capable, permission, InodeRef, Result, SetAttr, MAY_EXEC, MAY_READ, MAY_WRITE};
+use super::{S_ISGID, S_ISUID, S_ISVTX, S_IXGRP};
 use super::{O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_PATH, O_RDONLY, O_TRUNC};
 use super::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::syscall::errno::*;
@@ -199,7 +207,9 @@ pub fn open(root: &Path, start: &Path, path: &str, flags: u32, mode: u32) -> Res
                     dinode.sb.check_writable()?;
                     permission(&dinode, MAY_WRITE | MAY_EXEC)?;
                     let i = dinode.ops.create(&dinode, &last, mode & !umask() & 0o7777)?;
+                    let owned = init_owner(&dinode, &i);
                     child.dentry.instantiate(i);
+                    owned?;
                     created = true;
                     child
                 }
@@ -227,10 +237,14 @@ pub fn open(root: &Path, start: &Path, path: &str, flags: u32, mode: u32) -> Res
             return Err(EISDIR);
         }
         let mask = match acc { O_RDONLY => MAY_READ, 1 => MAY_WRITE, _ => MAY_READ | MAY_WRITE };
-        permission(&inode, mask)?;
+        // The creator may open what it just made whatever its mode (open("f", O_CREAT|O_RDWR, 0)).
+        if !created { permission(&inode, mask)?; }
+        if flags & super::O_NOATIME != 0 && !owner_or_capable(&inode) { return Err(EPERM); }
         if acc != O_RDONLY && (inode.is_reg() || inode.is_dir()) { inode.sb.check_writable()?; }
         if flags & O_TRUNC != 0 && acc != O_RDONLY && inode.is_reg() && !created {
             truncate(&inode, 0)?;
+            let _g = inode.lock.lock();
+            super::kill_suid(&inode)?;
         }
     }
     open_path(target, flags)
@@ -275,7 +289,76 @@ pub fn truncate(inode: &InodeRef, size: u64) -> Result<()> {
     inode.ops.setattr(inode, &SetAttr { size: Some(size), ..Default::default() })
 }
 
-/// chmod/chown/utimes.
+/// Check a chmod/chown/utimes change by the current process (Linux's setattr_prepare),
+/// adjusting it: changing the owner needs CAP_CHOWN; the owner may change the group to
+/// one it is in; changing the mode or setting explicit times needs owning the file or
+/// CAP_FOWNER (setting both times to now also allowed with write access, `now`). chmod
+/// by someone not in the file's group and without CAP_FSETID drops set-group-ID; chown
+/// of a non-directory drops set-user-ID, and set-group-ID if group-executable.
+pub fn may_setattr(inode: &InodeRef, attr: &mut SetAttr, now: bool) -> Result<()> {
+    use crate::cred::{with_current_cred, CAP_CHOWN};
+    let (mode, uid, gid) = { let m = inode.meta.lock(); (m.mode, m.uid, m.gid) };
+    let chown = attr.uid.is_some() || attr.gid.is_some();
+    let (nuid, ngid) = (attr.uid.unwrap_or(uid), attr.gid.unwrap_or(gid));
+    if chown {
+        let ok = with_current_cred(|c, caps| {
+            caps & 1 << CAP_CHOWN != 0 || (nuid == uid && c.fsuid == uid && (ngid == gid || c.in_group(ngid)))
+        });
+        if !ok { return Err(EPERM); }
+    }
+    if let Some(m) = attr.mode.as_mut() {
+        if !owner_or_capable(inode) { return Err(EPERM); }
+        if *m & S_ISGID != 0 && !in_group_or_fsetid(ngid) { *m &= !S_ISGID; }
+    }
+    if attr.atime.is_some() || attr.mtime.is_some() {
+        if !owner_or_capable(inode) {
+            if !now { return Err(EPERM); }
+            permission(inode, MAY_WRITE)?;
+        }
+    }
+    if chown && !super::is_dir(mode) {
+        let base = attr.mode.unwrap_or(mode);
+        let mut kill = base & S_ISUID;
+        if base & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP { kill |= S_ISGID; }
+        if kill != 0 { attr.mode = Some(base & !kill); }
+    }
+    Ok(())
+}
+
+/// Give the new file `i` in directory `dir` its owner and group (see the module notes),
+/// before it gets its name (which it gets even if this fails: the file exists). Set-group-ID on a new group-executable file is dropped if
+/// the creator is not in its group (and lacks CAP_FSETID).
+fn init_owner(dir: &InodeRef, i: &InodeRef) -> Result<()> {
+    let (dmode, dgid) = { let m = dir.meta.lock(); (m.mode, m.gid) };
+    let (fsuid, fsgid) = crate::cred::with_current_cred(|c, _| (c.fsuid, c.fsgid));
+    let (mode, uid, gid) = { let m = i.meta.lock(); (m.mode, m.uid, m.gid) };
+    let ngid = if dmode & S_ISGID != 0 { dgid } else { fsgid };
+    let mut nmode = mode;
+    if super::is_dir(mode) {
+        if dmode & S_ISGID != 0 { nmode |= S_ISGID; }
+    } else if mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP && !in_group_or_fsetid(ngid) {
+        nmode &= !S_ISGID;
+    }
+    if (nmode, fsuid, ngid) == (mode, uid, gid) { return Ok(()); }
+    i.ops.setattr(i, &SetAttr { mode: (nmode != mode).then_some(nmode), uid: Some(fsuid), gid: Some(ngid), ..Default::default() })
+}
+
+/// May the current process remove (or replace) `victim`'s name in `dir`? w and x on
+/// the directory; in a sticky directory, also owning the file or the directory.
+fn may_delete(dir: &InodeRef, victim: &InodeRef) -> Result<()> {
+    permission(dir, MAY_WRITE | MAY_EXEC)?;
+    let (dmode, duid) = { let m = dir.meta.lock(); (m.mode, m.uid) };
+    if dmode & S_ISVTX != 0 {
+        let vuid = victim.meta.lock().uid;
+        let ok = crate::cred::with_current_cred(|c, caps| {
+            c.fsuid == vuid || c.fsuid == duid || caps & 1 << crate::cred::CAP_FOWNER != 0
+        });
+        if !ok { return Err(EPERM); }
+    }
+    Ok(())
+}
+
+/// chmod/chown/utimes (checked by `may_setattr`).
 pub fn setattr(inode: &InodeRef, attr: &SetAttr) -> Result<()> {
     inode.sb.check_writable()?;
     let _g = inode.lock.lock();
@@ -303,7 +386,9 @@ pub fn mkdir(root: &Path, start: &Path, path: &str, mode: u32) -> Result<()> {
         dinode.sb.check_writable()?;
         permission(dinode, MAY_WRITE | MAY_EXEC)?;
         let i = dinode.ops.mkdir(dinode, name, mode & !umask() & 0o7777)?;
+        let owned = init_owner(dinode, &i);
         child.dentry.instantiate(i);
+        owned?;
         Ok(())
     });
     r
@@ -312,13 +397,17 @@ pub fn mkdir(root: &Path, start: &Path, path: &str, mode: u32) -> Result<()> {
 pub fn mknod(root: &Path, start: &Path, path: &str, mode: u32, dev: u64) -> Result<()> {
     let ty = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT };
     if !matches!(ty, S_IFREG | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK) { return Err(if ty == S_IFDIR { EPERM } else { EINVAL }); }
+    if matches!(ty, S_IFCHR | S_IFBLK) && !crate::cred::capable(crate::cred::CAP_MKNOD) { return Err(EPERM); }
     with_parent(root, start, path, EEXIST, |_dir, dinode, name, child, trailing| {
         if child.dentry.inode().is_some() { return Err(EEXIST); }
         if trailing { return Err(ENOENT); }
         dinode.sb.check_writable()?;
+        permission(dinode, MAY_WRITE | MAY_EXEC)?;
         let perm = mode & !umask() & 0o7777;
         let i = if ty == S_IFREG { dinode.ops.create(dinode, name, perm)? } else { dinode.ops.mknod(dinode, name, ty | perm, dev)? };
+        let owned = init_owner(dinode, &i);
         child.dentry.instantiate(i);
+        owned?;
         Ok(())
     })
 }
@@ -330,8 +419,11 @@ pub fn symlink(root: &Path, start: &Path, target: &str, path: &str) -> Result<()
         if child.dentry.inode().is_some() { return Err(EEXIST); }
         if trailing { return Err(ENOENT); }
         dinode.sb.check_writable()?;
+        permission(dinode, MAY_WRITE | MAY_EXEC)?;
         let i = dinode.ops.symlink(dinode, name, target)?;
+        let owned = init_owner(dinode, &i);
         child.dentry.instantiate(i);
+        owned?;
         Ok(())
     })
 }
@@ -346,6 +438,7 @@ pub fn link(root: &Path, old: &Path, nstart: &Path, newpath: &str) -> Result<()>
         if trailing { return Err(ENOENT); }
         if target.nlink() == 0 { return Err(ENOENT); } // unlinked already
         dinode.sb.check_writable()?;
+        permission(dinode, MAY_WRITE | MAY_EXEC)?;
         dinode.ops.link(dinode, name, &target)?;
         child.dentry.instantiate(target.clone());
         Ok(())
@@ -361,7 +454,7 @@ pub fn unlink(root: &Path, start: &Path, path: &str) -> Result<()> {
         if trailing { return Err(ENOTDIR); }
         if child.dentry.is_mountpoint() { return Err(EBUSY); }
         dinode.sb.check_writable()?;
-        permission(dinode, MAY_WRITE | MAY_EXEC)?;
+        may_delete(dinode, &v)?;
         dinode.ops.unlink(dinode, name, &v)?;
         dentry::d_delete(&child.dentry);
         Ok((v, child.dentry.clone()))
@@ -381,6 +474,7 @@ pub fn rmdir(root: &Path, start: &Path, path: &str) -> Result<()> {
     let dinode = dir.inode();
     let victim = {
         let _g = dinode.lock.lock();
+        permission(&dinode, MAY_EXEC)?;
         // Not following mounts here: a mount point is busy.
         let d = match d_lookup(&dir.dentry, &last) {
             Some(d) => d,
@@ -390,6 +484,7 @@ pub fn rmdir(root: &Path, start: &Path, path: &str) -> Result<()> {
         if !v.is_dir() { return Err(ENOTDIR); }
         if d.is_mountpoint() { return Err(EBUSY); }
         dinode.sb.check_writable()?;
+        may_delete(&dinode, &v)?;
         let _vg = v.lock.lock();
         dinode.ops.rmdir(&dinode, &last, &v)?;
         dentry::d_delete(&d);
@@ -438,6 +533,8 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
         Some(d) => d,
         None => { let f = oi.ops.lookup(&oi, &oname)?; d_alloc(&odir.dentry, &oname, f, oi.ops.cacheable()) }
     };
+    permission(&oi, MAY_EXEC)?;
+    permission(&ni, MAY_EXEC)?;
     let src = od.inode().ok_or(ENOENT)?;
     let nd = match d_lookup(&ndir.dentry, &nname) {
         Some(d) => d,
@@ -446,6 +543,14 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     let dst = nd.inode();
     if (otrail || ntrail) && !src.is_dir() { return Err(ENOTDIR); }
     if od.is_mountpoint() || nd.is_mountpoint() { return Err(EBUSY); }
+    // Permissions (Linux's vfs_rename): the source name goes, the target name is made or
+    // replaced, and a directory moving to another parent gets a new "..".
+    may_delete(&oi, &src)?;
+    match &dst { Some(d) => may_delete(&ni, d)?, None => permission(&ni, MAY_WRITE | MAY_EXEC)? }
+    if !same_dir {
+        if src.is_dir() { permission(&src, MAY_WRITE)?; }
+        if flags & RENAME_EXCHANGE != 0 { if let Some(d) = dst.as_ref().filter(|d| d.is_dir()) { permission(d, MAY_WRITE)?; } }
+    }
     if flags & RENAME_EXCHANGE != 0 {
         let dst = dst.ok_or(ENOENT)?;
         if src.is_dir() && is_ancestor(&od, &ndir.dentry) { return Err(EINVAL); }

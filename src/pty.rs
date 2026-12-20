@@ -442,8 +442,8 @@ impl Pty {
         if has {
             return if process::with_current(|p| p.ctty.as_ref().is_some_and(|c| Arc::ptr_eq(c, self))) { Ok(0) } else { Err(EPERM) };
         }
-        // Everyone is root: a terminal another session holds is taken over (Linux
-        // wants arg 1 and CAP_SYS_ADMIN for that).
+        // A terminal another session holds is taken over, by anyone (Linux wants arg 1
+        // and CAP_SYS_ADMIN for that; sessions here don't let go of it reliably yet).
         {
             let mut st = self.st.lock();
             st.session = sid;
@@ -563,7 +563,8 @@ pub fn open_master() -> Result<Arc<dyn FileOps>> {
         t.insert(index, p.clone());
         p
     };
-    let _ = crate::vfs::devfs::add_char_node(&format!("pts/{}", pty.index), 0o620, PTS_MAJOR, pty.index);
+    let (uid, gid) = crate::cred::with_current_cred(|c, _| (c.fsuid, c.fsgid));
+    let _ = crate::vfs::devfs::add_char_node_owned(&format!("pts/{}", pty.index), 0o620, PTS_MAJOR, pty.index, uid, gid);
     Ok(Arc::new(Master(pty)))
 }
 

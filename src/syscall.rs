@@ -612,7 +612,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::SETGROUPS => cred::sys_setgroups(a0, a1),
         nr::SECCOMP => seccomp::sys_seccomp(a0, a1, a2),
         // Options other than seccomp's are accepted without effect.
-        nr::PRCTL => seccomp::prctl(a0, [a1, a2, a3, a4]).unwrap_or(Ok(0)),
+        nr::PRCTL => seccomp::prctl(a0, [a1, a2, a3, a4]).or_else(|| crate::cred::prctl(a0, [a1, a2, a3, a4])).unwrap_or(Ok(0)),
         nr::SETPRIORITY | nr::SETRLIMIT | nr::MEMBARRIER => Ok(0),
         nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
         nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
