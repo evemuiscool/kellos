@@ -120,3 +120,9 @@ fn local_address_is_never_broadcast() { expect_ok(&["repro_lobcast"]); }
 /// unchecked and panicked on overflow (syzkaller); now EINVAL like Linux.
 #[test_case]
 fn huge_seek_offsets_do_not_overflow() { expect_ok(&["repro_lseek"]); }
+
+/// recv(MSG_WAITALL) on a stream AF_UNIX socket stopped in front of a message with file
+/// descriptors and spun forever with interrupts off (syzkaller, "failed to recv rpc");
+/// now it reads on into that message and stops after it, like Linux.
+#[test_case]
+fn unix_waitall_stops_at_message_boundaries() { expect_ok(&["repro_waitall"]); }
