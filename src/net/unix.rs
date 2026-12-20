@@ -444,6 +444,8 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
         },
     };
     if s.kind != SOCK_STREAM && data.len() > target.st.lock().rcvbuf.max(DEFAULT_BUF) { return Err(EMSGSIZE); }
+    // An empty write to a stream sends nothing, descriptors included (as on Linux).
+    if s.kind == SOCK_STREAM && data.is_empty() { return Ok(0); }
     let mut fds = Some(fds);
     let mut sent = 0;
     loop {
@@ -456,7 +458,7 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
             } else {
                 let room = ts.rcvbuf.saturating_sub(ts.rx_bytes);
                 let n = if s.kind == SOCK_STREAM { room.min(left) } else { left };
-                let fits = if s.kind == SOCK_STREAM { n > 0 || (left == 0 && sent == 0) }
+                let fits = if s.kind == SOCK_STREAM { n > 0 }
                            else { (ts.rx.is_empty() || n <= room) && (s.kind != SOCK_DGRAM || ts.rx.len() < MAX_DGRAMS) };
                 if fits {
                     let piece = data[sent..sent + n].to_vec();
@@ -465,7 +467,7 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
                     let joined = s.kind == SOCK_STREAM && f.is_empty() && ts.rx.back_mut()
                         .filter(|m| m.fds.is_empty() && m.cred == cred && m.data.len() < STREAM_CHUNK)
                         .map(|m| m.data.extend_from_slice(&piece)).is_some();
-                    if !joined && !(s.kind == SOCK_STREAM && n == 0 && f.is_empty()) {
+                    if !joined {
                         ts.rx.push_back(Msg { data: piece, off: 0, fds: f, from: from.clone(), cred });
                     }
                     ts.rx_bytes += n;
@@ -520,9 +522,10 @@ fn recv(s: &Arc<UnixSock>, max: usize, flags: u64, nonblock: bool) -> Result<Rec
                 let mut i = 0;
                 let passcred = st.passcred;
                 let mut taken = 0;
+                let mut boundary = false; // stopped at another sender's message
                 while i < st.rx.len() && out.data.len() < max {
                     let m = &mut st.rx[i];
-                    if !out.data.is_empty() && (!m.fds.is_empty() || (passcred && out.cred != Some(m.cred))) { break; }
+                    if !out.data.is_empty() && passcred && out.cred != Some(m.cred) { boundary = true; break; }
                     if out.cred.is_none() { out.cred = Some(m.cred); out.from = m.from.clone(); }
                     let n = (m.data.len() - m.off).min(max - out.data.len());
                     out.data.extend_from_slice(&m.data[m.off..m.off + n]);
@@ -540,7 +543,9 @@ fn recv(s: &Arc<UnixSock>, max: usize, flags: u64, nonblock: bool) -> Result<Rec
                 }
                 out.full = out.data.len();
                 let waitall = flags & MSG_WAITALL != 0 && !nonblock && !peek;
-                !waitall || out.data.len() >= max || !out.fds.is_empty()
+                // Whatever stopped the loop must end a MSG_WAITALL too: with data still
+                // queued, the wait below returns at once.
+                !waitall || out.data.len() >= max || !out.fds.is_empty() || boundary
             } else {
                 let m = if peek {
                     let m = st.rx.front().unwrap();
