@@ -76,6 +76,7 @@ impl Ap {
         put_ie(&mut f, IE_SSID, if self.tricks.hidden && kind == BEACON { &[] } else { &self.ssid });
         put_ie(&mut f, IE_RATES, &[0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108]);
         if !self.channel.is_5ghz() { put_ie(&mut f, IE_DS, &[self.channel.0]); }
+        if kind == BEACON { put_ie(&mut f, IE_TIM, &[0, 1, 0, 0]); }
         if self.pmk.is_some() { put_ie(&mut f, IE_RSN, &OUR_RSN); }
         put_ie(&mut f, IE_VENDOR, &[0x00, 0x50, 0xF2, 2, 1, 1, 0]);
         self.send(f);

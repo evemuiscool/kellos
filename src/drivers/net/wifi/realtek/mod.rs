@@ -8,6 +8,7 @@
 //!
 //! Realtek publishes no datasheet: register meanings and sequences are as in their Linux
 //! drivers (drivers/net/wireless/realtek/rtlwifi, GPL-2.0).
+use super::{disable_aspm, load_firmware, wait_us};
 use crate::time::udelay;
 use crate::timer::msleep;
 use alloc::string::String;
@@ -238,17 +239,6 @@ impl Chip {
     }
 }
 
-/// Wait for `done`, at most about `us` microseconds. Sleeps when it takes long.
-pub fn wait_us(us: u64, mut done: impl FnMut() -> bool) -> bool {
-    let start = crate::time::monotonic_ns();
-    loop {
-        let waited = (crate::time::monotonic_ns() - start) / 1000;
-        if done() { return true; }
-        if waited > us { return false; }
-        if waited > 2000 { msleep(1) } else { udelay(5) }
-    }
-}
-
 /// The efuse is a log of records: a header with the block number (8 bytes each) and which
 /// of its four words follow (0 bits); later records replace earlier ones.
 fn efuse_decode<const N: usize>(raw: &[u8]) -> [u8; N] {
@@ -270,11 +260,6 @@ fn efuse_decode<const N: usize>(raw: &[u8]) -> [u8; N] {
         }
     }
     map
-}
-
-/// Turn ASPM off: these cards hang now and then when the link sleeps.
-pub fn disable_aspm(dev: &crate::pci::Device) {
-    if let Some(cap) = dev.find_capability(0x10) { dev.write16(cap + 0x10, dev.read16(cap + 0x10) & !3); }
 }
 
 /// Transmit power calibration for 2.4 GHz of one antenna path.
@@ -322,8 +307,4 @@ impl TxPower {
 /// The hardware's index of a rate in 500 kb/s units: CCK 0 to 3, OFDM 4 to 11.
 pub fn rate_index(rate: u8) -> Option<u8> {
     [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108].iter().position(|r| *r == rate & 0x7F).map(|i| i as u8)
-}
-
-pub fn load_firmware(name: &str) -> Result<Vec<u8>, String> {
-    crate::kc::firmware::request(name).map_err(|_| format!("firmware {name} is missing"))
 }
