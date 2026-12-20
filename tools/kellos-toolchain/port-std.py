@@ -221,6 +221,8 @@ impl Features {
     pub const SOUND: Features = Features(libc::KELLOS_FEATURE_SOUND);
     /// Active swap space.
     pub const SWAP: Features = Features(libc::KELLOS_FEATURE_SWAP);
+    /// 32-bit programs, Kellos and Linux ones.
+    pub const COMPAT32: Features = Features(libc::KELLOS_FEATURE_COMPAT32);
 
     /// The raw bits (`KELLOS_FEATURE_*`).
     pub fn bits(self) -> u64 {

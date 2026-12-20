@@ -16,8 +16,10 @@
  * open a second file when they are ready for input. Exit status: number of failures. */
 #include "sys.h"
 
+#ifndef __i386__
 #define SYS_poll 7
 #define SYS_select 23
+#endif
 #define O_NONBLOCK 04000
 #define POLLIN 1
 #define POLLOUT 4
@@ -224,7 +226,7 @@ static int pollmode(const char *dev) {
     check("poll wakes up for the motion", r == 1 && (p.revents & POLLIN));
     set[fd / 64] |= 1UL << (fd % 64);
     tv[0] = 5;
-    check("select says readable", syscall6(SYS_select, fd + 1, (long)set, 0, 0, (long)tv, 0) == 1 && (set[fd / 64] >> (fd % 64) & 1));
+    check("select says readable", syscall6(SYS_select, fd + 1, (long)set, 0, 0, (long)tv, 0) == 1 && (set[0] >> fd & 1));
     long n = read(fd, e, sizeof e);
     check("read returns whole records", n > 0 && n % 24 == 0);
     check("/dev/input/mice got the motion too", poll(&pm, 1, 5000) == 1 && read(m, b, 3) == 3 && (b[0] & 8));

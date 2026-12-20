@@ -416,19 +416,30 @@ const ROBUST_LIST_LIMIT: usize = 2048;
 
 /// A thread holding robust mutexes exits (or execs): mark each one it owns
 /// FUTEX_OWNER_DIED and wake a waiter. `head` is its `struct robust_list_head
-/// { next, futex_offset, list_op_pending }`; entries' low bit flags PI mutexes.
+/// { next, futex_offset, list_op_pending }`; entries' low bit flags PI mutexes. A 32-bit
+/// program's list has 32-bit fields.
 pub fn exit_robust_list(head: u64, tid: u32) {
     use crate::syscall::read_user;
-    let Ok([first, offset, pending]) = read_user::<[u64; 3]>(head) else { return };
+    let is32 = crate::compat::current_is_32bit();
+    let [first, offset, pending] = if is32 {
+        let Ok([f, o, p]) = read_user::<[u32; 3]>(head) else { return };
+        [f as u64, o as u64, p as u64]
+    } else {
+        let Ok(h) = read_user::<[u64; 3]>(head) else { return };
+        h
+    };
+    // A 32-bit program's addresses wrap at 4 GiB.
+    let at = |e: u64| if is32 { e.wrapping_add(offset) as u32 as u64 } else { e.wrapping_add(offset) };
     let mut entry = first & !1;
     let pending = pending & !1;
     for _ in 0..ROBUST_LIST_LIMIT {
         if entry == head || entry == 0 { break; }
-        let Ok(next) = read_user::<u64>(entry) else { break };
-        if entry != pending { futex_died(entry.wrapping_add(offset), tid); }
+        let next = if is32 { read_user::<u32>(entry).map(u64::from) } else { read_user::<u64>(entry) };
+        let Ok(next) = next else { break };
+        if entry != pending { futex_died(at(entry), tid); }
         entry = next & !1;
     }
-    if pending != 0 { futex_died(pending.wrapping_add(offset), tid); }
+    if pending != 0 { futex_died(at(pending), tid); }
 }
 
 fn futex_died(uaddr: u64, tid: u32) {

@@ -7,6 +7,8 @@ Every Kellos process has a system call personality, its ABI:
   unmodified, exactly as before personalities existed.
 - **kellos**: the native Kellos ABI, for binaries branded with the note below.
 
+32-bit programs have the same two: see [abi32.md](abi32.md).
+
 The kernel picks the personality at `execve` from the main executable (the file
 given to `execve`, never its `PT_INTERP` dynamic linker or the libraries it loads),
 and `fork`/`vfork`/`clone` children inherit their parent's. A process's personality
@@ -200,6 +202,7 @@ struct kellos_abi_info {        /* <kellos/abi.h>; 128 bytes, no padding */
 | `KELLOS_FEATURE_IOMMU` (1 << 3) | DMA goes through an IOMMU (AMD-Vi) |
 | `KELLOS_FEATURE_SOUND` (1 << 4) | a sound card (HDA) |
 | `KELLOS_FEATURE_SWAP` (1 << 5) | swap space is active |
+| `KELLOS_FEATURE_COMPAT32` (1 << 6) | the kernel runs 32-bit programs, Kellos and Linux ones ([abi32.md](abi32.md)) |
 
 Errors: `EINVAL` if `len` < 8 (not even `size` and `abi_version` fit), `EFAULT` for a
 bad `buf`, `ENOSYS` for Linux-personality processes. The structure only ever grows at

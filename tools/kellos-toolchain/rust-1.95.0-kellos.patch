@@ -382,7 +382,7 @@
          &mut self.inner
 --- /dev/null
 +++ b/library/std/src/os/kellos/abi.rs
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,174 @@
 +//! The Kellos ABI: what the kernel a program runs on says about itself.
 +//!
 +//! [`abi_info`] wraps the Kellos-only system call `kellos_abi_info` (number 1024, see
@@ -417,6 +417,8 @@
 +    pub const SOUND: Features = Features(libc::KELLOS_FEATURE_SOUND);
 +    /// Active swap space.
 +    pub const SWAP: Features = Features(libc::KELLOS_FEATURE_SWAP);
++    /// 32-bit programs, Kellos and Linux ones.
++    pub const COMPAT32: Features = Features(libc::KELLOS_FEATURE_COMPAT32);
 +
 +    /// The raw bits (`KELLOS_FEATURE_*`).
 +    pub fn bits(self) -> u64 {
@@ -3071,7 +3073,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
      } else if #[cfg(target_os = "android")] {
 --- /dev/null
 +++ b/vendor/libc-0.2.177/src/unix/kellos/mod.rs
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,415 @@
 +//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
 +//!
 +//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
@@ -3113,6 +3115,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 +pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
 +pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
 +pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
++pub const KELLOS_FEATURE_COMPAT32: u64 = 1 << 6;
 +
 +extern "C" {
 +    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
@@ -3980,7 +3983,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          pub use unistd::*;
 --- /dev/null
 +++ b/vendor/libc-0.2.178/src/unix/kellos/mod.rs
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,415 @@
 +//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
 +//!
 +//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
@@ -4022,6 +4025,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 +pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
 +pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
 +pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
++pub const KELLOS_FEATURE_COMPAT32: u64 = 1 << 6;
 +
 +extern "C" {
 +    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;
@@ -4888,7 +4892,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
          pub use unistd::*;
 --- /dev/null
 +++ b/vendor/libc-0.2.180/src/unix/kellos/mod.rs
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,415 @@
 +//! Kellos (`target_os = "kellos"`, e.g. `x86_64-unknown-kellos`).
 +//!
 +//! Kellos is an x86_64 kernel whose native system call ABI is, in its version 1,
@@ -4930,6 +4934,7 @@ Binary files /dev/null and b/src/bootstrap/__pycache__/bootstrap.cpython-313.pyc
 +pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
 +pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
 +pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
++pub const KELLOS_FEATURE_COMPAT32: u64 = 1 << 6;
 +
 +extern "C" {
 +    pub fn kellos_abi_info(buf: *mut kellos_abi_info, len: size_t) -> c_int;

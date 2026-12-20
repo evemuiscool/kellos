@@ -19,6 +19,9 @@ it shares with Linux, and Kellos-only calls from 1024 (ENOSYS for Linux processe
 |---|------|-------|
 | 1024 | kellos_abi_info | Kellos processes only: ABI version, supported versions, CPUs, feature bits (framebuffer, NVIDIA GPU, IOMMU, sound, swap), kernel release and build ([docs/abi.md](docs/abi.md)) |
 
+32-bit programs use `int 0x80`, with Linux's i386 ABI or the native Kellos 32-bit one, and
+reach the same calls: [docs/abi32.md](docs/abi32.md).
+
 ## Processes
 | # | Name | Notes |
 |---|------|-------|

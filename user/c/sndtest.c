@@ -41,7 +41,7 @@ struct snd_pcm_sw_params {
 struct snd_pcm_status {
     int state; struct timespec trigger_tstamp, tstamp; unsigned long appl_ptr, hw_ptr; long delay;
     unsigned long avail, avail_max, overrange; int suspended_state; unsigned audio_tstamp_data;
-    struct timespec audio_tstamp, driver_tstamp; unsigned audio_tstamp_accuracy; unsigned char reserved[20];
+    struct timespec audio_tstamp, driver_tstamp; unsigned audio_tstamp_accuracy; unsigned char reserved[52 - 2 * sizeof(struct timespec)];
 };
 struct snd_pcm_sync_ptr {
     unsigned flags;
@@ -52,28 +52,32 @@ struct snd_xferi { long result; void *buf; unsigned long frames; };
 struct snd_ctl_card_info { int card, pad; char id[16], driver[16], name[32], longname[80], reserved_[16], mixername[80], components[128]; };
 struct snd_ctl_elem_id { unsigned numid; int iface; unsigned device, subdevice; char name[44]; unsigned index; };
 struct snd_ctl_elem_list { unsigned offset, space, used, count; struct snd_ctl_elem_id *pids; unsigned char reserved[50]; };
-struct snd_ctl_elem_info { struct snd_ctl_elem_id id; int type; unsigned access, count; int owner; long value[16]; unsigned char reserved[64]; };
+struct snd_ctl_elem_info { struct snd_ctl_elem_id id; int type; unsigned access, count; int owner; long value[128 / sizeof(long)]; unsigned char reserved[64]; };
 struct snd_ctl_elem_value { struct snd_ctl_elem_id id; unsigned indirect; long value[128]; unsigned char reserved[128]; };
 struct snd_pcm_info { unsigned device, subdevice; int stream, card; char id[64], name[80], subname[32]; int dev_class, dev_subclass; unsigned subdevices_count, subdevices_avail; unsigned char sync[16], reserved[64]; };
 
+/* The structures with longs in them: their size, and so the number, depends on the word size. */
+#define IOW(nr, type) (0x40000000UL | sizeof(type) << 16 | (nr))
+#define IOR(nr, type) (0x80000000UL | sizeof(type) << 16 | (nr))
+#define IOWR(nr, type) (0xc0000000UL | sizeof(type) << 16 | (nr))
 #define PCM_PVERSION 0x80044100UL
 #define PCM_INFO 0x81204101UL
-#define PCM_HW_REFINE 0xc2604110UL
-#define PCM_HW_PARAMS 0xc2604111UL
-#define PCM_SW_PARAMS 0xc0884113UL
-#define PCM_STATUS 0x80984120UL
-#define PCM_SYNC_PTR 0xc0884123UL
+#define PCM_HW_REFINE IOWR(0x4110, struct snd_pcm_hw_params)
+#define PCM_HW_PARAMS IOWR(0x4111, struct snd_pcm_hw_params)
+#define PCM_SW_PARAMS IOWR(0x4113, struct snd_pcm_sw_params)
+#define PCM_STATUS IOR(0x4120, struct snd_pcm_status)
+#define PCM_SYNC_PTR IOWR(0x4123, struct snd_pcm_sync_ptr)
 #define PCM_PREPARE 0x4140UL
 #define PCM_START 0x4142UL
 #define PCM_DROP 0x4143UL
 #define PCM_DRAIN 0x4144UL
-#define PCM_WRITEI 0x40184150UL
+#define PCM_WRITEI IOW(0x4150, struct snd_xferi)
 #define CTL_PVERSION 0x80045500UL
 #define CTL_CARD_INFO 0x81785501UL
-#define CTL_ELEM_LIST 0xc0505510UL
+#define CTL_ELEM_LIST IOWR(0x5510, struct snd_ctl_elem_list)
 #define CTL_ELEM_INFO 0xc1105511UL
-#define CTL_ELEM_READ 0xc4c85512UL
-#define CTL_ELEM_WRITE 0xc4c85513UL
+#define CTL_ELEM_READ IOWR(0x5512, struct snd_ctl_elem_value)
+#define CTL_ELEM_WRITE IOWR(0x5513, struct snd_ctl_elem_value)
 #define CTL_TLV_READ 0xc008551aUL
 #define CTL_PCM_NEXT_DEVICE 0x80045530UL
 #define CTL_PCM_INFO 0xc1205531UL

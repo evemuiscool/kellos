@@ -127,6 +127,7 @@ pub const KELLOS_FEATURE_NVIDIA_GPU: u64 = 1 << 2;
 pub const KELLOS_FEATURE_IOMMU: u64 = 1 << 3;
 pub const KELLOS_FEATURE_SOUND: u64 = 1 << 4;
 pub const KELLOS_FEATURE_SWAP: u64 = 1 << 5;
+pub const KELLOS_FEATURE_COMPAT32: u64 = 1 << 6;
 
 // Kellos system call numbers: GENERATED from the Kellos syscall table
 // (src/abi/kellos.tbl) by port-libc.py, which emits only the numbers that are not

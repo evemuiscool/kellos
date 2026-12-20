@@ -1,5 +1,5 @@
-//! Minimal ELF64 parser: just enough to load x86_64 executables (static, PIE and
-//! dynamically linked) and their program interpreter (the dynamic linker).
+//! Minimal ELF parser: just enough to load x86_64 and i386 (ELF32) executables (static,
+//! PIE and dynamically linked) and their program interpreter (the dynamic linker).
 use alloc::vec::Vec;
 
 pub const ET_EXEC: u16 = 2;
@@ -23,6 +23,8 @@ pub struct ProgramHeader {
 }
 
 pub struct Elf {
+    /// ELFCLASS32, EM_386.
+    pub is32: bool,
     /// ET_EXEC (fixed addresses) or ET_DYN (position independent: loaded at a bias).
     pub kind: u16,
     pub entry: u64,
@@ -45,47 +47,66 @@ fn u64_at(d: &[u8], o: usize) -> Result<u64, &'static str> {
 /// Parse a whole ELF image.
 pub fn parse(d: &[u8]) -> Result<Elf, &'static str> { parse_header(d, d.len() as u64) }
 
+/// The class's header layout: (header size, e_phoff, e_phentsize's offset, the size a
+/// program header must have). e_phnum follows e_phentsize.
+fn class(d: &[u8]) -> Option<(bool, usize, u64, usize, u64)> {
+    match d.get(4)? {
+        1 => Some((true, 52, u32_at(d, 0x1c).ok()? as u64, 0x2a, 32)),
+        2 => Some((false, 64, u64_at(d, 0x20).ok()?, 0x36, 56)),
+        _ => None,
+    }
+}
+
 /// Where the program header table ends (to know how much of the file `parse_header`
 /// needs), if `d` starts with an ELF header.
 pub fn header_end(d: &[u8]) -> Option<u64> {
     if d.get(0..4) != Some(b"\x7fELF") { return None; }
-    let phoff = u64_at(d, 0x20).ok()?;
-    let n = u16_at(d, 0x38).ok()? as u64;
-    phoff.checked_add(n * 56)
+    let (_, _, phoff, at, size) = class(d)?;
+    let n = u16_at(d, at + 2).ok()? as u64;
+    phoff.checked_add(n * size)
 }
 
 /// Parse the ELF header and program headers in `d` (the start of a file of
 /// `file_size` bytes: segments are checked against that).
 pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
     if d.get(0..4) != Some(b"\x7fELF") { return Err("not an ELF file"); }
-    if d.len() < 64 { return Err("truncated ELF"); }
-    if d[4] != 2 { return Err("not a 64-bit ELF"); }
+    if d.len() < 52 { return Err("truncated ELF"); }
+    if d[4] != 1 && d[4] != 2 { return Err("neither a 32-bit nor a 64-bit ELF"); }
+    let (is32, hdr_size, phoff, ph_at, ph_size) = class(d).ok_or("truncated ELF")?;
+    if d.len() < hdr_size { return Err("truncated ELF"); }
     if d[5] != 1 { return Err("not little-endian"); }
     let kind = u16_at(d, 0x10)?;
     if kind != ET_EXEC && kind != ET_DYN { return Err("not an executable or shared object"); }
-    if u16_at(d, 0x12)? != 0x3E { return Err("not an x86_64 binary"); }
+    if u16_at(d, 0x12)? != if is32 { 3 } else { 0x3E } { return Err("not an x86 binary"); }
 
-    let entry = u64_at(d, 0x18)?;
-    let phoff = u64_at(d, 0x20)?;
-    let phentsize = u16_at(d, 0x36)?;
-    let phnum = u16_at(d, 0x38)?;
-    if phentsize != 56 { return Err("unexpected program header size"); }
+    let entry = if is32 { u32_at(d, 0x18)? as u64 } else { u64_at(d, 0x18)? };
+    let phentsize = u16_at(d, ph_at)?;
+    let phnum = u16_at(d, ph_at + 2)?;
+    if phentsize as u64 != ph_size { return Err("unexpected program header size"); }
 
     // The whole table must be in `d`: then every offset below is in range (a huge
     // e_phoff from the file must not overflow the arithmetic).
-    let table_end = phoff.checked_add(phnum as u64 * 56).ok_or("truncated ELF")?;
+    let table_end = phoff.checked_add(phnum as u64 * ph_size).ok_or("truncated ELF")?;
     if table_end > d.len() as u64 { return Err("truncated ELF"); }
     let mut headers = Vec::new();
     for i in 0..phnum as usize {
-        let o = phoff as usize + i * 56;
-        let h = ProgramHeader {
-            kind: u32_at(d, o)?,
-            flags: u32_at(d, o + 4)?,
-            offset: u64_at(d, o + 8)?,
-            vaddr: u64_at(d, o + 0x10)?,
-            filesz: u64_at(d, o + 0x20)?,
-            memsz: u64_at(d, o + 0x28)?,
-            align: u64_at(d, o + 0x30)?,
+        let o = phoff as usize + i * ph_size as usize;
+        let h = if is32 {
+            let w = |n: usize| u32_at(d, o + 4 * n);
+            ProgramHeader {
+                kind: w(0)?, offset: w(1)? as u64, vaddr: w(2)? as u64, filesz: w(4)? as u64, memsz: w(5)? as u64,
+                flags: w(6)?, align: w(7)? as u64,
+            }
+        } else {
+            ProgramHeader {
+                kind: u32_at(d, o)?,
+                flags: u32_at(d, o + 4)?,
+                offset: u64_at(d, o + 8)?,
+                vaddr: u64_at(d, o + 0x10)?,
+                filesz: u64_at(d, o + 0x20)?,
+                memsz: u64_at(d, o + 0x28)?,
+                align: u64_at(d, o + 0x30)?,
+            }
         };
         if h.kind == PT_LOAD || h.kind == PT_INTERP {
             if h.filesz > h.memsz { return Err("segment filesz > memsz"); }
@@ -95,7 +116,7 @@ pub fn parse_header(d: &[u8], file_size: u64) -> Result<Elf, &'static str> {
         }
         headers.push(h);
     }
-    Ok(Elf { kind, entry, phoff, phentsize, phnum, headers })
+    Ok(Elf { is32, kind, entry, phoff, phentsize, phnum, headers })
 }
 
 impl Elf {

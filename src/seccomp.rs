@@ -27,6 +27,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+/// What calls made with `int 0x80` through the Linux i386 table are judged as.
+pub const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 const CAP_SYS_ADMIN: u64 = 1 << 21;
 
 /// Most instructions in a chain, each earlier filter counting 4 extra (Linux's MAX_INSNS_PER_PATH).
@@ -85,12 +87,15 @@ pub enum Verdict {
     Allow,
     /// Don't do it; return this errno (0: success).
     Errno(i64),
-    /// Don't do it; send SIGSYS with this si_errno and si_syscall.
-    Trap { data: u16, nr: u32 },
+    /// Don't do it; send SIGSYS.
+    Trap(Trap),
 }
 
-/// Judge the system call in `f`. Doesn't return if the verdict is to kill. Only called
-/// when `PerCpu::seccomp` is set.
+/// What SIGSYS reports: si_errno, si_syscall, si_arch.
+#[derive(Clone, Copy)]
+pub struct Trap { pub data: u16, pub nr: u32, pub arch: u32 }
+
+/// Judge the system call in `f` (made with `syscall`; `compat` has the others).
 pub fn check(f: &SyscallFrame) -> Verdict {
     // Filters are written for the Linux numbers, which are also the handlers' numbers: a
     // Kellos program is judged by the handler its call would reach.
@@ -98,9 +103,18 @@ pub fn check(f: &SyscallFrame) -> Verdict {
         crate::abi::Abi::Linux => f.rax,
         crate::abi::Abi::Kellos => crate::abi::kellos::handler(f.rax).unwrap_or(f.rax),
     };
+    judge(nr, AUDIT_ARCH_X86_64, f.rcx, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9])
+}
+
+/// Judge call `nr` of `arch` (they number differently: a filter must look at both), made
+/// at `ip`. Doesn't return if the verdict is to kill. Only called when
+/// `PerCpu::seccomp` is set.
+pub fn judge(nr: u64, arch: u32, ip: u64, args: [u64; 6]) -> Verdict {
     let sc = process::with_current(|p| p.seccomp.clone());
     let verdict = match sc.mode {
         0 => RET_ALLOW,
+        // read, write, exit, sigreturn, rt_sigreturn
+        MODE_STRICT if arch == AUDIT_ARCH_I386 => if matches!(nr, 3 | 4 | 1 | 119 | 173) { RET_ALLOW } else { RET_KILL_THREAD },
         MODE_STRICT => match nr {
             syscall::nr::READ | syscall::nr::WRITE | syscall::nr::EXIT | syscall::nr::RT_SIGRETURN => RET_ALLOW,
             _ => RET_KILL_THREAD,
@@ -108,8 +122,8 @@ pub fn check(f: &SyscallFrame) -> Verdict {
         _ => {
             let mut d: bpf::Data = [0; 16];
             d[0] = nr as u32;
-            d[1] = AUDIT_ARCH_X86_64;
-            for (i, v) in [f.rcx, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9].into_iter().enumerate() {
+            d[1] = arch;
+            for (i, v) in core::iter::once(ip).chain(args).enumerate() {
                 d[2 + 2 * i] = v as u32;
                 d[3 + 2 * i] = (v >> 32) as u32;
             }
@@ -126,7 +140,7 @@ pub fn check(f: &SyscallFrame) -> Verdict {
         RET_LOG => { log("logged", nr); Verdict::Allow }
         RET_TRACE | RET_USER_NOTIF => Verdict::Errno(ENOSYS),
         RET_ERRNO => Verdict::Errno(data.min(4095) as i64),
-        RET_TRAP => Verdict::Trap { data: data as u16, nr: nr as u32 },
+        RET_TRAP => Verdict::Trap(Trap { data: data as u16, nr: nr as u32, arch }),
         RET_KILL_THREAD => { log("thread killed", nr); process::exit_thread(process::signaled(SIGSYS)) }
         // RET_KILL_PROCESS, and actions that don't exist.
         _ => { log("killed", nr); process::exit_current(process::signaled(SIGSYS)) }

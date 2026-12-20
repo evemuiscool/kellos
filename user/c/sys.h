@@ -4,6 +4,49 @@
 typedef unsigned long size_t;
 typedef long ssize_t;
 
+#ifdef __i386__ /* sndtest32 and mousetest32: only the calls they make */
+#define SYS_read 3
+#define SYS_write 4
+#define SYS_open 5
+#define SYS_close 6
+#define SYS_mmap 192 /* mmap2 */
+#define SYS_munmap 91
+#define SYS_brk 45
+#define SYS_rt_sigaction 174
+#define SYS_ioctl 54
+#define SYS_dup2 63
+#define SYS_pipe 42
+#define SYS_nanosleep 162
+#define SYS_getpid 20
+#define SYS_fork 2
+#define SYS_execve 11
+#define SYS_exit 1
+#define SYS_wait4 114
+#define SYS_kill 37
+#define SYS_uname 122
+#define SYS_getcwd 183
+#define SYS_chdir 12
+#define SYS_mkdir 39
+#define SYS_rmdir 40
+#define SYS_unlink 10
+#define SYS_getuid 199
+#define SYS_setpgid 57
+#define SYS_getppid 64
+#define SYS_getpgrp 65
+#define SYS_getdents64 220
+#define SYS_clock_gettime 265
+#define SYS_getrandom 355
+#define SYS_poll 168
+#define SYS_select 142
+
+static inline long syscall6(long n, long a, long b, long c, long d, long e, long f) {
+    long ret;
+    /* ebp can't be an operand: push the sixth argument and swap it in. */
+    __asm__ volatile("pushl %[f]\n\tpushl %%ebp\n\tmovl 4(%%esp), %%ebp\n\tint $0x80\n\tpopl %%ebp\n\taddl $4, %%esp"
+                     : "=a"(ret) : "a"(n), "b"(a), "c"(b), "d"(c), "S"(d), "D"(e), [f] "m"(f) : "memory", "cc");
+    return ret;
+}
+#else
 #define SYS_read 0
 #define SYS_write 1
 #define SYS_open 2
@@ -49,6 +92,7 @@ static inline long syscall6(long n, long a, long b, long c, long d, long e, long
                      : "rcx", "r11", "memory");
     return ret;
 }
+#endif
 #define syscall3(n, a, b, c) syscall6(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
 
 static inline ssize_t write(int fd, const void *buf, size_t n) { return syscall3(SYS_write, fd, buf, n); }
@@ -61,6 +105,9 @@ static inline __attribute__((noreturn)) void exit(int code) {
     __builtin_unreachable();
 }
 static inline void *mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+#ifdef __i386__
+    off = (unsigned long)off >> 12;
+#endif
     return (void *)syscall6(SYS_mmap, (long)addr, len, prot, flags, fd, off);
 }
 static inline int munmap(void *addr, size_t len) { return syscall3(SYS_munmap, addr, len, 0); }
@@ -117,7 +164,9 @@ struct stat {
     long __unused[3];
 };
 #define S_ISDIR(m) (((m) & 0170000) == 0040000)
+#ifndef __i386__ /* (struct stat is the 64-bit one) */
 static inline int stat(const char *p, struct stat *s) { return syscall3(SYS_stat, p, s, 0); }
+#endif
 
 struct dirent64 { unsigned long d_ino; long d_off; unsigned short d_reclen; unsigned char d_type; char d_name[]; };
 
@@ -166,7 +215,7 @@ static inline void print_num(long v) {
 }
 static inline void print_hex(unsigned long v) {
     char buf[19] = "0x"; int i;
-    for (i = 0; i < 16; i++) buf[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+    for (i = 0; i < 16; i++) buf[2 + i] = "0123456789abcdef"[((unsigned long long)v >> (60 - 4 * i)) & 15];
     buf[18] = 0;
     print(buf);
 }

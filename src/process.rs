@@ -65,7 +65,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::interrupts;
-use x86_64::registers::model_specific::{FsBase, GsBase};
 use x86_64::structures::paging::{
     PageTableFlags as F, PhysFrame,
 };
@@ -150,7 +149,7 @@ impl KStack {
     fn top(&self) -> u64 { self.0.as_ptr() as u64 + KSTACK_SIZE as u64 }
 
     /// Lay out the stack so that the first `switch` to it "returns" into
-    /// `user_entry_trampoline`, which pops `frame` and `sysretq`s to user mode.
+    /// `user_entry_trampoline`, which returns to user mode with `frame`.
     fn prepare(&mut self, frame: &SyscallFrame) -> u64 {
         let top = self.top();
         let mut sp = top - core::mem::size_of::<SyscallFrame>() as u64;
@@ -226,11 +225,13 @@ pub struct Process {
     /// The address space (user processes). Taken out (never dropped) under SCHED:
     /// dropping the last reference unmaps everything, which may do I/O.
     pub space: Option<crate::mm::MmRef>,
-    fs_base: u64,
-    /// User GS base (arch_prctl ARCH_SET_GS). The kernel never uses GS (per-CPU data is
-    /// reached through IA32_KERNEL_GS_BASE only around syscall entry), so the register
-    /// holds the user value all the time and is switched with the task.
-    gs_base: u64,
+    /// User segment registers, FS and GS bases and TLS descriptors, as of the last switch
+    /// away. The kernel never uses GS (per-CPU data is reached through
+    /// IA32_KERNEL_GS_BASE only around syscall entry), so the registers hold the user's
+    /// values all the time and are switched with the task. `tls` is always up to date.
+    pub segs: crate::compat::seg::Segs,
+    /// Where the thread's scratch area for 32-bit calls is (`compat::Scratch`; 0: none yet).
+    pub compat_scratch: u64,
     fx: Box<FxArea>,
     /// Open descriptors. Replaced (the old table dropped outside SCHED) at exit.
     pub fds: FdTable,
@@ -304,7 +305,7 @@ impl Process {
     fn new(pid: Pid, ppid: Pid, name: String, kind: Kind, fx: Box<FxArea>) -> Process {
         Process {
             pid, tgid: pid, ppid, pgid: pid, sid: 0, ctty: None, name, state: State::Running, kind, on_rq: false, on_cpu: false, cpu: 0, affinity: None, wchan: None,
-            kernel_rsp: 0, kstack: None, space: None, fs_base: 0, gs_base: 0, fx,
+            kernel_rsp: 0, kstack: None, space: None, segs: Default::default(), compat_scratch: 0, fx,
             fds: new_fd_table(Vec::new()), fs: None, exe_path: None,
             sig: if kind == Kind::User { crate::signal::SigState::new() } else { crate::signal::SigState::ignore_all() },
             cmdline: Vec::new(), exe: String::new(), cpu_ticks: 0,
@@ -708,8 +709,8 @@ pub fn schedule() {
             None
         } else {
             let p = s.procs.get_mut(&prev).unwrap();
-            p.fs_base = FsBase::read().as_u64();
-            p.gs_base = GsBase::read().as_u64();
+            p.segs = crate::compat::seg::Segs::read(p.segs.tls);
+            let old_segs = p.segs;
             fxsave(&mut p.fx);
             let save: *mut u64 = &mut p.kernel_rsp;
             let kernel_l4 = s.kernel_l4;
@@ -717,8 +718,7 @@ pub fn schedule() {
             n.on_cpu = true;
             n.cpu = percpu::cpu_id();
             fxrstor(&n.fx);
-            FsBase::write(VirtAddr::new(n.fs_base));
-            GsBase::write(VirtAddr::new(n.gs_base));
+            n.segs.load(&old_segs);
             let l4 = n.space.as_ref().map(|sp| sp.l4).unwrap_or(kernel_l4);
             crate::tlb::load_cr3(l4);
             if let Some(k) = &n.kstack { set_kernel_stack(k.top()); }
@@ -906,12 +906,11 @@ unsafe extern "C" fn switch(save: *mut u64, load: u64) {
 unsafe extern "C" fn user_entry_trampoline() -> ! {
     core::arch::naked_asm!(
         "call {finish}",
-        "cli", // sysretq below must not be interrupted on the kernel stack it is leaving
-        "pop rax", "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
-        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
-        "pop r11", "pop rcx", "pop rsp",
-        "sysretq",
+        "cli", // sysretq must not be interrupted on the kernel stack it is leaving
+        "mov rax, [rsp]",
+        "jmp {exit}",
         finish = sym ret_from_fork,
+        exit = sym syscall::return_to_user,
     );
 }
 
@@ -1032,6 +1031,7 @@ pub fn exit_thread(wstatus: i32) -> ! {
     // While the address space is still ours: release robust futexes and tell joiners.
     if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
     if clear_tid != 0 && syscall::write_user(clear_tid, 0u32).is_ok() { crate::futex::wake_any(clear_tid, 1); }
+    crate::compat::release_scratch();
     // The address space next, while this is still an ordinary task: unmapping may
     // sleep (dirty shared pages, closing mapped files). Other threads may keep it alive.
     if let Some(mm) = with_current(|p| p.space.take()) {
@@ -1209,10 +1209,8 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
         e.errno
     })?;
     drop(exe);
-    let mut frame = SyscallFrame::default();
-    frame.rcx = loaded.entry;
-    frame.r11 = 0x202; // RFLAGS: interrupts enabled
-    frame.user_rsp = loaded.rsp;
+    let frame = loaded.frame();
+    let segs = crate::compat::seg::Segs::new_program(loaded.is32());
     let mut kstack = KStack::new();
     let kernel_rsp = kstack.prepare(&frame);
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
@@ -1224,6 +1222,7 @@ fn spawn_inner(path: &str, argv: &[&str], foreground: bool) -> Result<Pid, i64> 
         p.kstack = Some(kstack);
         p.space = Some(loaded.mm);
         p.abi = loaded.abi;
+        p.segs = segs;
         p.fds = new_fd_table(vec![stdio.clone(), stdio.clone(), stdio]);
         p.cmdline = cmdline_of(&argv);
         p.exe = path.to_string();
@@ -1276,6 +1275,9 @@ pub struct CloneArgs {
     pub parent_tid: u64,
     pub child_tid: u64,
     pub tls: u64,
+    /// CLONE_SETTLS of a 32-bit program: (TLS entry, descriptor, %gs) instead of `tls`.
+    /// %gs 0: the same as the parent's.
+    pub tls_desc: Option<(usize, u64, u16)>,
 }
 
 /// fork(): duplicate the current process. The child returns 0 from the syscall.
@@ -1336,8 +1338,15 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     p.kernel_rsp = kernel_rsp;
     p.kstack = Some(kstack);
     p.space = Some(child_mm);
-    p.fs_base = if f & CLONE_SETTLS != 0 { a.tls } else { FsBase::read().as_u64() };
-    p.gs_base = GsBase::read().as_u64();
+    p.segs = crate::compat::seg::current();
+    if f & CLONE_SETTLS != 0 {
+        match a.tls_desc {
+            None => { p.segs.fs = 0; p.segs.fs_base = a.tls; }
+            Some((slot, desc, gs)) => { p.segs.tls[slot] = desc; if gs != 0 { p.segs.gs = gs; } }
+        }
+    }
+    // The scratch area came with the copied address space; a shared one has only ours.
+    if f & CLONE_VM == 0 { p.compat_scratch = with_current(|p| p.compat_scratch); }
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
     p.strace = strace;
     p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred;
@@ -1439,10 +1448,12 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     let (tid, clear_tid, robust) = with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list)));
     if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
     if clear_tid != 0 && syscall::write_user(clear_tid, 0u32).is_ok() { crate::futex::wake_any(clear_tid, 1); }
+    crate::compat::release_scratch();
     let strace = envp.iter().find_map(|e| match e.as_str() { "KELLOS_STRACE=1" => Some(1u8), "KELLOS_STRACE=2" => Some(2), _ => None }).unwrap_or(0);
     if strace != 0 { syscall::STRACE_USED.store(true, Ordering::Relaxed); }
     let new_l4 = loaded.mm.l4;
     let new_abi = loaded.abi;
+    let (new_frame, new_is32) = (loaded.frame(), loaded.is32());
     let (old, fx_init, _closed, _old_exe, _old_fds, vfork) = with_sched(|s| {
         let fx_init = s.fx_init.clone();
         let c = current_pid();
@@ -1473,13 +1484,9 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     if let Some(v) = vfork { v.complete(); }
     crate::tlb::load_cr3(new_l4);
     drop(old); // the old program's memory
-    FsBase::write(VirtAddr::new(0));
-    GsBase::write(VirtAddr::new(0));
+    crate::compat::seg::set_current(&crate::compat::seg::Segs::new_program(new_is32));
     fxrstor(&fx_init);
-    *frame = SyscallFrame::default();
-    frame.rcx = loaded.entry;
-    frame.r11 = 0x202;
-    frame.user_rsp = loaded.rsp;
+    *frame = new_frame;
     Ok(())
 }
 

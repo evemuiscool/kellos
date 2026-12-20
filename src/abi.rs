@@ -160,6 +160,9 @@ pub mod info {
     /// Swap space is active.
     pub const FEATURE_SWAP: u64 = 1 << 5;
 
+    /// The kernel runs 32-bit (i386) programs, Kellos (docs/abi32.md) and Linux ones.
+    pub const FEATURE_COMPAT32: u64 = 1 << 6;
+
     pub const PERSONALITY_KELLOS: u32 = 1;
 
     fn cstr<const N: usize>(s: &str) -> [u8; N] {
@@ -171,7 +174,7 @@ pub mod info {
 
     /// The features of the running system.
     pub fn features() -> u64 {
-        let mut f = FEATURE_LINUX_ABI;
+        let mut f = FEATURE_LINUX_ABI | FEATURE_COMPAT32;
         if crate::fbcon::present() { f |= FEATURE_FRAMEBUFFER; }
         if crate::kc::pci::driver_bound(0x10de) { f |= FEATURE_NVIDIA_GPU; }
         if crate::iommu::enabled() { f |= FEATURE_IOMMU; }

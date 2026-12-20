@@ -11,7 +11,7 @@
 //! `set_handler` (MSI/MSI-X) and never touch the controllers themselves.
 //!
 //! Vector map: 0x20..0x2F remapped 8259 (masked once the APIC is up), 0x30..0xEF
-//! allocatable (I/O APIC routes, MSI), 0xF0 LAPIC timer, 0xFE LAPIC error, 0xFF spurious.
+//! allocatable (I/O APIC routes, MSI) but for 0x80 (32-bit system calls), 0xF0 LAPIC timer, 0xFE LAPIC error, 0xFF spurious.
 use crate::{acpi, gdt, hlt_loop, ioapic, lapic, println, process, serial_println};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
@@ -88,7 +88,8 @@ pub fn clear_handler(vector: u8, h: IrqHandler) {
 
 pub const ALLOC_FIRST: u8 = 0x30;
 pub const ALLOC_LAST: u8 = 0xEF;
-static USED: SpinLock<[u64; 4]> = SpinLock::new([0; 4]);
+/// Taken from the start: 0x80, the 32-bit system call gate (`compat`).
+static USED: SpinLock<[u64; 4]> = SpinLock::new([0, 0, 1 << (crate::compat::SYSCALL_VECTOR - 128), 0]);
 
 /// Allocate `n` consecutive free vectors (n a power of two), aligned to `n` as
 /// multi-message MSI requires. Returns the first.
@@ -228,6 +229,11 @@ lazy_static! {
             idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(gdt::NMI_IST_INDEX);
         }
         for (i, s) in STUBS.iter().enumerate() { idt[32 + i as u8].set_handler_fn(*s); }
+        // 32-bit system calls: the one gate user code may use besides int3.
+        unsafe {
+            idt[crate::compat::SYSCALL_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::compat::int80_entry as *const () as u64))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        }
         idt
     };
 }
