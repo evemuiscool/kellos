@@ -20,6 +20,7 @@
 pub mod addr;
 pub mod dhcp;
 pub mod frag;
+pub mod genetlink;
 pub mod iface;
 pub mod ioctl;
 pub mod ipv4;
@@ -67,6 +68,8 @@ pub trait NetDevice: Send {
     fn set_promisc(&mut self, _on: bool) {}
     /// Take a new MAC address; false if the card can't.
     fn set_mac(&mut self, _mac: [u8; 6]) -> bool { false }
+    /// May the interface come up? (A WiFi radio whose kill switch is on: ERFKILL.)
+    fn can_up(&self) -> Result<(), i64> { Ok(()) }
 }
 
 /// Counters for /proc/net/snmp.

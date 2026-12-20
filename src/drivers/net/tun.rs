@@ -101,15 +101,20 @@ struct TunFile {
     dev: SpinLockNoIrq<Option<Attached>>,
 }
 
-/// Register misc 10:200 and make /dev/net/tun.
+/// Register the misc major (10) and make /dev/net/tun (200) and /dev/rfkill (242,
+/// net/wifi/rfkill.rs).
 pub fn init() {
     let _ = crate::vfs::chrdev::register(MISC_MAJOR, "misc", open);
     let _ = crate::vfs::devfs::add_char_node("net/tun", 0o666, MISC_MAJOR, TUN_MINOR);
+    let _ = crate::vfs::devfs::add_char_node("rfkill", 0o664, MISC_MAJOR, crate::net::wifi::rfkill::MINOR);
 }
 
 fn open(minor: u32) -> Result<Arc<dyn FileOps>> {
-    if minor != TUN_MINOR { return Err(ENODEV); }
-    Ok(Arc::new(TunFile { dev: SpinLockNoIrq::new(None) }))
+    match minor {
+        TUN_MINOR => Ok(Arc::new(TunFile { dev: SpinLockNoIrq::new(None) })),
+        crate::net::wifi::rfkill::MINOR => crate::net::wifi::rfkill::open(),
+        _ => Err(ENODEV),
+    }
 }
 
 /// Linux's dev_valid_name.

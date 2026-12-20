@@ -3,9 +3,12 @@
 //!
 //! Requests are answered at once, into the socket's receive queue: dumps as
 //! NLM_F_MULTI messages packed into datagrams of up to 4 KiB, then NLMSG_DONE; other
-//! requests with their answer and/or an NLMSG_ERROR acknowledgement. Replies carry the
-//! requester's port id and sequence number. Change notifications to multicast groups
-//! are not sent (`ip monitor` hears nothing).
+//! requests with their answer and/or an NLMSG_ERROR acknowledgement, each in a datagram
+//! of its own (as Linux sends them). Replies carry the requester's port id and sequence
+//! number. Change notifications to multicast groups are not sent (`ip monitor` hears
+//! nothing).
+//!
+//! NETLINK_GENERIC requests go to genetlink.rs, outside the stack's lock.
 use super::addr::*;
 use super::iface::{Dad, Iface, LO};
 use super::neigh::{NUD_FAILED, NUD_INCOMPLETE, NUD_NOARP, NUD_PERMANENT};
@@ -17,10 +20,11 @@ use crate::task::timer;
 use alloc::vec::Vec;
 
 pub const NETLINK_ROUTE: u16 = 0;
+pub const NETLINK_GENERIC: u16 = 16;
 
 const NLMSG_NOOP: u16 = 1;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
+pub const NLMSG_ERROR: u16 = 2;
+pub const NLMSG_DONE: u16 = 3;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
@@ -35,10 +39,10 @@ const RTM_NEWNEIGH: u16 = 28;
 const RTM_DELNEIGH: u16 = 29;
 const RTM_GETNEIGH: u16 = 30;
 
-const NLM_F_REQUEST: u16 = 0x1;
-const NLM_F_MULTI: u16 = 0x2;
-const NLM_F_ACK: u16 = 0x4;
-const NLM_F_DUMP: u16 = 0x300;
+pub const NLM_F_REQUEST: u16 = 0x1;
+pub const NLM_F_MULTI: u16 = 0x2;
+pub const NLM_F_ACK: u16 = 0x4;
+pub const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
@@ -88,10 +92,10 @@ const IF_OPER_UP: u8 = 6;
 const IF_OPER_UNKNOWN: u8 = 0;
 
 /// A message under construction.
-struct Msg(Vec<u8>);
+pub struct Msg(Vec<u8>);
 
 impl Msg {
-    fn new(ty: u16, flags: u16, seq: u32, pid: u32) -> Msg {
+    pub fn new(ty: u16, flags: u16, seq: u32, pid: u32) -> Msg {
         let mut v = Vec::with_capacity(256);
         v.extend_from_slice(&[0; 4]);
         v.extend_from_slice(&ty.to_ne_bytes());
@@ -100,21 +104,34 @@ impl Msg {
         v.extend_from_slice(&pid.to_ne_bytes());
         Msg(v)
     }
-    fn put(&mut self, b: &[u8]) { self.0.extend_from_slice(b); }
-    fn attr(&mut self, ty: u16, val: &[u8]) {
+    pub fn put(&mut self, b: &[u8]) { self.0.extend_from_slice(b); }
+    pub fn attr(&mut self, ty: u16, val: &[u8]) {
         let len = 4 + val.len();
         self.0.extend_from_slice(&(len as u16).to_ne_bytes());
         self.0.extend_from_slice(&ty.to_ne_bytes());
         self.0.extend_from_slice(val);
         while self.0.len() % 4 != 0 { self.0.push(0); }
     }
-    fn attr_u32(&mut self, ty: u16, v: u32) { self.attr(ty, &v.to_ne_bytes()); }
-    fn attr_str(&mut self, ty: u16, s: &str) {
+    pub fn attr_u32(&mut self, ty: u16, v: u32) { self.attr(ty, &v.to_ne_bytes()); }
+    pub fn attr_u64(&mut self, ty: u16, v: u64) { self.attr(ty, &v.to_ne_bytes()); }
+    pub fn flag(&mut self, ty: u16) { self.attr(ty, &[]); }
+    /// Start a nested attribute; `end` it with what this returned.
+    pub fn nest(&mut self, ty: u16) -> usize {
+        let at = self.0.len();
+        self.0.extend_from_slice(&0u16.to_ne_bytes());
+        self.0.extend_from_slice(&(ty | 0x8000).to_ne_bytes()); // NLA_F_NESTED
+        at
+    }
+    pub fn end(&mut self, at: usize) {
+        let len = (self.0.len() - at) as u16;
+        self.0[at..at + 2].copy_from_slice(&len.to_ne_bytes());
+    }
+    pub fn attr_str(&mut self, ty: u16, s: &str) {
         let mut b = Vec::from(s.as_bytes());
         b.push(0);
         self.attr(ty, &b);
     }
-    fn done(mut self) -> Vec<u8> {
+    pub fn done(mut self) -> Vec<u8> {
         let len = self.0.len() as u32;
         self.0[..4].copy_from_slice(&len.to_ne_bytes());
         self.0
@@ -122,7 +139,7 @@ impl Msg {
 }
 
 /// Attributes of a request: (type, value).
-fn attrs(mut b: &[u8]) -> Vec<(u16, &[u8])> {
+pub fn attrs(mut b: &[u8]) -> Vec<(u16, &[u8])> {
     let mut v = Vec::new();
     while b.len() >= 4 {
         let len = u16::from_ne_bytes([b[0], b[1]]) as usize;
@@ -136,8 +153,8 @@ fn attrs(mut b: &[u8]) -> Vec<(u16, &[u8])> {
     v
 }
 
-fn get<'a>(a: &[(u16, &'a [u8])], t: u16) -> Option<&'a [u8]> { a.iter().find(|x| x.0 == t).map(|x| x.1) }
-fn get_u32(a: &[(u16, &[u8])], t: u16) -> Option<u32> { get(a, t).filter(|v| v.len() >= 4).map(|v| u32::from_ne_bytes(v[..4].try_into().unwrap())) }
+pub fn get<'a>(a: &[(u16, &'a [u8])], t: u16) -> Option<&'a [u8]> { a.iter().find(|x| x.0 == t).map(|x| x.1) }
+pub fn get_u32(a: &[(u16, &[u8])], t: u16) -> Option<u32> { get(a, t).filter(|v| v.len() >= 4).map(|v| u32::from_ne_bytes(v[..4].try_into().unwrap())) }
 fn ip_attr(family: u8, v: &[u8]) -> Option<Addr> {
     match family as u16 {
         AF_INET if v.len() >= 4 => Some(mapped(v[..4].try_into().unwrap())),
@@ -147,38 +164,59 @@ fn ip_attr(family: u8, v: &[u8]) -> Option<Addr> {
 }
 fn addr_bytes(a: &Addr) -> Vec<u8> { match v4(a) { Some(ip) => ip.to_vec(), None => a.to_vec() } }
 
-/// Handle a datagram a netlink socket sent.
-pub fn request(n: &mut Net, id: u32, data: &[u8]) {
-    let Some(s) = n.sockets.get(&id) else { return };
-    let (pid, proto) = match s.kind { Kind::Netlink { pid, .. } => (pid, s.protocol), _ => return };
-    let pid = if pid == 0 {
-        // Autobind on first send, like Linux.
-        let p = crate::process::with_current(|pr| pr.tgid) as u32;
-        let p = if n.sockets.iter().any(|(&o, s)| o != id && matches!(s.kind, Kind::Netlink { pid, .. } if pid == p)) { 0x8000_0000 | id } else { p };
-        if let Some(s) = n.sockets.get_mut(&id) { if let Kind::Netlink { pid, .. } = &mut s.kind { *pid = p; } }
-        p
-    } else { pid };
-    let mut replies: Vec<Vec<u8>> = Vec::new();
+/// The socket's port id, chosen on its first send if it has none (like Linux).
+pub fn autobind(n: &mut Net, id: u32) -> Option<u32> {
+    let s = n.sockets.get(&id)?;
+    let Kind::Netlink { pid, .. } = s.kind else { return None };
+    if pid != 0 { return Some(pid); }
+    let p = crate::process::with_current(|pr| pr.tgid) as u32;
+    let p = if n.sockets.iter().any(|(&o, s)| o != id && matches!(s.kind, Kind::Netlink { pid, .. } if pid == p)) { 0x8000_0000 | id } else { p };
+    if let Some(s) = n.sockets.get_mut(&id) { if let Kind::Netlink { pid, .. } = &mut s.kind { *pid = p; } }
+    Some(p)
+}
+
+/// The messages of a datagram: (type, flags, seq, whole message).
+pub fn messages(data: &[u8]) -> Vec<(u16, u16, u32, &[u8])> {
+    let mut v = Vec::new();
     let mut off = 0;
     while off + 16 <= data.len() {
         let len = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap()) as usize;
         if len < 16 || off + len > data.len() { break; }
         let m = &data[off..off + len];
         off += (len + 3) & !3;
-        let ty = u16::from_ne_bytes([m[4], m[5]]);
-        let flags = u16::from_ne_bytes([m[6], m[7]]);
-        let seq = u32::from_ne_bytes(m[8..12].try_into().unwrap());
+        v.push((u16::from_ne_bytes([m[4], m[5]]), u16::from_ne_bytes([m[6], m[7]]), u32::from_ne_bytes(m[8..12].try_into().unwrap()), m));
+    }
+    v
+}
+
+/// Handle a datagram a netlink socket sent (NETLINK_ROUTE and protocols we don't have;
+/// NETLINK_GENERIC goes to genetlink.rs).
+pub fn request(n: &mut Net, id: u32, data: &[u8]) {
+    let Some(s) = n.sockets.get(&id) else { return };
+    let proto = s.protocol;
+    let Some(pid) = autobind(n, id) else { return };
+    let mut replies: Vec<Vec<u8>> = Vec::new();
+    for (ty, flags, seq, m) in messages(data) {
         if flags & NLM_F_REQUEST == 0 || ty == NLMSG_NOOP { continue; }
         let body = &m[16..];
         let r = if proto != NETLINK_ROUTE { Err(EOPNOTSUPP) } else { n.rtnl(ty, flags, seq, pid, body, &mut replies) };
         if let Err(e) = r { replies.push(ack(m, seq, pid, e)); } else if flags & NLM_F_ACK != 0 { replies.push(ack(m, seq, pid, 0)); }
     }
-    // Pack into datagrams; dumps end with NLMSG_DONE (already among the replies).
+    send_replies(n, id, replies);
+}
+
+/// Queue replies on socket `id`: the messages of a dump (NLM_F_MULTI, and the NLMSG_DONE
+/// that ends it) packed into datagrams of up to 4 KiB, every other message alone.
+pub fn send_replies(n: &mut Net, id: u32, replies: Vec<Vec<u8>>) {
     let mut dgram: Vec<u8> = Vec::new();
     let mut out: Vec<Vec<u8>> = Vec::new();
     for r in replies {
-        if !dgram.is_empty() && dgram.len() + r.len() > 4096 { out.push(core::mem::take(&mut dgram)); }
+        let flags = u16::from_ne_bytes([r[6], r[7]]);
+        let ty = u16::from_ne_bytes([r[4], r[5]]);
+        let multi = flags & NLM_F_MULTI != 0;
+        if !dgram.is_empty() && (!multi || dgram.len() + r.len() > 4096) { out.push(core::mem::take(&mut dgram)); }
         dgram.extend_from_slice(&r);
+        if !multi || ty == NLMSG_DONE { out.push(core::mem::take(&mut dgram)); }
     }
     if !dgram.is_empty() { out.push(dgram); }
     for d in out {
@@ -187,14 +225,25 @@ pub fn request(n: &mut Net, id: u32, data: &[u8]) {
     }
 }
 
-fn ack(req: &[u8], seq: u32, pid: u32, err: i64) -> Vec<u8> {
+/// Send a notification to the sockets of `protocol` that joined multicast `group` (1 to 32).
+pub fn multicast(n: &mut Net, protocol: u16, group: u32, msg: Vec<u8>) {
+    if !(1..=32).contains(&group) { return; }
+    let ids: Vec<u32> = n.sockets.iter()
+        .filter(|(_, s)| s.protocol == protocol && matches!(s.kind, Kind::Netlink { groups, .. } if groups & 1 << (group - 1) != 0))
+        .map(|(&id, _)| id).collect();
+    if ids.is_empty() { return; }
+    let dg = Dgram { data: msg, from: SockAddr::Netlink { pid: 0, groups: 1 << (group - 1) }, ifindex: 0, dst: ANY6, ttl: 0, tos: 0, ll: None };
+    n.deliver(&ids, dg);
+}
+
+pub fn ack(req: &[u8], seq: u32, pid: u32, err: i64) -> Vec<u8> {
     let mut m = Msg::new(NLMSG_ERROR, 0, seq, pid);
     m.put(&(-(err.abs()) as i32).to_ne_bytes()); // negative errno; 0 = ACK
     m.put(&req[..16.min(req.len())]); // the request's header (NETLINK_CAP_ACK-style)
     m.done()
 }
 
-fn done_msg(seq: u32, pid: u32) -> Vec<u8> {
+pub fn done_msg(seq: u32, pid: u32) -> Vec<u8> {
     let mut m = Msg::new(NLMSG_DONE, NLM_F_MULTI, seq, pid);
     m.put(&0i32.to_ne_bytes());
     m.done()
@@ -371,7 +420,7 @@ impl Net {
     }
 }
 
-fn cstr(v: &[u8]) -> alloc::string::String {
+pub fn cstr(v: &[u8]) -> alloc::string::String {
     let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
     alloc::string::String::from_utf8_lossy(&v[..end]).into_owned()
 }
