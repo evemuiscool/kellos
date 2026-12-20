@@ -146,7 +146,7 @@ fn coherent_buffer_mapped_into_user_space() {
     use kellos::mm::{self, pt, Vma, VM_READ, VM_WRITE, VM_SHARED, VM_MAYALL};
     let (v, b) = dma::dma_alloc_coherent(&DEV, 3 * 4096, false).unwrap();
     unsafe { core::ptr::write_volatile((v + 4096 + 8) as *mut u64, 0x5eed) };
-    let mm = mm::Mm::new().unwrap();
+    let mm = mm::Mm::new(&mm::LAYOUT_64).unwrap();
     let at = 0x20_0000_0000;
     let mut vma = Vma::new(at, at + 2 * 4096, VM_READ | VM_WRITE | VM_SHARED | VM_MAYALL);
     assert!(dma::dma_mmap_coherent(&mut vma, v, 3 * 4096, 2 * 4096).is_err(), "past the buffer");

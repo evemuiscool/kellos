@@ -75,10 +75,14 @@ fn take_capture() -> String {
 /// Run mousetest with `args`; once `ready` holds (it has opened its second file), call
 /// `act`. Returns (wait status, output).
 fn mousetest(args: &[&str], ready: impl FnMut() -> bool, act: impl FnOnce()) -> (i32, String) {
-    let mut argv = alloc::vec!["mousetest"];
+    run("mousetest", args, ready, act)
+}
+
+fn run(prog: &str, args: &[&str], ready: impl FnMut() -> bool, act: impl FnOnce()) -> (i32, String) {
+    let mut argv = alloc::vec![prog];
     argv.extend_from_slice(args);
     start_capture();
-    let pid = process::spawn_foreground("/usr/bin/mousetest", &argv).expect("spawn mousetest");
+    let pid = process::spawn_foreground(&format!("/usr/bin/{}", prog), &argv).expect("spawn mousetest");
     let ok = wait_for(15, ready);
     if ok { act(); }
     let st = process::wait_blocking(pid);
@@ -171,6 +175,27 @@ fn evdev_reads_motion_buttons_and_wheel_from_each_mouse() {
             assert!(out.contains("wheel=2 "), "{}: {}", name, out);
         }
     }
+}
+
+/// Events are 16 bytes in 32-bit programs, with 32-bit times.
+#[test_case]
+fn evdev_for_32_bit_programs() {
+    if !programs::PROGRAMS.iter().any(|(n, _)| *n == "mousetest32") { serial_println!("(skipped: no mousetest32)"); return; }
+    wait_mice();
+    let m = minor(USB0);
+    let dev = format!("/dev/input/event{}", m);
+    let (st, out) = run("mousetest32", &["info", &dev], || true, || {});
+    assert_eq!(st, exited(0), "{}", out);
+    let (st, out) = run("mousetest32", &["ev", &dev], || input::clients(m) >= 2, || {
+        ctl("sel usb0");
+        gestures();
+    });
+    assert_eq!(st, exited(0), "{}", out);
+    for want in ["x=30 ", "y=-15 ", "wheel=2 ", "left_down=1 ", "left_up=1 ", "right_down=1 ", "right_up=1 ", "dropped=0 "] {
+        assert!(out.contains(want), "want {}: {}", want, out);
+    }
+    let (st, out) = run("mousetest32", &["poll", &dev], || input::clients(m) >= 2, || ctl("move 5 5"));
+    assert_eq!(st, exited(0), "{}", out);
 }
 
 #[test_case]

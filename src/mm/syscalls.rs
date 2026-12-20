@@ -31,9 +31,6 @@ pub const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 const MAP_KNOWN: u64 = MAP_TYPE | MAP_FIXED | MAP_ANONYMOUS | MAP_32BIT | MAP_GROWSDOWN | MAP_DENYWRITE
     | MAP_EXECUTABLE | MAP_LOCKED | MAP_NORESERVE | MAP_POPULATE | MAP_NONBLOCK | MAP_STACK | MAP_FIXED_NOREPLACE;
 
-/// Highest address mmap hands out (room is left for the stack to grow).
-pub const MMAP_TOP: u64 = STACK_TOP - STACK_GAP;
-
 fn prot_flags(prot: u64) -> u32 {
     let mut f = 0;
     if prot & PROT_READ != 0 { f |= VM_READ; }
@@ -44,12 +41,15 @@ fn prot_flags(prot: u64) -> u32 {
 
 fn mm() -> Result<MmRef, i64> { current_mm().ok_or(EINVAL) }
 
+/// The current address space's limits.
+fn layout() -> &'static Layout { current_mm().map_or(&LAYOUT_64, |m| m.layout) }
+
 /// Check an (addr, len) range: page-aligned start, rounded-up length, in user space.
 fn range(addr: u64, len: u64) -> Result<(u64, u64), i64> {
     if addr % PAGE != 0 { return Err(EINVAL); }
     let len = len.checked_add(PAGE - 1).ok_or(ENOMEM)? & !(PAGE - 1);
     let end = addr.checked_add(len).ok_or(ENOMEM)?;
-    if addr < USER_START || end > USER_END { return Err(ENOMEM); }
+    if addr < USER_START || end > layout().end { return Err(ENOMEM); }
     Ok((addr, end))
 }
 
@@ -59,7 +59,7 @@ pub fn sys_brk(addr: u64) -> SysResult {
     let mm = mm()?;
     let mut vm = mm.vm.lock();
     // Linux semantics: on failure (or a query with 0) return the current break.
-    if addr == 0 || addr < vm.brk_start || addr >= MMAP_TOP { return Ok(vm.brk); }
+    if addr == 0 || addr < vm.brk_start || addr >= mm.layout.mmap_top { return Ok(vm.brk); }
     let old_top = page_up(vm.brk);
     let new_top = page_up(addr);
     let start = vm.brk_start;
@@ -139,12 +139,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -
         if flags & MAP_FIXED_NOREPLACE != 0 && !vm.is_free(s, e) { return Err(EEXIST); }
         s
     } else {
-        let (lo, hi) = if flags & MAP_32BIT != 0 { (0x4000_0000, 0x8000_0000) } else { (MMAP_BASE, MMAP_TOP) }; // MAP_32BIT: Linux's 1-2 GiB window
         let hint = page_down(addr);
-        if hint >= USER_START && hint.checked_add(len).is_some_and(|e| e <= MMAP_TOP) && vm.is_free(hint, hint + len) {
+        if hint >= USER_START && hint.checked_add(len).is_some_and(|e| e <= mm.layout.mmap_top) && vm.is_free(hint, hint + len) {
             hint
         } else {
-            vm.find_free(len, lo, hi).or_else(|| vm.find_free(len, USER_START, MMAP_TOP)).ok_or(ENOMEM)?
+            let low = if flags & MAP_32BIT != 0 { vm.find_free(len, 0x4000_0000, 0x8000_0000) } else { None }; // Linux's 1-2 GiB window
+            low.or_else(|| mm.layout.find(&vm, len)).ok_or(ENOMEM)?
         }
     };
     let end = start + len;
@@ -300,7 +300,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u6
         }
         // Grow in place?
         let grow_end = old.checked_add(new_len).ok_or(ENOMEM)?;
-        if v_end == old_end && !dontexpand && grow_end <= MMAP_TOP && vm.is_free(old_end, grow_end) {
+        if v_end == old_end && !dontexpand && grow_end <= mm.layout.mmap_top && vm.is_free(old_end, grow_end) {
             vm.split(old);
             let v = vm.vmas.get_mut(&old).unwrap();
             v.end = grow_end;
@@ -318,7 +318,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u6
             mm.zap(s, s + new_len);
             s
         }
-        None => vm.find_free(new_len, MMAP_BASE, MMAP_TOP).ok_or(ENOMEM)?,
+        None => mm.layout.find(&vm, new_len).ok_or(ENOMEM)?,
     };
     let mut pieces = vm.remove_range(old, old_end);
     debug_assert_eq!(pieces.len(), 1);

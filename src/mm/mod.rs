@@ -388,6 +388,17 @@ impl VmState {
         }
     }
 
+    /// Highest free range of `len` bytes in `[lo, hi)`.
+    pub fn find_free_top(&self, len: u64, lo: u64, hi: u64) -> Option<u64> {
+        let mut top = hi;
+        for v in self.vmas.range(..hi).rev().map(|(_, v)| v) {
+            if v.end <= lo { break; }
+            if top >= v.end && top - v.end >= len { break; }
+            top = top.min(if v.flags & VM_GROWSDOWN != 0 { v.end.saturating_sub(STACK_GAP) } else { v.start });
+        }
+        (top >= lo && top - lo >= len).then(|| page_down(top - len))
+    }
+
     /// Lowest free range of `len` bytes in `[lo, hi)`.
     pub fn find_free(&self, len: u64, lo: u64, hi: u64) -> Option<u64> {
         let mut at = lo;
@@ -404,8 +415,43 @@ impl VmState {
     pub fn total_pages(&self) -> u64 { self.vmas.values().map(|v| v.len() / PAGE).sum() }
 }
 
+/// What a program may use of its address space: depends on whether it is a 32-bit one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// A 32-bit program's.
+    pub compat: bool,
+    /// Where its mappings end (a 32-bit program also has some of the kernel's making
+    /// above, `compat`).
+    pub end: u64,
+    pub stack_top: u64,
+    /// Where position-independent programs go.
+    pub dyn_base: u64,
+    /// mmap picks addresses from here up; for 32-bit programs from the top down, so that
+    /// the heap, low in their small space, can grow.
+    pub mmap_base: u64,
+    /// Highest address mmap hands out (room is left for the stack to grow).
+    pub mmap_top: u64,
+}
+
+pub static LAYOUT_64: Layout = Layout {
+    compat: false, end: USER_END, stack_top: STACK_TOP, dyn_base: exec::ET_DYN_BASE, mmap_base: MMAP_BASE, mmap_top: STACK_TOP - STACK_GAP,
+};
+pub static LAYOUT_32: Layout = Layout {
+    compat: true, end: crate::compat::TASK_SIZE, stack_top: crate::compat::STACK_TOP, dyn_base: crate::compat::ET_DYN_BASE,
+    mmap_base: USER_START, mmap_top: crate::compat::STACK_TOP - STACK_GAP,
+};
+
+impl Layout {
+    /// A free place for a new mapping.
+    pub fn find(&self, vm: &VmState, len: u64) -> Option<u64> {
+        if self.compat { return vm.find_free_top(len, self.mmap_base, self.mmap_top); }
+        vm.find_free(len, self.mmap_base, self.mmap_top).or_else(|| vm.find_free(len, USER_START, self.mmap_top))
+    }
+}
+
 /// A user address space.
 pub struct Mm {
+    pub layout: &'static Layout,
     /// The C view (Linux's mm_struct, `kc::mm::CMm`).
     pub c: crate::kc::mm::CMm,
     pub l4: PhysFrame,
@@ -425,10 +471,10 @@ pub fn mm_count() -> usize { MMS.load(Ordering::Relaxed) }
 
 impl Mm {
     /// An empty address space.
-    pub fn new() -> Result<MmRef, i64> {
+    pub fn new(layout: &'static Layout) -> Result<MmRef, i64> {
         let l4 = memory::with(|m| pt::new_l4(m)).ok_or(ENOMEM)?;
         MMS.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(Mm { c: crate::kc::mm::CMm::new(), l4, vm: Mutex::new(VmState::new()), rss: AtomicU64::new(0), total_vm: AtomicU64::new(0) }))
+        Ok(Arc::new(Mm { layout, c: crate::kc::mm::CMm::new(), l4, vm: Mutex::new(VmState::new()), rss: AtomicU64::new(0), total_vm: AtomicU64::new(0) }))
     }
 
     /// The C `struct mm_struct *` of this address space.
@@ -652,7 +698,9 @@ pub fn proc_maps(pid: process::Pid, detail: bool) -> Option<Vec<u8>> {
     let root = crate::vfs::current_root();
     let mut out = String::new();
     let vm = mm.vm.lock();
-    for v in vm.vmas.values() {
+    // (Not a 32-bit program's scratch areas: it can't reach them, or parse such addresses.)
+    let reach = if mm.layout.compat { 1 << 32 } else { u64::MAX };
+    for v in vm.vmas.values().filter(|v| v.start < reach) {
         let (dev, ino) = v.file.as_ref().map(|f| (f.inode.sb.dev, f.inode.ino)).unwrap_or((0, 0));
         let perms = [
             if v.flags & VM_READ != 0 { 'r' } else { '-' },
@@ -703,7 +751,7 @@ fn vm_flags_str(f: u32) -> String {
 /// entries become read-only + COW on both sides); MAP_SHARED and PFN mappings are
 /// shared as they are; VM_DONTCOPY areas (MADV_DONTFORK) are left out.
 pub fn fork_mm(parent: &Mm) -> Result<MmRef, i64> {
-    let child = Mm::new()?;
+    let child = Mm::new(parent.layout)?;
     pagecache::ensure_free(parent.rss.load(Ordering::Relaxed) / 256 + 16);
     let vm = parent.vm.lock();
     let mut cvm = child.vm.lock();

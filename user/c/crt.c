@@ -4,12 +4,23 @@
 int main(int argc, char **argv, char **envp);
 char **environ;
 
+#ifdef __i386__
+__attribute__((naked, noreturn)) void _start(void) {
+    __asm__ volatile("mov %esp, %eax\n"
+                     "and $-16, %esp\n"
+                     "sub $12, %esp\n"
+                     "push %eax\n"
+                     "call cstart\n"
+                     "ud2\n");
+}
+#else
 __attribute__((naked, noreturn)) void _start(void) {
     __asm__ volatile("mov %rsp, %rdi\n"
                      "and $-16, %rsp\n"
                      "call cstart\n"
                      "ud2\n");
 }
+#endif
 
 __attribute__((noreturn, used)) void cstart(long *sp) {
     int argc = (int)sp[0];

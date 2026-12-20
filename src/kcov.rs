@@ -48,7 +48,7 @@ struct Slot {
     softirq_depth: AtomicPtr<AtomicU32>,
 }
 
-const _: () = assert!(crate::gdt::CPU_SELECTOR == 0x38 && MAX_CPUS == 64); // as csrc/lib/kcov.c has them
+const _: () = assert!(crate::gdt::CPU_SELECTOR == 0x78 && MAX_CPUS == 64); // as csrc/lib/kcov.c has them
 
 unsafe extern "C" { static kcov_slots: [Slot; MAX_CPUS]; }
 

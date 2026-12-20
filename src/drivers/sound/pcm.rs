@@ -5,7 +5,7 @@
 //! The ring buffer is the DMA buffer itself: the application writes frames at
 //! `appl_ptr`, the device plays from `hw_ptr`. Pointers count frames since prepare and
 //! never wrap (ALSA's boundary is reported as the largest buffer multiple, ~2^62, so the
-//! two agree). Each period the device interrupts; `period_elapsed` reads the DMA
+//! two agree; 32-bit programs are shown them modulo a boundary of their own, `Wrap`). Each period the device interrupts; `period_elapsed` reads the DMA
 //! position, advances `hw_ptr`, zeroes what was just played (so an underrun plays
 //! silence, not the old buffer again), and stops the stream on an underrun (XRUN) or at
 //! the end of a drain.
@@ -257,9 +257,7 @@ impl Substream {
         rt.start_threshold = 1;
         rt.stop_threshold = cfg.buffer_frames() as u64;
         let bs = cfg.buffer_frames() as u64;
-        let mut boundary = bs;
-        while boundary * 2 <= i64::MAX as u64 - bs { boundary *= 2; }
-        rt.boundary = boundary;
+        rt.boundary = boundary(bs, i64::MAX as u64);
         Ok(cfg)
     }
 
@@ -269,6 +267,12 @@ impl Substream {
         if matches!(rt.state, STATE_RUNNING | STATE_DRAINING | STATE_PAUSED) { return Err(EBADFD); }
         rt.state = STATE_OPEN;
         Ok(())
+    }
+
+    /// How the calling program sees the pointers.
+    fn wrap(&self) -> Wrap {
+        let bs = self.rt.lock().buffer();
+        Wrap(if crate::compat::current_is_linux32() && bs != 0 { boundary(bs, i32::MAX as u64) } else { 0 })
     }
 
     /// SW_PARAMS: (avail_min, start_threshold, stop_threshold); returns the boundary.
@@ -509,6 +513,42 @@ impl Substream {
     }
 }
 
+/// ALSA's boundary for a buffer of `bs` frames: its largest multiple by a power of two
+/// that leaves room for a buffer below `max`.
+fn boundary(bs: u64, max: u64) -> u64 {
+    let mut b = bs;
+    while b * 2 <= max - bs { b *= 2; }
+    b
+}
+
+/// The pointers as a program sees them: modulo a boundary that fits its `long`, or (0)
+/// as they are.
+#[derive(Clone, Copy)]
+struct Wrap(u64);
+
+impl Wrap {
+    fn shown(self, ptr: u64) -> u64 { if self.0 == 0 { ptr } else { ptr % self.0 } }
+
+    /// The pointer a program means by `ptr`: the one nearest to `near`.
+    fn meant(self, ptr: u64, near: u64) -> u64 {
+        if self.0 == 0 || ptr >= self.0 { return ptr; }
+        let v = near - near % self.0 + ptr;
+        if v > near + self.0 / 2 && v >= self.0 { v - self.0 } else if v + self.0 / 2 < near { v + self.0 } else { v }
+    }
+}
+
+#[test_case]
+fn pointers_wrap_for_32_bit_programs() {
+    let b = boundary(4096, i32::MAX as u64);
+    assert_eq!(b, 1 << 30);
+    assert_eq!(boundary(3 * 1024, i32::MAX as u64), 3 << 29);
+    let w = Wrap(b);
+    for near in [0, 100, b - 1, b, b + 5000, 7 * b - 3, 7 * b + 3] {
+        for ptr in [near, near + 4096, near.saturating_sub(4096)] { assert_eq!(w.meant(w.shown(ptr), near), ptr); }
+    }
+    assert_eq!(Wrap(0).meant(5 * b, 0), 5 * b);
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Status {
     pub state: i32,
@@ -739,16 +779,21 @@ impl PcmFile {
             IOCTL_HW_FREE => { s.hw_free()?; Ok(0) }
             IOCTL_SW_PARAMS => {
                 let mut p: SwParams = read_user(arg)?;
-                p.boundary = s.sw_params(p.avail_min, p.start_threshold, p.stop_threshold)?;
+                let w = s.wrap();
+                // A threshold at the program's boundary means "never".
+                let stop = if w.0 != 0 && p.stop_threshold >= w.0 { u64::MAX } else { p.stop_threshold };
+                p.boundary = s.sw_params(p.avail_min, p.start_threshold, stop)?;
+                if w.0 != 0 { p.boundary = w.0; }
                 write_user(arg, p)?;
                 Ok(0)
             }
             IOCTL_STATUS | IOCTL_STATUS_EXT => {
                 let st = s.status(true);
+                let w = s.wrap();
                 let now = crate::time::monotonic_ns();
                 let mut out = PcmStatus {
                     state: st.state, _pad: 0, trigger_tstamp: ts(st.trigger_ns), tstamp: ts(now),
-                    appl_ptr: st.appl_ptr, hw_ptr: st.hw_ptr, delay: st.delay, avail: st.avail, avail_max: st.avail_max,
+                    appl_ptr: w.shown(st.appl_ptr), hw_ptr: w.shown(st.hw_ptr), delay: st.delay, avail: st.avail, avail_max: st.avail_max,
                     overrange: 0, suspended_state: 0, audio_tstamp_data: 0, audio_tstamp: Timespec::default(),
                     driver_tstamp: ts(now), audio_tstamp_accuracy: 0, reserved: [0; 20],
                 };
@@ -762,13 +807,15 @@ impl PcmFile {
                 let mut p: SyncPtr = read_user(arg)?;
                 if p.flags & SYNC_PTR_HWSYNC != 0 { let _ = s.delay(); }
                 let appl = (p.flags & SYNC_PTR_APPL == 0).then_some(p.appl_ptr);
+                let w = s.wrap();
+                let appl = appl.map(|a| w.meant(a, s.status(false).appl_ptr));
                 let am = (p.flags & SYNC_PTR_AVAIL_MIN == 0).then_some(p.avail_min);
                 let st = s.sync_ptr(appl, am);
                 p.state = st.state;
-                p.hw_ptr = st.hw_ptr;
+                p.hw_ptr = w.shown(st.hw_ptr);
                 p.tstamp = ts(crate::time::monotonic_ns());
                 p.suspended_state = 0;
-                p.appl_ptr = st.appl_ptr;
+                p.appl_ptr = w.shown(st.appl_ptr);
                 p.avail_min = st.avail_min;
                 write_user(arg, p)?;
                 Ok(0)

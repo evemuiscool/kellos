@@ -36,7 +36,7 @@ struct kcov_slot {
 
 struct kcov_slot kcov_slots[64];
 
-#define CPU_SELECTOR 0x38	/* gdt::CPU_SELECTOR; src/kcov.rs checks it */
+#define CPU_SELECTOR 0x78	/* gdt::CPU_SELECTOR; src/kcov.rs checks it */
 
 /* percpu::cpu_id(): 0 until this CPU has its own GDT. */
 HOOK_INLINE struct kcov_slot *this_slot(void)

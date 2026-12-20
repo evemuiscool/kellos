@@ -1,0 +1,292 @@
+# The 32-bit Kellos system call table (ABI version 1): the native calls of a 32-bit
+# program carrying the Kellos ABI note (src/compat/kellos32.rs, docs/abi32.md). It is
+# Kellos's own interface, not Linux's i386 one: numbers are the 64-bit Kellos numbers
+# (src/abi/kellos.tbl), times, file offsets and sizes are 64-bit everywhere, and calls
+# superseded before Kellos existed are not here at all.
+#
+#   <kellos number>  <name>  <handler>  [args]
+#
+# <handler> is the kernel handler's number, as in kellos.tbl, or `compat` when
+# src/compat/kellos32.rs does the call (structures holding pointers, and calls that
+# change the registers). Numbers not listed are ENOSYS.
+# [args] says how each argument becomes a 64-bit one, `u` for those left out:
+#   u  zero-extended (pointers, unsigned, and ints the handler truncates itself)
+#   i  sign-extended (a signed int the handler reads at full width)
+#   l  two registers, low half first: one 64-bit value (never padded or aligned)
+#   p  a page number: times 4096 (mmap's offset, so that it fits one register)
+0    read                         0
+1    write                        1
+2    open                         2
+3    close                        3
+4    stat                         4
+5    fstat                        5
+6    lstat                        6
+7    poll                         7
+8    lseek                        compat
+9    mmap                         9       uuuuip
+10   mprotect                     10
+11   munmap                       11
+12   brk                          12
+13   rt_sigaction                 compat
+14   rt_sigprocmask               14
+15   rt_sigreturn                 compat
+16   ioctl                        16
+17   pread64                      17      uuul
+18   pwrite64                     18      uuul
+19   readv                        compat
+20   writev                       compat
+21   access                       21
+22   pipe                         22
+23   select                       23
+24   sched_yield                  24
+25   mremap                       25
+26   msync                        26
+27   mincore                      27
+28   madvise                      28
+32   dup                          32
+33   dup2                         33
+34   pause                        34
+35   nanosleep                    35
+36   getitimer                    36
+37   alarm                        37
+38   setitimer                    38
+39   getpid                       39
+40   sendfile                     40
+41   socket                       41
+42   connect                      42
+43   accept                       43
+44   sendto                       44
+45   recvfrom                     45
+46   sendmsg                      compat
+47   recvmsg                      compat
+48   shutdown                     48
+49   bind                         49
+50   listen                       50
+51   getsockname                  51
+52   getpeername                  52
+53   socketpair                   53
+54   setsockopt                   54
+55   getsockopt                   55
+56   clone                        compat
+57   fork                         compat
+58   vfork                        compat
+59   execve                       compat
+60   exit                         60
+61   wait4                        61      iuuu
+62   kill                         62      iu
+63   uname                        63
+72   fcntl                        72
+73   flock                        73
+74   fsync                        74
+75   fdatasync                    75
+76   truncate                     76      ul
+77   ftruncate                    77      ul
+79   getcwd                       79
+80   chdir                        80
+81   fchdir                       81
+82   rename                       82
+83   mkdir                        83
+84   rmdir                        84
+85   creat                        85
+86   link                         86
+87   unlink                       87
+88   symlink                      88
+89   readlink                     89      uui
+90   chmod                        90
+91   fchmod                       91
+92   chown                        92
+93   fchown                       93
+94   lchown                       94
+95   umask                        95
+96   gettimeofday                 96
+97   getrlimit                    97
+98   getrusage                    98
+99   sysinfo                      99
+100  times                        100
+102  getuid                       102
+103  syslog                       103     iui
+104  getgid                       104
+105  setuid                       105
+106  setgid                       106
+107  geteuid                      107
+108  getegid                      108
+109  setpgid                      109
+110  getppid                      110
+111  getpgrp                      111
+112  setsid                       112
+113  setreuid                     113
+114  setregid                     114
+115  getgroups                    115
+116  setgroups                    116
+117  setresuid                    117
+118  getresuid                    118
+119  setresgid                    119
+120  getresgid                    120
+121  getpgid                      121
+122  setfsuid                     122
+123  setfsgid                     123
+124  getsid                       124
+125  capget                       125
+126  capset                       126
+127  rt_sigpending                127
+130  rt_sigsuspend                130
+131  sigaltstack                  compat
+132  utime                        132
+133  mknod                        133
+135  personality                  135
+137  statfs                       137
+138  fstatfs                      138
+140  getpriority                  140
+141  setpriority                  141
+142  sched_setparam               142     iu
+143  sched_getparam               143     iu
+144  sched_setscheduler           144     iuu
+145  sched_getscheduler           145     i
+146  sched_get_priority_max       146
+147  sched_get_priority_min       147
+148  sched_rr_get_interval        148
+149  mlock                        149
+150  munlock                      150
+151  mlockall                     151
+152  munlockall                   152
+153  vhangup                      153
+155  pivot_root                   155
+157  prctl                        compat
+158  arch_prctl                   compat
+159  adjtimex                     159
+160  setrlimit                    160
+161  chroot                       161
+162  sync                         162
+164  settimeofday                 164
+165  mount                        165
+166  umount2                      166
+167  swapon                       167
+168  swapoff                      168
+169  reboot                       169
+170  sethostname                  170
+171  setdomainname                171
+186  gettid                       186
+187  readahead                    187     ulu
+188  setxattr                     188
+189  lsetxattr                    189
+190  fsetxattr                    190
+191  getxattr                     191
+192  lgetxattr                    192
+193  fgetxattr                    193
+194  listxattr                    194
+195  llistxattr                   195
+196  flistxattr                   196
+197  removexattr                  197
+198  lremovexattr                 198
+199  fremovexattr                 199
+200  tkill                        200     iu
+202  futex                        202
+203  sched_setaffinity            203
+204  sched_getaffinity            204
+213  epoll_create                 213
+217  getdents64                   217
+218  set_tid_address              218
+219  restart_syscall              219
+221  fadvise64                    221     ullu
+223  timer_settime                223
+224  timer_gettime                224
+225  timer_getoverrun             225
+226  timer_delete                 226
+227  clock_settime                227
+228  clock_gettime                228
+229  clock_getres                 229
+230  clock_nanosleep              230
+231  exit_group                   231
+232  epoll_wait                   232
+233  epoll_ctl                    233
+234  tgkill                       234     iiu
+235  utimes                       235
+251  ioprio_set                   251
+252  ioprio_get                   252
+253  inotify_init                 253
+254  inotify_add_watch            254
+255  inotify_rm_watch             255
+257  openat                       257
+258  mkdirat                      258
+259  mknodat                      259
+260  fchownat                     260
+261  futimesat                    261
+262  newfstatat                   262
+263  unlinkat                     263
+264  renameat                     264
+265  linkat                       265
+266  symlinkat                    266
+267  readlinkat                   267     uuui
+268  fchmodat                     268
+269  faccessat                    269
+270  pselect6                     270
+271  ppoll                        271
+272  unshare                      272
+273  set_robust_list              compat
+274  get_robust_list              compat
+275  splice                       275
+276  tee                          276
+277  sync_file_range              277     ullu
+280  utimensat                    280
+281  epoll_pwait                  281
+282  signalfd                     282
+283  timerfd_create               283
+284  eventfd                      284
+285  fallocate                    285     uull
+286  timerfd_settime              286
+287  timerfd_gettime              287
+288  accept4                      288
+289  signalfd4                    289
+290  eventfd2                     290
+291  epoll_create1                291
+292  dup3                         292
+293  pipe2                        293
+294  inotify_init1                294
+295  preadv                       compat
+296  pwritev                      compat
+299  recvmmsg                     compat
+302  prlimit64                    302
+303  name_to_handle_at            303
+304  open_by_handle_at            304
+305  clock_adjtime                305
+306  syncfs                       306
+307  sendmmsg                     compat
+308  setns                        308
+309  getcpu                       309
+314  sched_setattr                314
+315  sched_getattr                315
+316  renameat2                    316
+317  seccomp                      compat
+318  getrandom                    318
+319  memfd_create                 319
+324  membarrier                   324
+325  mlock2                       325
+326  copy_file_range              326
+329  pkey_mprotect                329
+330  pkey_alloc                   330
+331  pkey_free                    331
+332  statx                        332
+334  rseq                         334
+424  pidfd_send_signal            424
+428  open_tree                    428
+429  move_mount                   429
+430  fsopen                       430
+431  fsconfig                     431
+432  fsmount                      432
+433  fspick                       433
+434  pidfd_open                   434
+435  clone3                       compat
+436  close_range                  436
+437  openat2                      437
+438  pidfd_getfd                  438
+439  faccessat2                   439
+441  epoll_pwait2                 441
+442  mount_setattr                442
+444  landlock_create_ruleset      444
+445  landlock_add_rule            445
+446  landlock_restrict_self       446
+447  memfd_secret                 447
+448  process_mrelease             448
+451  cachestat                    451
+452  fchmodat2                    452
+1024 kellos_abi_info              1024

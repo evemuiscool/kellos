@@ -47,16 +47,24 @@ fn read(path: &str) -> String {
 }
 
 /// Run sndtest with `args`: its output; fails the test unless it exits 0.
-fn sndtest(args: &[&str]) -> String {
-    let mut argv = alloc::vec!["sndtest"];
+fn sndtest(args: &[&str]) -> String { run("sndtest", args) }
+
+/// The 32-bit build of it (src/compat/ioctl.rs), if the host's gcc could make one.
+fn sndtest32(args: &[&str]) {
+    if programs::PROGRAMS.iter().any(|(n, _)| *n == "sndtest32") { run("sndtest32", args); }
+    else { serial_println!("(skipped: no sndtest32)"); }
+}
+
+fn run(prog: &str, args: &[&str]) -> String {
+    let mut argv = alloc::vec![prog];
     argv.extend_from_slice(args);
     x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
-    let pid = process::spawn_foreground("/usr/bin/sndtest", &argv).expect("spawn sndtest");
+    let pid = process::spawn_foreground(&alloc::format!("/usr/bin/{}", prog), &argv).expect("spawn sndtest");
     let st = process::wait_blocking(pid);
     let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
     let out = String::from_utf8(out).unwrap();
-    serial_println!("sndtest {:?}: status {:#x}\n{}", args, st, out.trim_end());
-    assert_eq!(st, 0, "sndtest {:?} failed:\n{}", args, out);
+    serial_println!("{} {:?}: status {:#x}\n{}", prog, args, st, out.trim_end());
+    assert_eq!(st, 0, "{} {:?} failed:\n{}", prog, args, out);
     assert!(!out.contains("FAIL"), "{}", out);
     out
 }
@@ -97,3 +105,14 @@ fn oss_dsp() { sndtest(&["oss", "2500", "700"]); }
 
 #[test_case]
 fn underrun() { sndtest(&["xrun"]); }
+
+#[test_case]
+fn programs_of_32_bits() {
+    sndtest32(&["info"]);
+    sndtest32(&["mixer"]);
+    sndtest32(&["busy"]);
+    sndtest32(&["alsa", "1000", "400"]);
+    sndtest32(&["alsa", "1500", "400", "mmap"]);
+    sndtest32(&["oss", "2500", "400"]);
+    sndtest32(&["xrun"]);
+}

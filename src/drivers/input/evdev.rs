@@ -106,6 +106,9 @@ fn encode(e: &Event, clock: u32, out: &mut [u8]) {
     out[20..24].copy_from_slice(&e.value.to_le_bytes());
 }
 
+/// The event size the caller uses: 32-bit Linux programs have 32-bit times in them.
+fn event_size() -> usize { if crate::compat::current_is_linux32() { 16 } else { EVENT_SIZE } }
+
 impl EvdevFile {
     /// (events waiting, device gone or file revoked).
     fn status(&self) -> (bool, bool) {
@@ -161,9 +164,10 @@ const EV_VERSION: i32 = 0x010001;
 
 impl FileOps for EvdevFile {
     fn read(&self, f: &File, out: &mut [u8], _pos: &mut u64) -> Result<usize> {
-        if out.len() < EVENT_SIZE { return Err(EINVAL); }
+        let size = event_size();
+        if out.len() < size { return Err(EINVAL); }
         const BATCH: usize = 64;
-        let want = (out.len() / EVENT_SIZE).min(BATCH);
+        let want = (out.len() / size).min(BATCH);
         loop {
             let mut got = [Event::default(); BATCH];
             let mut n = 0;
@@ -182,8 +186,13 @@ impl FileOps for EvdevFile {
             }
             if n > 0 {
                 // User memory is written with no lock held (it may fault).
-                for (i, e) in got[..n].iter().enumerate() { encode(e, clock, &mut out[i * EVENT_SIZE..(i + 1) * EVENT_SIZE]); }
-                return Ok(n * EVENT_SIZE);
+                for (e, o) in got[..n].iter().zip(out.chunks_exact_mut(size)) {
+                    let mut b = [0u8; EVENT_SIZE];
+                    encode(e, clock, &mut b);
+                    if size != EVENT_SIZE { b.copy_within(8..12, 4); b.copy_within(16..24, 8); }
+                    o.copy_from_slice(&b[..size]);
+                }
+                return Ok(n * size);
             }
             if f.nonblock() { return Err(EAGAIN); }
             let ready = || { let (r, gone) = self.status(); r || gone };
@@ -194,18 +203,20 @@ impl FileOps for EvdevFile {
     }
 
     fn write(&self, _f: &File, data: &[u8], _pos: &mut u64) -> Result<usize> {
-        if data.len() < EVENT_SIZE { return Err(EINVAL); }
+        let size = event_size();
+        if data.len() < size { return Err(EINVAL); }
         let h = {
             let st = STATE.lock();
             let minor = st.devs.iter().position(|d| d.as_ref().is_some_and(|d| d.uid == self.dev_uid)).ok_or(ENODEV)?;
             super::Handle { uid: self.dev_uid, minor: minor as u32 }
         };
         let mut frame: Vec<(u16, u16, i32)> = Vec::new();
-        let n = data.len() / EVENT_SIZE;
-        for r in data[..n * EVENT_SIZE].chunks(EVENT_SIZE) {
-            let ty = u16::from_le_bytes([r[16], r[17]]);
-            let code = u16::from_le_bytes([r[18], r[19]]);
-            let value = i32::from_le_bytes([r[20], r[21], r[22], r[23]]);
+        let n = data.len() / size;
+        for r in data[..n * size].chunks(size) {
+            let r = &r[size - 8..]; // past the time
+            let ty = u16::from_le_bytes([r[0], r[1]]);
+            let code = u16::from_le_bytes([r[2], r[3]]);
+            let value = i32::from_le_bytes([r[4], r[5], r[6], r[7]]);
             if ty == EV_SYN && code == SYN_REPORT {
                 h.report(&frame);
                 frame.clear();
@@ -214,7 +225,7 @@ impl FileOps for EvdevFile {
             }
         }
         if !frame.is_empty() { h.report(&frame); }
-        Ok(n * EVENT_SIZE)
+        Ok(n * size)
     }
 
     fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> {

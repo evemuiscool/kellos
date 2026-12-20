@@ -16,6 +16,7 @@ pub mod allocator;
 pub mod block;
 pub mod boot;
 pub mod bpf;
+pub mod compat;
 pub mod cred;
 pub mod dma;
 pub mod drivers;

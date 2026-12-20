@@ -123,7 +123,7 @@ new file mode 100644
 index 0000000..b0d0099
 --- /dev/null
 +++ b/include/kellos/abi.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +/* Kellos libc: the Kellos ABI, as programs see it (see docs/abi.md in the Kellos tree).
 + *
 + * kellos_abi_info() asks the kernel about the Kellos ABI the program runs and what the
@@ -155,6 +155,7 @@ index 0000000..b0d0099
 +#define KELLOS_FEATURE_IOMMU       (1ULL << 3) /* DMA goes through an IOMMU */
 +#define KELLOS_FEATURE_SOUND       (1ULL << 4) /* a sound card */
 +#define KELLOS_FEATURE_SWAP        (1ULL << 5) /* swap space is active */
++#define KELLOS_FEATURE_COMPAT32    (1ULL << 6) /* runs 32-bit programs */
 +
 +/* The kernel fills min(len, sizeof) bytes and returns that count; `size` is the size
 + * of the kernel's structure (fields are only ever added at the end). */

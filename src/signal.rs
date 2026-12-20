@@ -32,7 +32,7 @@ pub const SIG_IGN: u64 = 1;
 const SA_RESTART: u64 = 0x1000_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
-const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_RESTORER: u64 = 0x0400_0000;
 
 pub fn bit(sig: u8) -> u64 { 1u64 << (sig - 1) }
 /// SIGKILL and SIGSTOP can't be caught, blocked or ignored.
@@ -324,7 +324,7 @@ struct SigFrame {
     info: [u64; 16],
 }
 
-const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
+pub const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
 
 /// Called on the way out of every system call: run the handler for one pending signal
 /// by rewriting the return frame. `ret` is the syscall's result; returns the value to
@@ -363,7 +363,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
 /// the call in its siginfo and the registers as they were at the `syscall` instruction
 /// (rax = the number). What it leaves in the saved rax becomes the call's result. Like
 /// Linux's force_sig, a blocked or unhandled SIGSYS kills.
-pub fn deliver_sigsys(f: &mut SyscallFrame, errno: u16, nr: u32) -> u64 {
+pub fn deliver_sigsys(f: &mut SyscallFrame, t: crate::seccomp::Trap) -> u64 {
     let a = process::with_current(|p| {
         let blocked = p.sig.blocked & bit(SIGSYS) != 0;
         let mut g = p.sig.group.lock();
@@ -373,21 +373,35 @@ pub fn deliver_sigsys(f: &mut SyscallFrame, errno: u16, nr: u32) -> u64 {
         Some(a)
     });
     let Some(a) = a else {
-        crate::serial_println!("[seccomp] pid {} killed: syscall {} trapped, SIGSYS not handled", process::current_pid(), nr);
+        crate::serial_println!("[seccomp] pid {} killed: syscall {} trapped, SIGSYS not handled", process::current_pid(), t.nr);
         process::exit_current(process::signaled(SIGSYS))
     };
     const SYS_SECCOMP: u64 = 1;
     let mut info = [0u64; 16];
-    info[0] = SIGSYS as u64 | (errno as u64) << 32; // si_signo, si_errno
+    info[0] = SIGSYS as u64 | (t.data as u64) << 32; // si_signo, si_errno
     info[1] = SYS_SECCOMP; // si_code
     info[2] = f.rcx; // si_call_addr
-    info[3] = nr as u64 | (crate::seccomp::AUDIT_ARCH_X86_64 as u64) << 32; // si_syscall, si_arch
+    info[3] = t.nr as u64 | (t.arch as u64) << 32; // si_syscall, si_arch
     push_frame(f, SIGSYS, a, f.rax, f.rcx, info)
+}
+
+/// Block what `a` says while its handler for `sig` runs; returns the mask to restore after.
+pub fn block_for_handler(sig: u8, a: &SigAction) -> u64 {
+    process::with_current(|p| {
+        let old = p.sig.saved_mask.take().unwrap_or(p.sig.blocked);
+        p.sig.blocked |= a.mask & !UNBLOCKABLE;
+        if a.flags & SA_NODEFER == 0 { p.sig.blocked |= bit(sig); }
+        old
+    })
 }
 
 /// Make the return to user mode enter `a`'s handler for `sig`, on a frame from which
 /// rt_sigreturn resumes at `rip` with `ret` in rax. Returns the handler's rax.
 fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, info: [u64; 16]) -> u64 {
+    if crate::compat::current_is_32bit() { return crate::compat::signal::push_frame(f, sig, a, ret, rip, info); }
+    if f.cs != 0 && !(process::USER_START..process::USER_END).contains(&a.handler) { // iretq needs a sane rip
+        process::exit_current(process::signaled(SIGSEGV));
+    }
     if a.flags & SA_RESTORER == 0 || a.restorer == 0 {
         crate::serial_println!("[proc] pid {}: handler for signal {} has no restorer", process::current_pid(), sig);
         process::exit_current(process::signaled(SIGSEGV));
@@ -413,12 +427,7 @@ fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, i
     };
     if syscall::copy_to_user(fx_addr, &fx.0).is_err() { no_room(); }
 
-    let old_mask = process::with_current(|p| {
-        let old = p.sig.saved_mask.take().unwrap_or(p.sig.blocked);
-        p.sig.blocked |= a.mask & !UNBLOCKABLE;
-        if a.flags & SA_NODEFER == 0 { p.sig.blocked |= bit(sig); }
-        old
-    });
+    let old_mask = block_for_handler(sig, &a);
     let fr = SigFrame {
         pretcode: a.restorer,
         uc_flags: 0, uc_link: 0, ss_sp: 0, ss_flags: 2 /* SS_DISABLE */, ss_size: 0,
@@ -475,11 +484,19 @@ pub fn sigreturn(f: &mut SyscallFrame) -> Result<u64, i64> {
 // ---------------- system calls ----------------
 
 pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, size: u64) -> Result<u64, i64> {
-    if sig == 0 || sig > 64 || size != 8 { return Err(EINVAL); }
-    let sig = sig as u8;
-    if act != 0 && (sig == SIGKILL || sig == SIGSTOP) { return Err(EINVAL); }
+    if size != 8 { return Err(EINVAL); }
     let new: Option<SigAction> = if act != 0 { Some(syscall::read_user(act)?) } else { None };
-    let old = process::with_current(|p| {
+    let old = set_action(sig, new)?;
+    if oldact != 0 { syscall::write_user(oldact, old)?; }
+    Ok(0)
+}
+
+/// Look up, and with `new` change, what `sig` does.
+pub fn set_action(sig: u64, new: Option<SigAction>) -> Result<SigAction, i64> {
+    if sig == 0 || sig > 64 { return Err(EINVAL); }
+    let sig = sig as u8;
+    if new.is_some() && (sig == SIGKILL || sig == SIGSTOP) { return Err(EINVAL); }
+    Ok(process::with_current(|p| {
         let grp = p.sig.group.clone();
         let mut g = grp.lock();
         let slot = &mut g.actions[sig as usize - 1];
@@ -494,9 +511,7 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, size: u64) -> Result<u6
             }
         }
         old
-    });
-    if oldact != 0 { syscall::write_user(oldact, old)?; }
-    Ok(0)
+    }))
 }
 
 pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, size: u64) -> Result<u64, i64> {

@@ -337,7 +337,14 @@ pub struct SyscallFrame {
     pub rax: u64, pub rdi: u64, pub rsi: u64, pub rdx: u64, pub r10: u64, pub r8: u64, pub r9: u64,
     pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64, pub rbx: u64, pub rbp: u64,
     pub r11: u64, pub rcx: u64, pub user_rsp: u64,
+    /// The code segment to return to with `iretq`, for calls made with `int 0x80` and for
+    /// starting 32-bit programs (src/compat). 0: the call came by `syscall` and leaves by
+    /// `sysretq`, so `rcx` and `r11`, here always rip and rflags, are lost to the user.
+    pub cs: u64,
+    /// The user's rcx, for the `iretq` way out.
+    pub ecx: u64,
 }
+const _: () = assert!(core::mem::size_of::<SyscallFrame>() == 18 * 8); // keeps the stack 16-byte aligned
 
 /// Set the stack the syscall entry switches to on this CPU (on every context switch).
 pub fn set_kernel_stack(top: u64) { crate::sync::percpu::this_cpu().kstack_top.store(top, Ordering::Relaxed) }
@@ -356,7 +363,11 @@ pub fn init() {
     Star::write(s.user_code, s.user_data, s.kernel_code, s.kernel_data).expect("STAR layout");
     LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
     // Interrupts stay off in the kernel until a syscall blocks (see process::schedule).
-    SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG);
+    // NT too: an `iretq` on the way out (execve of a 32-bit program) would fault on it.
+    SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG | RFlags::NESTED_TASK);
+    // Where AMD CPUs take `syscall` from 32-bit code. SYSENTER stays off (its CS MSR is 0).
+    const IA32_CSTAR: u32 = 0xc000_0083;
+    unsafe { x86_64::registers::model_specific::Msr::new(IA32_CSTAR).write(crate::compat::cstar_entry as *const () as u64) };
     let slot = crate::sync::percpu::slot_addr(crate::sync::percpu::cpu_id());
     x86_64::registers::model_specific::KernelGsBase::write(VirtAddr::new(slot));
 }
@@ -372,6 +383,7 @@ unsafe extern "C" fn syscall_entry() {
         "swapgs",
         "mov gs:[8], rsp",
         "mov rsp, gs:[0]",
+        "push 0", "push 0",
         "push qword ptr gs:[8]",
         "swapgs",
         "push rcx", "push r11",
@@ -379,13 +391,38 @@ unsafe extern "C" fn syscall_entry() {
         "push r9", "push r8", "push r10", "push rdx", "push rsi", "push rdi", "push rax",
         "mov rdi, rsp",
         "call {dispatch}",
-        "add rsp, 8",
+        "jmp {exit}",
+        dispatch = sym dispatch,
+        exit = sym return_to_user,
+    );
+}
+
+/// The way out of every system call and into every new program: rsp points at the
+/// `SyscallFrame`, rax is the user's rax, interrupts are off.
+#[unsafe(naked)]
+pub unsafe extern "C" fn return_to_user() -> ! {
+    core::arch::naked_asm!(
+        "cmp qword ptr [rsp + {cs}], 0",
+        "lea rsp, [rsp + 8]",
         "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
-        "pop r11", "pop rcx",
+        "pop r11",
+        "jne 2f",
+        "pop rcx",
         "pop rsp",
         "sysretq",
-        dispatch = sym dispatch,
+        // [rsp] = rip, user_rsp, cs, ecx: make it rip, cs, rflags, rsp, ss for iretq.
+        "2:",
+        "push qword ptr [rsp]",
+        "mov rcx, [rsp + 24]", "mov [rsp + 8], rcx",
+        "mov rcx, [rsp + 16]", "mov [rsp + 24], rcx",
+        "mov [rsp + 16], r11",
+        "mov rcx, [rsp + 32]",
+        "mov qword ptr [rsp + 32], {ss}",
+        "xor r11d, r11d",
+        "iretq",
+        cs = const core::mem::offset_of!(SyscallFrame, cs),
+        ss = const gdt::USER_DS as u64,
     );
 }
 
@@ -505,7 +542,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
             crate::abi::Abi::Kellos => kellos_syscall(f, nr_in),
         },
         Verdict::Errno(e) => Err(e),
-        Verdict::Trap { data, nr } => { sigsys = Some((data, nr)); Err(ENOSYS) }
+        Verdict::Trap(t) => { sigsys = Some(t); Err(ENOSYS) }
     };
     let ret = match r {
         Ok(v) => v,
@@ -523,7 +560,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> u64 {
     // A safe point (no locks held): bottom halves raised during the call run now.
     if crate::sync::percpu::softirq_pending_fast() { crate::softirq::run_pending(false); }
     match sigsys {
-        Some((data, nr)) => signal::deliver_sigsys(f, data, nr),
+        Some(t) => signal::deliver_sigsys(f, t),
         None => signal::deliver(f, ret),
     }
 }
@@ -540,7 +577,7 @@ fn kellos_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
 
 /// Kellos-only calls (handlers 1024.., src/abi/kellos.tbl). Only the Kellos table
 /// leads here.
-fn kellos_only_syscall(f: &mut SyscallFrame, h: u64) -> SysResult {
+pub fn kellos_only_syscall(f: &SyscallFrame, h: u64) -> SysResult {
     use crate::abi::kellos::SYS_KELLOS_ABI_INFO;
     match h {
         SYS_KELLOS_ABI_INFO => crate::abi::info::sys_kellos_abi_info(f.rdi, f.rsi),
@@ -549,7 +586,7 @@ fn kellos_only_syscall(f: &mut SyscallFrame, h: u64) -> SysResult {
 }
 
 /// The Linux x86_64 syscall table: syscall `n` with the arguments in `f`.
-fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
+pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
     let (a0, a1, a2, a3, a4, a5) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
     if let Some(r) = crate::vfs::syscalls::dispatch(n, [a0, a1, a2, a3, a4, a5]) { return r; }
     if let Some(r) = crate::vfs::epoll::dispatch(n, [a0, a1, a2, a3, a4, a5]) { return r; }
@@ -731,7 +768,7 @@ fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         // clone(flags, stack, parent_tid, child_tid, tls) (x86_64 argument order)
         nr::CLONE => {
             if a0 & 0xff > 64 { return_err(EINVAL) } else {
-                let args = process::CloneArgs { flags: a0 & !0xff, exit_signal: a0 as u8, stack: a1, parent_tid: a2, child_tid: a3, tls: a4 };
+                let args = process::CloneArgs { flags: a0 & !0xff, exit_signal: a0 as u8, stack: a1, parent_tid: a2, child_tid: a3, tls: a4, tls_desc: None };
                 process::clone(f, &args)
             }
         }
@@ -961,7 +998,9 @@ fn sys_tgkill(tgid: Option<u64>, tid: u64, sig: u64) -> SysResult {
 
 /// clone3(args, size): struct clone_args { flags, pidfd, child_tid, parent_tid,
 /// exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup }.
-fn sys_clone3(f: &SyscallFrame, args: u64, size: u64) -> SysResult {
+fn sys_clone3(f: &SyscallFrame, args: u64, size: u64) -> SysResult { process::clone(f, &read_clone3(args, size)?) }
+
+pub fn read_clone3(args: u64, size: u64) -> Result<process::CloneArgs, i64> {
     if size < 64 || size > 4096 { return Err(EINVAL); }
     let a: [u64; 8] = read_user(args)?;
     if size > 64 {
@@ -971,11 +1010,10 @@ fn sys_clone3(f: &SyscallFrame, args: u64, size: u64) -> SysResult {
     }
     let [flags, _pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls] = a;
     if exit_signal > 64 || flags & 0xff != 0 || (stack == 0) != (stack_size == 0) { return Err(EINVAL); }
-    let args = process::CloneArgs {
-        flags, exit_signal: exit_signal as u8, stack: if stack != 0 { stack + stack_size } else { 0 },
-        parent_tid, child_tid, tls,
-    };
-    process::clone(f, &args)
+    Ok(process::CloneArgs {
+        flags, exit_signal: exit_signal as u8, stack: if stack != 0 { stack.checked_add(stack_size).ok_or(EINVAL)? } else { 0 },
+        parent_tid, child_tid, tls, tls_desc: None,
+    })
 }
 
 /// get_robust_list(tid, head_ptr, len_ptr).
@@ -1056,6 +1094,7 @@ fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
     match code {
         ARCH_SET_FS => {
             if !(USER_START..USER_END).contains(&addr) { return Err(EFAULT); }
+            crate::compat::seg::clear_selector(crate::compat::seg::Which::Fs);
             FsBase::write(VirtAddr::new(addr));
             Ok(0)
         }
@@ -1064,6 +1103,7 @@ fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
         // WebAssembly code addresses its memory through it.
         ARCH_SET_GS => {
             if !(USER_START..USER_END).contains(&addr) && addr != 0 { return Err(EFAULT); }
+            crate::compat::seg::clear_selector(crate::compat::seg::Which::Gs);
             GsBase::write(VirtAddr::new(addr));
             Ok(0)
         }

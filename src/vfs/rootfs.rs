@@ -146,6 +146,9 @@ alias ls='ls --color=auto' ll='ls -la' la='ls -A' l='ls -CF' py=python3
     tmpfs::add_symlink(&r, "lib64", "/disk/lib64");
     let lib = tmpfs::add_dir(&r, "lib", 0o755);
     tmpfs::add_symlink(&lib, "x86_64-linux-gnu", "/disk/lib/x86_64-linux-gnu");
+    // The same for 32-bit programs (tools/install-glibc32.sh).
+    tmpfs::add_symlink(&lib, "ld-linux.so.2", "/disk/lib/ld-linux.so.2");
+    tmpfs::add_symlink(&lib, "i386-linux-gnu", "/disk/lib/i386-linux-gnu");
     // A fuzzing kernel has Linux's path to kcov (and syzkaller's sandbox binds /sys).
     #[cfg(kellos_kcov)]
     {

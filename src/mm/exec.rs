@@ -15,6 +15,20 @@ use crate::vfs::File;
 /// (never the interpreter's: see `crate::abi`).
 pub struct Loaded { pub mm: MmRef, pub entry: u64, pub rsp: u64, pub abi: crate::abi::Abi }
 
+impl Loaded {
+    pub fn is32(&self) -> bool { self.mm.layout.compat }
+
+    /// The registers the program starts with.
+    pub fn frame(&self) -> crate::syscall::SyscallFrame {
+        crate::syscall::SyscallFrame {
+            rcx: self.entry, user_rsp: self.rsp,
+            r11: 0x202, // RFLAGS: interrupts enabled
+            cs: if self.is32() { crate::gdt::USER_CS32 as u64 } else { 0 },
+            ..Default::default()
+        }
+    }
+}
+
 /// Why exec failed: the errno execve returns, and a message for the kernel log.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecError { pub errno: i64, pub msg: &'static str }
@@ -40,8 +54,10 @@ struct Image { elf: elf::Elf, bias: u64, end: u64 }
 /// its interpreter (the dynamic linker), loaded in the mmap area, which then loads the
 /// program's shared libraries itself.
 pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Result<Loaded, ExecError> {
-    let mm = Mm::new().map_err(|_| "out of memory")?;
     let e = read_headers(file)?;
+    let is32 = e.is32;
+    let mm = Mm::new(if is32 { &LAYOUT_32 } else { &LAYOUT_64 }).map_err(|_| "out of memory")?;
+    let layout = mm.layout;
     let abi = crate::abi::brand(&e, |off, buf| read_full(file, buf, off))?;
     let interp_path = match e.interp() {
         Some(h) => {
@@ -54,18 +70,19 @@ pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Res
         }
         None => None,
     };
-    let base = if e.is_dyn() { ET_DYN_BASE } else { 0 };
+    let base = if e.is_dyn() { layout.dyn_base } else { 0 };
     let main = map_image(&mm, file, e, base)?;
     let interp = match &interp_path {
         Some(p) => {
             let (f, _) = crate::vfs::syscalls::open_executable(p)
                 .map_err(|errno| ExecError { errno: if errno == ENOENT { ENOENT } else { ELIBBAD }, msg: "cannot open the program interpreter" })?;
             let ie = read_headers(&f).map_err(|e| ExecError { errno: ELIBBAD, msg: e.msg })?;
+            if ie.is32 != is32 { return Err(ExecError { errno: ELIBBAD, msg: "the interpreter is for another word size" }); }
             if ie.interp().is_some() { return Err(ExecError { errno: ELIBBAD, msg: "the interpreter has an interpreter" }); }
             // Load it wherever there's room in the mmap area, like an mmap(NULL, ...).
             let base = if ie.is_dyn() {
                 let (lo, hi) = ie.span().ok_or("interpreter has no segments")?;
-                let at = mm.vm.lock().find_free(hi - lo, MMAP_BASE, super::syscalls::MMAP_TOP).ok_or("out of address space")?;
+                let at = layout.find(&mm.vm.lock(), hi - lo).ok_or("out of address space")?;
                 at - lo
             } else { 0 };
             Some(map_image(&mm, &f, ie, base).map_err(|e| ExecError { errno: ELIBBAD, msg: e.msg })?)
@@ -77,7 +94,7 @@ pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Res
         let mut vm = mm.vm.lock();
         vm.brk_start = brk;
         vm.brk = brk;
-        let mut stack = Vma::new(STACK_TOP - STACK_INITIAL, STACK_TOP, VM_READ | VM_WRITE | VM_MAYALL | VM_GROWSDOWN | VM_STACK);
+        let mut stack = Vma::new(layout.stack_top - STACK_INITIAL, layout.stack_top, VM_READ | VM_WRITE | VM_MAYALL | VM_GROWSDOWN | VM_STACK);
         stack.flags &= !VM_EXEC;
         let dead = vm.remove_range(stack.start, stack.end);
         vm.insert(stack);
@@ -86,6 +103,7 @@ pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String]) -> Res
         drop(dead);
     }
     let entry = match &interp { Some(i) => i.elf.entry + i.bias, None => main.elf.entry + main.bias };
+    if is32 { crate::compat::signal::map_trampoline(&mm).map_err(|_| "out of memory")?; }
     let rsp = build_stack(&mm, &main, interp.as_ref(), path, argv, envp)?;
     Ok(Loaded { mm, entry, rsp, abi })
 }
@@ -107,13 +125,13 @@ fn read_headers(file: &FileRef) -> Result<elf::Elf, ExecError> {
 /// Map the PT_LOAD segments of `e` (the file open on `file`) at `bias` + their addresses.
 fn map_image(mm: &Mm, file: &FileRef, e: elf::Elf, bias: u64) -> Result<Image, ExecError> {
     let entry = e.entry.checked_add(bias).ok_or("entry point outside user space")?;
-    if !(USER_START..USER_END).contains(&entry) { return Err("entry point outside user space".into()); }
+    if !(USER_START..mm.layout.end).contains(&entry) { return Err("entry point outside user space".into()); }
     let mut top = 0u64;
     for h in e.loads() {
         if h.memsz == 0 { continue; }
         let start = h.vaddr.checked_add(bias).ok_or("segment overflows")?;
         let end = start.checked_add(h.memsz).ok_or("segment overflows")?;
-        if start < USER_START || end > STACK_TOP - STACK_GAP {
+        if start < USER_START || end > mm.layout.mmap_top {
             return Err("segment outside user space (link at 0x4040_0000 or build PIE)".into());
         }
         let mut h = *h;
@@ -191,12 +209,14 @@ fn map_segment(mm: &Mm, file: &FileRef, h: &elf::ProgramHeader) -> Result<(), &'
 }
 
 /// System V / Linux process entry stack:
+/// (in words of the program's size)
 ///   rsp -> argc, argv[], NULL, envp[], NULL, auxv pairs..., AT_NULL
 fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: &[String], envp: &[String]) -> Result<u64, ExecError> {
     if argv.len() + envp.len() > 512 { return Err("too many arguments".into()); }
     let total: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>() + path.len() + 1;
     if total as u64 > STACK_INITIAL / 2 { return Err(ExecError { errno: E2BIG, msg: "arguments too large" }); }
-    let mut sp = STACK_TOP;
+    let is32 = mm.layout.compat;
+    let mut sp = mm.layout.stack_top;
     let mut push = |bytes: &[u8]| -> Result<u64, &'static str> {
         sp -= bytes.len() as u64;
         poke(mm, sp, bytes).map_err(|_| "out of memory for the stack")?;
@@ -211,7 +231,7 @@ fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: 
     for a in argv { argv_ptrs.push(push_str(a, &mut push)?); }
     let mut envp_ptrs = Vec::new();
     for v in envp { envp_ptrs.push(push_str(v, &mut push)?); }
-    let platform = push_str("x86_64", &mut push)?;
+    let platform = push_str(if is32 { "i686" } else { "x86_64" }, &mut push)?;
     let mut rnd = [0u8; 16];
     for c in rnd.chunks_mut(8) { c.copy_from_slice(&crate::syscall::rand_u64().to_le_bytes()); }
     let random = push(&rnd)?;
@@ -242,10 +262,9 @@ fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: 
         15, platform,                   // AT_PLATFORM
         0, 0,                           // AT_NULL
     ]);
-    let mut sp = random & !0xF;
-    if words.len() % 2 == 1 { sp -= 8; }
-    sp -= words.len() as u64 * 8;
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = if is32 { words.iter().flat_map(|&w| (w as u32).to_le_bytes()).collect() }
+                         else { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let sp = (random & !0xF) - (bytes.len() as u64).next_multiple_of(16); // argc is 16-byte aligned
     poke(mm, sp, &bytes).map_err(|_| "out of memory for the stack")?;
     Ok(sp)
 }
