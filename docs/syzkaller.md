@@ -25,6 +25,20 @@ does nothing, and IFF_NAPI_FRAGS is refused, so syzkaller goes on without it.
 There are no network namespaces, so fuzzed programs see the VM's real interfaces. A kcov
 kernel refuses to take eth0 down (EPERM): it carries syzkaller's own connection.
 
+## WiFi emulation
+
+syzkaller's `WifiEmulation` needs what Linux's mac80211_hwsim gives it, and Kellos has
+its own version: generic netlink (`src/net/genetlink.rs`) with the `MAC80211_HWSIM`
+family (`src/net/wifi/hwsim.rs`: simulated radios that hear each other, frame injection)
+and part of `nl80211` (`src/net/wifi/nl80211.rs`), ad-hoc networks for our 802.11 stack
+(`src/net/wifi/ibss.rs`), and `/dev/rfkill` (`src/net/wifi/rfkill.rs`). Each executor
+process makes two radios (wlan0, wlan1, addresses 08:02:11:00:00:0N) and joins them to an
+ad-hoc network. With no network namespaces, the next process gets the same two radios
+back, reset, instead of new ones. A kcov kernel has an empty `/sys/class/mac80211_hwsim`,
+which is what syzkaller checks before it enables `syz_80211_inject_frame` and
+`syz_80211_join_ibss`. `tests/wifisim.rs` runs the executor's setup sequence
+(`user/c/wifisim.c`).
+
 ## Crashes
 
 syzkaller's `kellos` VM type recognises `KERNEL PANIC:`, symbolizes the `[bt]` lines and
