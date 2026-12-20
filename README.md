@@ -2,187 +2,26 @@
 
 unix-like OS coded in Rust with Linux-compatibility layer.
 
-**Website: [kellos.org](https://kellos.org)** · [Install](https://kellos.org/install.html) · [Open fuzzing bugs](https://kellos.org/fuzz/) · [Contributing](#contributing)
+**Website: [kellos.org](https://kellos.org)** · [Features](https://kellos.org/features.html) · [Install](https://kellos.org/install.html) · [Open fuzzing bugs](https://kellos.org/fuzz/) · [Contributing](#contributing)
+
+![The Kellos desktop with Firefox open on rust-lang.org](docs/img/desktop.webp)
 
 Native rust and GCC toolchain is used to build the kernel.
 
 Ordinary static x86_64 Linux programs (BusyBox, GNU bash, CPython) run unmodified. See
 [SYSCALLS.md](SYSCALLS.md) for the system call list and details.
 
-## Kernel
+## Features
 
-- UEFI boot, legacy BIOS fallback ✅
-- Boot splash (wordmark + progress bar; Esc shows the log) ✅
-- Higher-half kernel ✅
-- Paging, per-process address spaces ✅
-- Buddy frame allocator ✅
-- Growable kernel heap ✅
-- vmalloc / ioremap, PAT ✅
-- DMA API (coherent, streaming, scatter-gather) ✅
-- IOMMU: AMD-Vi DMA remapping ✅
-- IOMMU: Intel VT-d ❌
-- IOMMU: interrupt remapping ❌
-- Copy-on-write fork ✅
-- Demand paging ✅
-- Swap (partitions and files) ✅
-- Preemptive multitasking ✅
-- Ring 3 user mode ✅
-- SMP (multi-core) ✅
-- Local APIC + I/O APIC ✅
-- MSI / MSI-X ✅
-- Threads (musl and glibc pthreads) ✅
-- ELF executables: static, PIE, dynamic ✅
-- Shared libraries, `dlopen` ✅
-- glibc programs from Debian ✅
-- `#!` scripts ✅
-- C drivers in the kernel (Linux-style API, see [csrc/README.md](csrc/README.md)) ✅
-- Shutdown and restart (`poweroff`, `reboot`; ACPI S5, reset register) ✅
-- Suspend (S3) ❌
+- Its own kernel, desktop, C library and Rust target ✅
+- Linux programs unmodified: bash, Python, git, Firefox ✅
+- NVIDIA graphics, with Vulkan and CUDA ✅
+- ext2, ext3 and FAT, on NVMe, SATA and USB ✅
+- Wired Ethernet (Intel), Wi-Fi (Realtek RTL8192EE), IPv4 and IPv6 ✅
+- Builds its own kernel ✅
+- File permission checks ❌
 
-## System calls and processes
-
-- Linux x86_64 syscall ABI (see [SYSCALLS.md](SYSCALLS.md)) ✅
-- Kellos native ABI personality (ELF-branded binaries, see [docs/abi.md](docs/abi.md)) ✅
-- Kellos libc (musl-based, branded crt, /lib/ld-kellos-x86_64.so.1) ✅
-- Kellos-only syscalls (kellos_abi_info; ENOSYS for Linux programs) ✅
-- fork / vfork / execve / wait4 / exit ✅
-- POSIX signals with handlers ✅
-- Job control (Ctrl+Z, `fg`, `bg`) ✅
-- Process groups and foreground terminal ✅
-- Pseudo-terminals ✅
-- Pipes ✅
-- poll / select ✅
-- epoll (level, edge, one-shot, nested) ✅
-- eventfd, memfd (with seals) ✅
-- timerfd, signalfd ✅
-- inotify (accepted, never reports events) ✅
-- futexes (PI and robust too) ✅
-- Anonymous mmap, private and shared ✅
-- File-backed mmap, private and shared ✅
-- mprotect, mremap, madvise, mincore, msync, mlock ✅
-- Users, groups, set*id credentials ✅
-- Capabilities (capget/capset), personality ✅
-- kill() permission checks ✅
-- File permission checks (everyone may access everything) ❌
-
-## Filesystems
-
-- In-memory root filesystem (tmpfs) ✅
-- `/proc` ✅
-- `/proc/sys` (incl. `vm/drop_caches`) ✅
-- `/dev` ✅
-- ext2 read/write ✅
-- ext3 read/write, journalled (ordered data, jbd2 format; survives power cuts) ✅
-- ext3 / ext4 read-only (journal replayed in memory) ✅
-- ext4 writing ❌
-- FAT12 / FAT16 / FAT32 read/write (`vfat`, `msdos`) ✅
-- Long file names on FAT ✅
-- exFAT, NTFS ❌
-- Symlinks ✅
-- Hard links ✅
-- Page cache with writeback ✅
-- GPT and MBR partitions ✅
-- Persistent `/root` on the boot stick ✅
-- Data partition on an internal MBR or GPT disk, next to another OS ✅
-- Installer for dual boot next to another OS (`tools/install-disk.sh`, docs/install.md) ✅
-- Persistent `/home`, `/usr/local`, `/opt`, `/var`, `/etc` on the data partition (`/data`) ✅
-- Edited `/etc` files survive updates (new defaults as `.kellos-new`) ✅
-- Kernel log (`dmesg`, `/dev/kmsg`) ✅
-
-## Devices
-
-- Framebuffer console (VT100/ANSI) ✅
-- Serial port (buffered, interrupt-driven) ✅
-- PS/2 keyboard and mouse ✅
-- USB: xHCI ✅
-- USB keyboards and mice ✅
-- USB hubs (one level, USB 2) ✅
-- USB mass storage ✅
-- UAS, SuperSpeed hubs, nested hubs ❌
-- Input layer: `/dev/input/eventN` (evdev), `/dev/input/mice` ✅
-- Kernel log on the boot stick ✅
-- ATA/IDE disks ✅
-- AHCI SATA ✅
-- NVMe ✅
-- Disk write cache flushed only on sync/fsync/unmount and journal commits ✅
-- RAM disk ✅
-- Real disks read-only except Kellos's own partitions ✅
-- Logical (extended) MBR partitions ✅
-- virtio-blk ❌
-- PCI / PCIe ✅
-- ACPI tables (no AML) ✅
-- e1000 network card ✅
-- Intel igb (82576, I350, I210/I211) ✅
-- virtio-net ❌
-- Wi-Fi ❌
-- Real-time clock ✅
-- `/dev/fb0` framebuffer ✅
-- Missing hardware skipped cleanly ✅
-- NVIDIA GPU (RTX 2080 Ti, driver 610.43.02, see [csrc/nvidia/README.md](csrc/nvidia/README.md)) ✅
-- NVIDIA display: mode setting, page flips ✅
-- DRM/KMS (`/dev/dri`, Linux's DRM core) ✅
-- AMD GPU (Linux's amdgpu, see [csrc/amdgpu/README.md](csrc/amdgpu/README.md)), on a real card ❌
-- `nvidia-smi` ✅
-- CUDA ✅
-- Vulkan ✅
-- Intel GPUs ❌
-- Sound: Intel HD Audio playback (analog outputs) ✅
-- ALSA (`/dev/snd`, alsa-lib's `aplay`, `amixer`, `speaker-test`) ✅
-- OSS (`/dev/dsp`, `/dev/mixer`) ✅
-- Sound capture, HDMI/DisplayPort audio, mixing several streams (dmix) ❌
-
-## Networking
-
-- Loopback ✅
-- Multiple interfaces ✅
-- Ethernet, ARP ✅
-- IPv4 ✅
-- IPv6 (SLAAC, neighbour discovery) ✅
-- Fragmentation and reassembly ✅
-- Routing table ✅
-- Forwarding between interfaces ❌
-- ICMP, ping ✅
-- UDP (broadcast, multicast) ✅
-- TCP (SACK, window scaling, NewReno, keepalives) ✅
-- Raw and packet sockets ✅
-- Unix domain sockets ✅
-- Netlink (`ip` works) ✅
-- TAP devices (`/dev/net/tun`; IFF_TUN ❌) ✅
-- `ifconfig`, `route`, `arp`, `netstat` ✅
-- `/proc/net` ✅
-- DHCP client ✅
-- DNS ✅
-- HTTPS (BusyBox `wget`) ✅
-- Netconsole ✅
-- Firewall ❌
-
-## Userland
-
-- GNU bash 5.3 ✅
-- Claude Code (docs/claude-code.md) in QEMU ✅, logged in ❌ (untested), on bare metal ❌ (untested)
-- git, incl. HTTPS clone (Debian's, docs/software.md) in QEMU ✅, on bare metal ❌ (untested)
-- BusyBox 1.37 ✅
-- SSH client and server, `scp` (Dropbear 2026.95, key login only, see [docs/ssh.md](docs/ssh.md)) ✅
-- CPython 3.13 ✅
-- Python `sqlite3`, `curses`, `zlib`, `threading` ✅
-- Python `ctypes`, `ssl` ❌
-- pip ❌
-- Rust toolchain (host's rustc + cargo, proc macros, build scripts; gcc/ld) ✅
-- Native Rust toolchain (`x86_64-unknown-kellos`: rustc, cargo, rustdoc, rustfmt, rust-lld built for Kellos) ✅
-- Rust toolchain brands Kellos executables (ELF ABI note) ✅
-- Native Rust toolchain on the Kellos libc (/lib/ld-kellos-x86_64.so.1) ✅
-- std::os::kellos + Kellos-only syscalls (kellos_abi_info) ✅
-- Rust std ported with explicit Kellos cfgs (no blanket Linux rewrite) ✅
-- Rust toolchain makes no raw Linux syscalls (rustix via libc) ✅
-- Native GCC 14.2 + binutils 2.44 (on the Kellos libc) ✅
-- Self-hosting: Kellos builds its own kernel, which boots ✅
-- Persistent bash history ✅
-- Installed programs: `/usr/local/bin`, `/opt/*/bin` on PATH, `/etc/profile.d` ✅
-- GUI: own compositor and toolkit ([kellos-gui](https://github.com/evemuiscool/kellos-gui)) ✅
-- GUI apps: terminal, text editor, file manager, taskbar ✅
-- Firefox (Debian's, via Wayland: kellos-gui's wlbridge) in QEMU ✅, on bare metal ✅
-- Firefox sound (cubeb → ALSA) in QEMU ✅, on bare metal ❌
-- Wayland / X11 ❌
+The full list, with what doesn't work yet, is at **[kellos.org/features](https://kellos.org/features.html)**.
 
 ## Installing
 
@@ -308,7 +147,7 @@ Bug reports, hardware reports and pull requests are welcome.
 
 **Good places to start**
 
-- Any ❌ in the lists above. For something large, open an issue first so work isn't done twice.
+- Anything marked "not yet" on the [feature list](https://kellos.org/features.html). For something large, open an issue first so work isn't done twice.
 - A crash from [kellos.org/fuzz](https://kellos.org/fuzz/): each one comes with its report and, usually, a C reproducer.
 - Trying Kellos on real hardware. AMD graphics above all: the driver has never run on a card.
 
@@ -329,7 +168,8 @@ the kernel log: from a boot stick, `sudo tools/usblog.py`; in QEMU, `serial.log`
 5. Run the tests for what you touched, such as `cargo test --test disk`, then `cargo test`.
    Some tests need optional parts, such as the Rust toolchain or NVIDIA's driver: say in the
    pull request which ones you couldn't run.
-6. If a feature landed, update its line in this file, and `SYSCALLS.md` for system calls.
+6. If a feature landed, say so in the pull request, so that it gets onto the website's feature
+   list. System calls go in `SYSCALLS.md`.
 7. Open a pull request that says what changed, why, and what you tested it on.
 
 Keep each pull request to one subject. Contributions are licensed GPL-2.0-only, like the
