@@ -185,7 +185,7 @@ GPT
       # with its list changed after signing; d: b with hello's package changed after
       # signing. a and b also hold hello-native (test/), a native Kellos program with
       # its own library.
-      case "$name" in pkg_rust*|pkg_apps*|pkg_python*|pkg_devtools*|pkg_buildtools*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
+      case "$name" in pkg_rust*|pkg_apps*|pkg_python*|pkg_devtools*|pkg_buildtools*|pkg_clitools*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
       [ -w /dev/kvm ] && use_kvm=1
       . "$ROOT/tools/lib/config.sh" "$ROOT"
@@ -212,6 +212,8 @@ GPT
       # pkg_buildtools*: perl, m4, autoconf, automake, libtool, bison, flex, patch,
       # diffutils with gcc, make and pkgconf from repository g, and GNU hello's tarball;
       # 3 GiB of RAM and a 2 GiB stick.
+      # pkg_clitools*: vim, nano, htop, tmux, less, tree, zip, unzip, xz, zstd, jq, rsync,
+      # sqlite and openssh from repository t; 2 GiB of RAM and a 1 GiB stick.
       # pkg_devtools*: gcc, curl, make, cmake, ninja and pkgconf from repository v; 3 GiB
       # of RAM and a 2 GiB stick.
       # pkg_python*: Python (recipes/python.sh) and ca-certificates from repository
@@ -243,6 +245,15 @@ GPT
           [ -f "$h" ] || curl -fsSL -o "$h" https://ftp.gnu.org/gnu/hello/hello-2.12.3.tar.gz
           echo "0d5f60154382fee10b114a1c34e785d8b1f492073ae2d3a6f7b147687b366aa0  $h" | sha256sum -c --quiet - \
             || { rm -f "$h"; echo "runner: hello-2.12.3.tar.gz doesn't match its checksum" >&2; exit 1; } ;;
+        pkg_clitools*)
+          mem=2G pkg_sectors=2093056 pkg_list=t
+          if [ ! -f "$pkg_repo/t/index.json" ] || [ -n "$(find "$P/recipes" "$P/tools/build-kellos-native.sh" \
+               -newer "$pkg_repo/t/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/t"
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/t" --key "$pkg_key" \
+              "$P"/recipes/{vim,nano,htop,tmux,less,tree,zip,unzip,xz,zstd,jq,rsync,sqlite,openssh}.sh >/dev/null \
+              || { echo "runner: building the command-line tool packages failed" >&2; exit 1; }
+          fi ;;
         pkg_devtools*)
           mem=3G pkg_sectors=4186112 pkg_list=v
           if [ ! -f "$pkg_repo/v/index.json" ] || [ -n "$(find "$P/recipes" "$P/tools/build-kellos-native.sh" "$KELLOS_TOOLCHAIN_DIR/native-gcc/bin/gcc" \

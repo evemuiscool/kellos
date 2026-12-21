@@ -29,6 +29,12 @@ package (or to none) and removes packages that others need.
 | `make`, `cmake`, `ninja`, `pkgconf` | GNU make, CMake (Kellos is Linux to it), Ninja, pkg-config | kellos |
 | `perl` | Perl 5.44 with its XS modules; CPAN installs to `/usr/local` | kellos |
 | `autoconf`, `automake`, `libtool`, `m4`, `bison`, `flex`, `patch`, `diffutils` | what `./configure && make` and `autoreconf` need | kellos |
+| `vim`, `nano` | text editors (Vim with huge features, `view`, `vimdiff`, `xxd`) | kellos |
+| `tmux`, `htop`, `less`, `tree` | terminal multiplexer, process viewer, pager, directory lister | kellos |
+| `openssh` | OpenSSH's client: `ssh`, `scp`, `sftp`, `ssh-keygen`, `ssh-agent`; settings in `/etc/openssh` | kellos |
+| `rsync` | file copying, locally or over SSH | kellos |
+| `zip`, `unzip`, `xz`, `zstd` | archives and compression (zip and unzip with Debian's patches) | kellos |
+| `jq`, `sqlite` | JSON filter; the `sqlite3` shell | kellos |
 | `firefox` | Debian's Firefox ESR | glibc |
 | `git` | Debian's git | glibc |
 | `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
@@ -143,6 +149,8 @@ CMake, Ninja and pkgconf, then builds C and C++ projects with them (make, CMake 
 Ninja and with make, a libcurl program through pkg-config). `cargo test --test
 pkg_buildtools` installs Perl and the GNU build tools, builds an XS module, a
 bison/flex program and an autotools project with a libtool library, and GNU hello from
-its release tarball. `cargo test --test pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
+its release tarball. `cargo test --test pkg_clitools` installs the everyday tools and uses
+each: the full-screen ones in tmux panes, OpenSSH and rsync against Kellos's own SSH
+server. `cargo test --test pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
 from the kpkg checkout's recipes, built with this tree (`KELLOS`). kpkg's own unit
 tests (versions, path rules, signatures, URLs) are in its repository.
