@@ -1,11 +1,12 @@
 //! POSIX signals, Linux x86_64 ABI: `rt_sigaction` handlers run in user mode on a
 //! Linux-layout `rt_sigframe`, and `rt_sigreturn` restores the interrupted state.
 //!
-//! Signals are acted on (a) when a system call returns, where we have the complete user
-//! register state, and (b) from interrupts that arrive in user mode, but only for
-//! default "terminate" actions. So a handler for a signal sent to a process that is
-//! spinning without making system calls runs at its next system call: blocking
-//! calls (read, wait4, nanosleep, ...) are interrupted with EINTR.
+//! Signals are acted on when a system call returns (`deliver`; blocking calls are
+//! interrupted with EINTR) and when an interrupt that arrived in user mode does
+//! (`deliver_irq`), so a program busy without system calls gets its handlers run too:
+//! a signal for a thread running on another CPU sends that CPU an interrupt. Both have
+//! the user's complete registers, in a `SyscallFrame`.
+use crate::gdt::{USER_CS, USER_CS32, USER_DS};
 use crate::posix_timers::{self, Notify, PosixTimer, TimerInfo};
 use crate::process::{self, Process};
 use crate::syscall::errno::*;
@@ -377,6 +378,17 @@ struct SigFrame {
 
 pub const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
 
+/// In `SyscallFrame::rax` for `deliver`: this isn't a system call's result, whatever it
+/// looks like, so there is nothing to restart (Linux's orig_ax = -1).
+pub const NO_RESTART: u64 = u64::MAX;
+
+/// On the way out of an interrupt from user mode: `deliver` between two instructions of
+/// the program, whose registers are all kept. Returns the value to put in rax.
+pub fn deliver_irq(f: &mut SyscallFrame) -> u64 {
+    let rax = core::mem::replace(&mut f.rax, NO_RESTART);
+    deliver(f, rax)
+}
+
 /// Called on the way out of every system call: run the handler for one pending signal
 /// by rewriting the return frame. `ret` is the syscall's result; returns the value to
 /// put in rax.
@@ -387,8 +399,9 @@ pub const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, A
 /// rax = the original syscall number; every other register is still as user space left
 /// it. Without a handler (e.g. a stop and continue) the restart is transparent.
 pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
-    let restart_sys = ret == (-ERESTARTSYS) as u64;
-    let restart = restart_sys || ret == (-ERESTARTNOHAND) as u64;
+    let call = f.rax != NO_RESTART;
+    let restart_sys = call && ret == (-ERESTARTSYS) as u64;
+    let restart = restart_sys || call && ret == (-ERESTARTNOHAND) as u64;
     let next = loop {
         let n = next_signal(true, false);
         if !act(&n) { break n; }
@@ -458,10 +471,11 @@ fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, i
 
     // Lay out the frame below the red zone: FPU state, then the sigframe, aligned so
     // the handler starts as if called (rsp + 8 is 16-byte aligned).
-    let fx_addr = (f.user_rsp - 128 - 512) & !63;
+    // An interrupted program's rsp can be anything: check_user refuses what wraps.
+    let fx_addr = f.user_rsp.wrapping_sub(128 + 512) & !63;
     let size = core::mem::size_of::<SigFrame>() as u64;
-    let frame_addr = ((fx_addr - size) & !15) - 8;
-    if syscall::check_user(frame_addr, fx_addr + 512 - frame_addr, true).is_err() {
+    let frame_addr = (fx_addr.wrapping_sub(size) & !15).wrapping_sub(8);
+    if syscall::check_user(frame_addr, fx_addr.wrapping_add(512).wrapping_sub(frame_addr), true).is_err() {
         crate::serial_println!("[proc] pid {}: no stack room for signal {}", process::current_pid(), sig);
         process::exit_current(process::signaled(SIGSEGV));
     }
@@ -477,11 +491,13 @@ fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, i
     if syscall::copy_to_user(fx_addr, &fx.0).is_err() { no_room(); }
 
     let old_mask = block_for_handler(sig, &a);
+    // After `syscall` rcx and r11 hold rip and rflags, as the instruction leaves them.
+    let (rcx, r11, cs) = if f.cs == 0 { (f.rcx, f.r11, USER_CS as u64) } else { (f.ecx, f.er11, f.cs) };
     let fr = SigFrame {
         pretcode: a.restorer,
         uc_flags: 0, uc_link: 0, ss_sp: 0, ss_flags: 2 /* SS_DISABLE */, ss_size: 0,
-        gregs: [f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
-                f.rdx, ret, f.rcx, f.user_rsp, rip, f.r11, 0x2b_0000_0000_0033, 0, 0, old_mask, 0],
+        gregs: [f.r8, f.r9, f.r10, r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
+                f.rdx, ret, rcx, f.user_rsp, rip, f.r11, cs | (USER_DS as u64) << 48, 0, 0, old_mask, 0],
         fpstate: fx_addr,
         reserved: [0; 8],
         sigmask: old_mask,
@@ -496,19 +512,22 @@ fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, i
     f.rdx = uc;
     f.user_rsp = frame_addr;
     f.rcx = a.handler;
-    f.r11 = (f.r11 & !0x100) | 0x202; // no single-step, interrupts on
+    f.r11 = (f.r11 & !0x500) | 0x202; // no single-step, direction flag clear, interrupts on
+    if f.cs != 0 { (f.cs, f.ss) = (USER_CS as u64, USER_DS as u64); }
     0
 }
 
 /// rt_sigreturn: the handler returned into the restorer, which made this call with rsp
 /// pointing just past `pretcode`.
 pub fn sigreturn(f: &mut SyscallFrame) -> Result<u64, i64> {
-    let addr = f.user_rsp - 8;
+    let addr = f.user_rsp.wrapping_sub(8);
     let kill = || -> ! { process::exit_current(process::signaled(SIGSEGV)) };
     let Ok(fr) = syscall::read_user::<SigFrame>(addr) else { kill() };
     let g = fr.gregs;
-    let rip = g[16];
-    if !(process::USER_START..process::USER_END).contains(&rip) { kill(); } // sysret needs a sane rip
+    // iretq needs a sane rip and code segment.
+    let cs = if g[18] as u16 == USER_CS32 { USER_CS32 } else { USER_CS };
+    let rip = if cs == USER_CS32 { g[16] as u32 as u64 } else { g[16] };
+    if !(process::USER_START..process::USER_END).contains(&rip) || g[15] >> 47 != 0 { kill(); }
     // FPU state: copy into a kernel buffer, sanitize MXCSR (reserved bits would #GP), restore.
     if fr.fpstate % 16 != 0 { kill(); }
     #[repr(C, align(16))]
@@ -526,8 +545,12 @@ pub fn sigreturn(f: &mut SyscallFrame) -> Result<u64, i64> {
     f.user_rsp = g[15];
     f.rcx = rip;
     f.r11 = (g[17] & USER_RFLAGS) | 0x202;
+    // By iretq: only `syscall` instructions may lose rcx and r11.
+    (f.ecx, f.er11) = (g[14], g[3]);
+    (f.cs, f.ss) = (cs as u64, USER_DS as u64);
+    f.rax = NO_RESTART;
     process::with_current(|p| p.sig.blocked = fr.sigmask & !UNBLOCKABLE);
-    Ok(g[13]) // the interrupted syscall's result goes back in rax
+    Ok(g[13]) // rax: the interrupted syscall's result, or the program's own
 }
 
 // ---------------- system calls ----------------

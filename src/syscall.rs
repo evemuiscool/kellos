@@ -337,21 +337,25 @@ use crate::cred;
 
 pub type SysResult = Result<u64, i64>;
 
-/// Register state saved by `syscall_entry`, lowest address first.
+/// The user's registers, saved on every way into the kernel that a signal handler can be
+/// run from (`syscall_entry`, `compat::int80_entry`, `interrupts::irq_common`), lowest
+/// address first.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyscallFrame {
     pub rax: u64, pub rdi: u64, pub rsi: u64, pub rdx: u64, pub r10: u64, pub r8: u64, pub r9: u64,
     pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64, pub rbx: u64, pub rbp: u64,
     pub r11: u64, pub rcx: u64, pub user_rsp: u64,
-    /// The code segment to return to with `iretq`, for calls made with `int 0x80` and for
-    /// starting 32-bit programs (src/compat). 0: the call came by `syscall` and leaves by
-    /// `sysretq`, so `rcx` and `r11`, here always rip and rflags, are lost to the user.
+    /// The code segment to return to with `iretq`, for interrupts, `int 0x80`, sigreturn
+    /// and starting 32-bit programs (src/compat). 0: the call came by `syscall` and leaves
+    /// by `sysretq`, so `rcx` and `r11`, here always rip and rflags, are lost to the user.
     pub cs: u64,
-    /// The user's rcx, for the `iretq` way out.
+    /// The user's rcx, r11 and ss, for the `iretq` way out.
     pub ecx: u64,
+    pub er11: u64,
+    pub ss: u64,
 }
-const _: () = assert!(core::mem::size_of::<SyscallFrame>() == 18 * 8); // keeps the stack 16-byte aligned
+const _: () = assert!(core::mem::size_of::<SyscallFrame>() == 20 * 8); // keeps the stack 16-byte aligned
 
 /// Set the stack the syscall entry switches to on this CPU (on every context switch).
 pub fn set_kernel_stack(top: u64) { crate::sync::percpu::this_cpu().kstack_top.store(top, Ordering::Relaxed) }
@@ -390,7 +394,7 @@ unsafe extern "C" fn syscall_entry() {
         "swapgs",
         "mov gs:[8], rsp",
         "mov rsp, gs:[0]",
-        "push 0", "push 0",
+        "push 0", "push 0", "push 0", "push 0", // .ss, .er11, .ecx, .cs
         "push qword ptr gs:[8]",
         "swapgs",
         "push rcx", "push r11",
@@ -404,8 +408,8 @@ unsafe extern "C" fn syscall_entry() {
     );
 }
 
-/// The way out of every system call and into every new program: rsp points at the
-/// `SyscallFrame`, rax is the user's rax, interrupts are off.
+/// The way out of every system call and of interrupts from user mode, and into every new
+/// program: rsp points at the `SyscallFrame`, rax is the user's rax, interrupts are off.
 #[unsafe(naked)]
 pub unsafe extern "C" fn return_to_user() -> ! {
     core::arch::naked_asm!(
@@ -418,18 +422,16 @@ pub unsafe extern "C" fn return_to_user() -> ! {
         "pop rcx",
         "pop rsp",
         "sysretq",
-        // [rsp] = rip, user_rsp, cs, ecx: make it rip, cs, rflags, rsp, ss for iretq.
+        // [rsp] = rip, user_rsp, cs, ecx, er11, ss: make it rip, cs, rflags, rsp, ss for
+        // iretq, one slot up, with rcx and r11 loaded.
         "2:",
-        "push qword ptr [rsp]",
-        "mov rcx, [rsp + 24]", "mov [rsp + 8], rcx",
-        "mov rcx, [rsp + 16]", "mov [rsp + 24], rcx",
-        "mov [rsp + 16], r11",
-        "mov rcx, [rsp + 32]",
-        "mov qword ptr [rsp + 32], {ss}",
-        "xor r11d, r11d",
+        "mov rcx, [rsp + 8]",
+        "xchg rcx, [rsp + 32]", // rsp in place; rcx = er11
+        "xchg r11, [rsp + 24]", // rflags in place; r11 = ecx
+        "xchg rcx, r11",
+        "pop qword ptr [rsp]", // to [rsp + 8]: a pop's destination is worked out after it
         "iretq",
         cs = const core::mem::offset_of!(SyscallFrame, cs),
-        ss = const gdt::USER_DS as u64,
     );
 }
 

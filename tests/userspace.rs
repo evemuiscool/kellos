@@ -188,6 +188,19 @@ fn posix_timers_and_sigtimedwait() {
     }
 }
 
+/// Handlers run in programs that make no system calls, and give back every register
+/// (user/c/busysig.c), 64-bit and as a 32-bit Linux program.
+#[test_case]
+fn signals_interrupt_busy_loops() {
+    for name in ["busysig", "busysig32"] {
+        if !programs::PROGRAMS.iter().any(|(n, _)| *n == name) { kellos::serial_println!("(skipped: no {})", name); continue; }
+        let (st, out) = run(&alloc::format!("/usr/bin/{}", name), &[name], "");
+        kellos::serial_println!("{}", out);
+        assert!(out.contains("busysig ok") && !out.contains("FAIL"), "{}", out);
+        assert_eq!(st, exited(0));
+    }
+}
+
 /// uids/gids, groups, capabilities and kill permissions (user/c/credtest.c): a child
 /// that drops to nobody can't get root back or signal root's processes.
 #[test_case]

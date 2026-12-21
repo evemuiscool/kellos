@@ -44,8 +44,8 @@ if echo 'int x;' | gcc -m32 -x c -c - -o /dev/null 2>/dev/null; then
     gcc "${CFLAGS32[@]}" -fno-pie -no-pie c32/lin32test.c -o bin/lin32test
     gcc "${CFLAGS32[@]}" -fno-pie -no-pie -DKELLOS32 kellos/note.S c32/kel32test.c -o bin/kel32test
     gcc "${CFLAGS32[@]}" -fno-pie -no-pie -DKELLOS32 -DKELLOS_ABI_VERSION=99 kellos/note.S c32/kel32test.c -o bin/kel32test-v99
-    # The sound, mouse and timer tests again: their structures differ in 32-bit programs.
-    for name in sndtest mousetest ptimertest; do
+    # The sound, mouse, timer and busy-loop signal tests again: their structures differ in 32-bit programs.
+    for name in sndtest mousetest ptimertest busysig; do
         gcc "${CFLAGS32[@]}" -fno-pie -no-pie c/crt.c "c/$name.c" -o "bin/${name}32"
     done
 else

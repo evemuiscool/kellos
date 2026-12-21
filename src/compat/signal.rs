@@ -177,7 +177,7 @@ pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u6
         di: f.rdi as u32, si: f.rsi as u32, bp: f.rbp as u32, sp: f.user_rsp as u32, bx: f.rbx as u32, dx: f.rdx as u32,
         cx: f.ecx as u32, ax: ret as u32, trapno: 0, err: 0, ip: rip as u32,
         cs: if f.cs == 0 { USER_CS as u32 } else { f.cs as u32 },
-        flags: f.r11 as u32, sp_at_signal: f.user_rsp as u32, ss: USER_DS as u32,
+        flags: f.r11 as u32, sp_at_signal: f.user_rsp as u32, ss: if f.ss == 0 { USER_DS as u32 } else { f.ss as u32 },
         fpstate: fp as u32, oldmask: old_mask as u32, cr2: 0,
     };
     let restorer = |default: u64| if a.flags & SA_RESTORER != 0 && a.restorer != 0 { a.restorer as u32 } else { default as u32 };
@@ -206,7 +206,7 @@ pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u6
     f.user_rsp = at;
     f.rcx = a.handler;
     f.r11 = (f.r11 & !0x500) | 0x202; // no single-step, direction flag clear, interrupts on
-    f.cs = USER_CS32 as u64;
+    (f.cs, f.ss) = (USER_CS32 as u64, USER_DS as u64);
     sig as u64
 }
 
@@ -240,7 +240,8 @@ fn restore(f: &mut SyscallFrame, c: &Context, mask: u64) -> u64 {
     f.user_rsp = c.sp as u64;
     f.rcx = c.ip as u64;
     f.r11 = (c.flags as u64 & USER_RFLAGS) | 0x202;
-    f.cs = cs as u64;
+    (f.cs, f.ss) = (cs as u64, USER_DS as u64); // any other ss could make iretq fault
+    f.rax = signal::NO_RESTART;
     process::with_current(|p| p.sig.blocked = mask & !UNBLOCKABLE);
     c.ax as u64
 }

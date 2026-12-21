@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use crate::sync::SpinLock;
+use crate::syscall::SyscallFrame;
 use x86_64::instructions::port::Port;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
@@ -204,12 +205,77 @@ fn pic_unmask(irq: u8) {
 
 // ---------- IDT ----------
 
-extern "x86-interrupt" fn stub<const V: u8>(f: InterruptStackFrame) { dispatch(V, &f) }
+/// The CPU has pushed ss, rsp, rflags, cs and rip: add rbp and the vector.
+#[unsafe(naked)]
+unsafe extern "C" fn stub<const V: u8>() {
+    core::arch::naked_asm!("push rbp", "push {v}", "jmp {common}", v = const V as u32, common = sym irq_common);
+}
+
+/// Every device interrupt and IPI, interrupts off. From kernel mode only the registers a
+/// call may change are saved. From user mode it is a whole `SyscallFrame`, like a system
+/// call's, so that a signal handler can be run from here (`signal::deliver_irq`).
+#[unsafe(naked)]
+unsafe extern "C" fn irq_common() {
+    core::arch::naked_asm!(
+        "cld",
+        "test byte ptr [rsp + 24], 3", // cs
+        "jnz 2f",
+        // The saved rbp is right below rip: a stack frame, for backtraces.
+        "lea rbp, [rsp + 8]",
+        "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11",
+        "movzx edi, byte ptr [rsp + 72]",
+        "call {kernel}",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+        "add rsp, 8",
+        "pop rbp",
+        "iretq",
+        "2:",
+        "push 0",                   // keeps the stack 16-byte aligned at the call
+        "push qword ptr [rsp+56]",  // .ss
+        "push r11",                 // .er11
+        "push rcx",                 // .ecx
+        "push qword ptr [rsp+56]",  // .cs
+        "push qword ptr [rsp+80]",  // .user_rsp
+        "push qword ptr [rsp+64]",  // .rcx = rip
+        "push qword ptr [rsp+88]",  // .r11 = rflags
+        "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
+        "push r9", "push r8", "push r10", "push rdx", "push rsi", "push rdi", "push rax",
+        "mov rdi, rsp",
+        "movzx esi, byte ptr [rsp + {frame} + 8]",
+        "xor ebp, ebp",
+        "call {user}",
+        "jmp {exit}",
+        kernel = sym irq_from_kernel,
+        user = sym irq_from_user,
+        exit = sym crate::syscall::return_to_user,
+        frame = const core::mem::size_of::<SyscallFrame>(),
+    );
+}
+
+extern "C" fn irq_from_kernel(vector: u8) { dispatch(vector); }
+
+/// Returns the user's rax.
+extern "C" fn irq_from_user(f: &mut SyscallFrame, vector: u8) -> u64 {
+    let action = dispatch(vector);
+    // Returning to user mode: the only place the kernel preempts.
+    if crate::sync::percpu::need_resched() { process::schedule(); }
+    // Signals: posted by the handlers or their bottom halves (^C from the keyboard
+    // tasklet, alarms from the timer softirq), by another CPU (`smp::kick_signals`), or
+    // while this task wasn't running.
+    if action & IRQ_SIGNALS != 0 || process::signal_pending() {
+        let rax = crate::signal::deliver_irq(f);
+        x86_64::instructions::interrupts::disable();
+        return rax;
+    }
+    f.rax
+}
 
 macro_rules! stubs {
-    ($($v:literal)*) => { [$(stub::<$v> as extern "x86-interrupt" fn(InterruptStackFrame)),*] };
+    ($($v:literal)*) => { [$(stub::<$v> as unsafe extern "C" fn()),*] };
 }
-static STUBS: [extern "x86-interrupt" fn(InterruptStackFrame); 224] = stubs!(32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
+static STUBS: [unsafe extern "C" fn(); 224] = stubs!(32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
 
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
@@ -228,7 +294,9 @@ lazy_static! {
             idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
             idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(gdt::NMI_IST_INDEX);
         }
-        for (i, s) in STUBS.iter().enumerate() { idt[32 + i as u8].set_handler_fn(*s); }
+        for (i, s) in STUBS.iter().enumerate() {
+            unsafe { idt[32 + i as u8].set_handler_addr(x86_64::VirtAddr::new(*s as *const () as u64)) };
+        }
         // 32-bit system calls: the one gate user code may use besides int3.
         unsafe {
             idt[crate::compat::SYSCALL_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::compat::int80_entry as *const () as u64))
@@ -288,16 +356,17 @@ pub fn init_apic() -> Result<(), &'static str> {
     })
 }
 
-/// Common entry for vectors 32..=255.
 /// The vector each CPU's handlers are being called for (C drivers share one entry point).
 static CURRENT_VECTOR: [core::sync::atomic::AtomicU8; crate::sync::MAX_CPUS] = [const { core::sync::atomic::AtomicU8::new(0) }; crate::sync::MAX_CPUS];
 
 /// In an interrupt handler: the vector being handled.
 pub fn current_vector() -> u8 { CURRENT_VECTOR[crate::sync::percpu::cpu_id()].load(Ordering::Relaxed) }
 
-fn dispatch(vector: u8, frame: &InterruptStackFrame) {
+/// Run the handlers of `vector` (32..=255), then what bottom halves they raised.
+/// Returns the handlers' `IRQ_*` flags.
+fn dispatch(vector: u8) -> u8 {
     COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
-    if vector == lapic::SPURIOUS_VECTOR { return; } // no EOI for spurious interrupts
+    if vector == lapic::SPURIOUS_VECTOR { return IRQ_NONE; } // no EOI for spurious interrupts
     crate::sync::percpu::irq_enter();
     let cur = &CURRENT_VECTOR[crate::sync::percpu::cpu_id()];
     let outer = cur.swap(vector, Ordering::Relaxed);
@@ -321,13 +390,7 @@ fn dispatch(vector: u8, frame: &InterruptStackFrame) {
     // interrupted code holds a spinlock or is a softirq itself.
     crate::softirq::run_pending(false);
     if action & IRQ_RESCHEDULE != 0 { crate::sync::percpu::set_need_resched(); }
-    // Returning to user mode: the only place the kernel preempts.
-    if from_user(frame) {
-        if crate::sync::percpu::need_resched() { process::schedule(); }
-        // Signals posted by the handlers or their bottom halves (^C from the keyboard
-        // tasklet, alarms from the timer softirq): default actions happen now.
-        if action & IRQ_SIGNALS != 0 || process::signal_pending() { process::check_signals(); }
-    }
+    action
 }
 
 fn eoi(vector: u8) {
@@ -413,6 +476,9 @@ extern "x86-interrupt" fn page_fault_handler(mut frame: InterruptStackFrame, cod
                 if crate::sync::percpu::need_resched() { process::schedule(); }
                 if process::signal_pending() { process::check_signals(); }
                 x86_64::instructions::interrupts::disable();
+                // Still there: one with a handler, which needs all the user's registers.
+                // An interrupt right after the iretq takes it.
+                if process::signal_pending() { crate::smp::kick_self(); }
                 return;
             }
             Err(e) => {

@@ -24,6 +24,7 @@ impl Loaded {
             rcx: self.entry, user_rsp: self.rsp,
             r11: 0x202, // RFLAGS: interrupts enabled
             cs: if self.is32() { crate::gdt::USER_CS32 as u64 } else { 0 },
+            ss: crate::gdt::USER_DS as u64,
             ..Default::default()
         }
     }

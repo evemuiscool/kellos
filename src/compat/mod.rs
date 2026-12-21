@@ -73,11 +73,13 @@ pub unsafe extern "C" fn int80_entry() {
     core::arch::naked_asm!(
         "cld",
         "push 0",                   // keeps the stack 16-byte aligned at the call
+        "push qword ptr [rsp+40]",  // .ss
+        "push 0",                   // .er11: cleared, as Linux used to
         "push rcx",                 // .ecx
-        "push qword ptr [rsp+24]",  // .cs
-        "push qword ptr [rsp+48]",  // .user_rsp
-        "push qword ptr [rsp+32]",  // .rcx = rip
-        "push qword ptr [rsp+56]",  // .r11 = rflags
+        "push qword ptr [rsp+40]",  // .cs
+        "push qword ptr [rsp+64]",  // .user_rsp
+        "push qword ptr [rsp+48]",  // .rcx = rip
+        "push qword ptr [rsp+72]",  // .r11 = rflags
         "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
         "push r9", "push r8", "push r10", "push rdx", "push rsi", "push rdi",
         "mov eax, eax",
