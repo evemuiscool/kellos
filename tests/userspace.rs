@@ -253,7 +253,8 @@ fn exec_rejects_non_elf() {
 
 #[test_case]
 fn no_memory_leaks() {
-    run("/usr/bin/memtest", &["memtest"], "");
+    // Once first: the programs' files stay in the page cache.
+    for name in ["memtest", "segv", "forktest", "cowtest"] { run(&alloc::format!("/usr/bin/{}", name), &[name], ""); }
     let frames = process::frames_in_use();
     let heap = kellos::allocator::heap_free_bytes();
     for _ in 0..10 {
