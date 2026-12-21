@@ -207,3 +207,36 @@ fn dev_kmsg_write_logs() {
     assert!(text.lines().any(|l| l.ends_with("] plain-kmsg-5531")), "{}", text);
     expect(&out, &["2"]);
 }
+
+/// execve takes what Linux does: a string of up to 128 KiB, thousands of arguments, and
+/// 2 MiB in all, and refuses more with E2BIG ("Argument list too long"). Build tools
+/// need it: aclocal runs autom4te through `sh -c` with a command of many kilobytes.
+#[test_case]
+fn exec_argument_limits() {
+    if !have_busybox() { return; }
+    let (st, out) = ash(r#"
+x=$(head -c 100000 /dev/zero | tr '\0' a)
+/bin/sh -c 'echo "one arg of ${#1} bytes"' sh "$x"
+set -- $(seq 1 5000)
+/bin/sh -c 'echo "$# args, last $5000"' sh "$@"
+X="$x" /bin/sh -c 'echo "environment string of ${#X} bytes"'
+y=$(head -c 140000 /dev/zero | tr '\0' b)
+echo "too long refused: $(/bin/sh -c : sh "$y" 2>&1 | grep -c 'Argument list too long')"
+set --; for i in $(seq 1 30); do set -- "$@" "$x"; done
+echo "too much refused: $(/bin/sh -c : sh "$@" 2>&1 | grep -c 'Argument list too long')"
+exit 0
+"#);
+    assert_eq!(st, exited(0), "{}", out);
+    expect(&out, &["one arg of 100000 bytes", "5000 args, last 5000", "environment string of 100000 bytes",
+                   "too long refused: 1", "too much refused: 1"]);
+}
+
+/// Scripts that find their interpreter through `#!/usr/bin/env` start.
+#[test_case]
+fn env_shebang() {
+    if !have_busybox() { return; }
+    let (st, out) = ash("printf '#!/usr/bin/env sh\\necho \"env shebang ran with $# args\"\\n' > /tmp/envsh\n\
+        chmod +x /tmp/envsh\n/tmp/envsh a b\nexit 0\n");
+    assert_eq!(st, exited(0), "{}", out);
+    expect(&out, &["env shebang ran with 2 args"]);
+}

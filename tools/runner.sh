@@ -185,7 +185,7 @@ GPT
       # with its list changed after signing; d: b with hello's package changed after
       # signing. a and b also hold hello-native (test/), a native Kellos program with
       # its own library.
-      case "$name" in pkg_rust*|pkg_apps*|pkg_python*|pkg_devtools*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
+      case "$name" in pkg_rust*|pkg_apps*|pkg_python*|pkg_devtools*|pkg_buildtools*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
       [ -w /dev/kvm ] && use_kvm=1
       . "$ROOT/tools/lib/config.sh" "$ROOT"
@@ -209,6 +209,9 @@ GPT
       fi
       # pkg_apps*: native GCC and Firefox (recipes/{gcc,firefox}.sh) from
       # repository x; 4 GiB of RAM and a 3 GiB stick.
+      # pkg_buildtools*: perl, m4, autoconf, automake, libtool, bison, flex, patch,
+      # diffutils with gcc, make and pkgconf from repository g, and GNU hello's tarball;
+      # 3 GiB of RAM and a 2 GiB stick.
       # pkg_devtools*: gcc, curl, make, cmake, ninja and pkgconf from repository v; 3 GiB
       # of RAM and a 2 GiB stick.
       # pkg_python*: Python (recipes/python.sh) and ca-certificates from repository
@@ -226,6 +229,20 @@ GPT
             bash "$P/tools/pkg-build.sh" --out "$pkg_repo/x" --key "$pkg_key" "$P/recipes/gcc.sh" "$P/recipes/firefox.sh" >/dev/null \
               || { echo "runner: building the gcc and firefox packages failed" >&2; exit 1; }
           fi ;;
+        pkg_buildtools*)
+          mem=3G pkg_sectors=4186112 pkg_list=g
+          if [ ! -f "$pkg_repo/g/index.json" ] || [ -n "$(find "$P/recipes" "$P/tools/build-kellos-native.sh" "$KELLOS_TOOLCHAIN_DIR/native-gcc/bin/gcc" \
+               -newer "$pkg_repo/g/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/g"
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/g" --key "$pkg_key" "$P"/recipes/{ca-certificates,gcc,make,pkgconf,curl}.sh \
+              "$P"/recipes/{perl,m4,autoconf,automake,libtool,bison,flex,patch,diffutils}.sh >/dev/null \
+              || { echo "runner: building the build tool packages failed" >&2; exit 1; }
+          fi
+          # GNU hello's release, for building from a tarball (tests/pkg_buildtools.rs).
+          h="$pkg_repo/g/hello-2.12.3.tar.gz"
+          [ -f "$h" ] || curl -fsSL -o "$h" https://ftp.gnu.org/gnu/hello/hello-2.12.3.tar.gz
+          echo "0d5f60154382fee10b114a1c34e785d8b1f492073ae2d3a6f7b147687b366aa0  $h" | sha256sum -c --quiet - \
+            || { rm -f "$h"; echo "runner: hello-2.12.3.tar.gz doesn't match its checksum" >&2; exit 1; } ;;
         pkg_devtools*)
           mem=3G pkg_sectors=4186112 pkg_list=v
           if [ ! -f "$pkg_repo/v/index.json" ] || [ -n "$(find "$P/recipes" "$P/tools/build-kellos-native.sh" "$KELLOS_TOOLCHAIN_DIR/native-gcc/bin/gcc" \

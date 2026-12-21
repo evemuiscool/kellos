@@ -100,7 +100,10 @@ pub fn load(file: &FileRef, path: &str, argv: &[String], envp: &[String], ids: &
         let mut vm = mm.vm.lock();
         vm.brk_start = brk;
         vm.brk = brk;
-        let mut stack = Vma::new(layout.stack_top - STACK_INITIAL, layout.stack_top, VM_READ | VM_WRITE | VM_MAYALL | VM_GROWSDOWN | VM_STACK);
+        // Big enough for the arguments and environment (up to ARG_MAX), with room above
+        // them for the program to start in.
+        let size = STACK_INITIAL.max((arg_bytes(path, argv, envp, 8) as u64 + 64 * 1024).next_multiple_of(4096));
+        let mut stack = Vma::new(layout.stack_top - size, layout.stack_top, VM_READ | VM_WRITE | VM_MAYALL | VM_GROWSDOWN | VM_STACK);
         stack.flags &= !VM_EXEC;
         let dead = vm.remove_range(stack.start, stack.end);
         vm.insert(stack);
@@ -214,14 +217,21 @@ fn map_segment(mm: &Mm, file: &FileRef, h: &elf::ProgramHeader) -> Result<(), &'
     Ok(())
 }
 
+/// What the strings of argv and envp, their pointers and the path take on the stack.
+fn arg_bytes(path: &str, argv: &[String], envp: &[String], ptr_size: usize) -> usize {
+    argv.iter().chain(envp).map(|s| s.len() + 1 + ptr_size).sum::<usize>() + path.len() + 1
+}
+
 /// System V / Linux process entry stack:
 /// (in words of the program's size)
 ///   rsp -> argc, argv[], NULL, envp[], NULL, auxv pairs..., AT_NULL
 fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: &[String], envp: &[String], ids: &AuxIds) -> Result<u64, ExecError> {
-    if argv.len() + envp.len() > 512 { return Err("too many arguments".into()); }
-    let total: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>() + path.len() + 1;
-    if total as u64 > STACK_INITIAL / 2 { return Err(ExecError { errno: E2BIG, msg: "arguments too large" }); }
     let is32 = mm.layout.compat;
+    // As execve counts it (syscall::read_str_array), plus the path: a script's
+    // interpreter gets more arguments than its caller passed.
+    if arg_bytes(path, argv, envp, if is32 { 4 } else { 8 }) > crate::syscall::ARG_MAX + path.len() + 1 {
+        return Err(ExecError { errno: E2BIG, msg: "arguments too large" });
+    }
     let mut sp = mm.layout.stack_top;
     let mut push = |bytes: &[u8]| -> Result<u64, &'static str> {
         sp -= bytes.len() as u64;

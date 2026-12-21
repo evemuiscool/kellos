@@ -7,7 +7,6 @@ use crate::process;
 use crate::signal::{self, SigAction};
 use crate::syscall::errno::*;
 use crate::syscall::{copy_to_user, nr, read_cstr, read_user, user_bytes, write_user, SysResult, SyscallFrame};
-use alloc::string::String;
 use alloc::vec::Vec;
 
 const MAX_IOV: u32 = 1024;
@@ -163,21 +162,13 @@ pub fn recvmmsg(fd: u32, vec: u32, n: u32, flags: u32, time32: bool) -> SysResul
 
 // ---------------- programs, threads ----------------
 
-/// A NULL-terminated array of 32-bit string pointers (argv, envp).
-fn strings(ptr: u32) -> Result<Vec<String>, i64> {
-    let mut v = Vec::new();
-    if ptr == 0 { return Ok(v); }
-    loop {
-        let p: u32 = read_user(ptr as u64 + 4 * v.len() as u64)?;
-        if p == 0 { return Ok(v); }
-        if v.len() >= 256 { return Err(E2BIG); } // as syscall::read_str_array
-        v.push(read_cstr(p as u64, 4096)?);
-    }
-}
 
 pub fn execve(f: &mut SyscallFrame, path: u32, argv: u32, envp: u32) -> SysResult {
     let path = read_cstr(path as u64, 4096)?;
-    let (argv, envp) = (strings(argv)?, strings(envp)?);
+    // NULL-terminated arrays of 32-bit string pointers, within Linux's limits.
+    let mut room = crate::syscall::ARG_MAX;
+    let argv = crate::syscall::read_str_array(argv as u64, 4, &mut room)?;
+    let envp = crate::syscall::read_str_array(envp as u64, 4, &mut room)?;
     process::execve(f, &path, argv, envp).map(|_| 0)
 }
 

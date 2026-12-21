@@ -891,15 +891,27 @@ pub fn read_cstr(ptr: u64, max: usize) -> Result<String, i64> {
     String::from_utf8(out).map_err(|_| EINVAL)
 }
 
-/// Copy a NULL-terminated array of string pointers (argv/envp).
-fn read_str_array(ptr: u64) -> Result<Vec<String>, i64> {
+/// Linux's limits on what execve takes: each string at most MAX_ARG_STRLEN bytes with
+/// its NUL, and argv and envp together, strings and pointers, at most ARG_MAX: a
+/// quarter of the default 8 MiB stack limit. (Build tools need them: aclocal runs
+/// autom4te through `sh -c` with a command line of many kilobytes, and links can have
+/// thousands of arguments.)
+pub const MAX_ARG_STRLEN: usize = 32 * 4096;
+pub const ARG_MAX: usize = 2 << 20;
+
+/// Copy a NULL-terminated array of string pointers (argv/envp) of `ptr_size`-byte
+/// pointers, taking each string and its pointer out of `room` (ARG_MAX for argv and
+/// envp together): E2BIG when that runs out or a string is too long, as Linux.
+pub fn read_str_array(ptr: u64, ptr_size: u64, room: &mut usize) -> Result<Vec<String>, i64> {
     let mut v = Vec::new();
     if ptr == 0 { return Ok(v); }
     loop {
-        let p: u64 = read_user(ptr + 8 * v.len() as u64)?;
+        let at = ptr + ptr_size * v.len() as u64;
+        let p = if ptr_size == 8 { read_user::<u64>(at)? } else { read_user::<u32>(at)? as u64 };
         if p == 0 { return Ok(v); }
-        if v.len() >= 256 { return Err(E2BIG); }
-        v.push(read_cstr(p, 4096)?);
+        let s = read_cstr(p, MAX_ARG_STRLEN - 1).map_err(|e| if e == ENAMETOOLONG { E2BIG } else { e })?;
+        *room = room.checked_sub(s.len() + 1 + ptr_size as usize).ok_or(E2BIG)?;
+        v.push(s);
     }
 }
 
@@ -933,8 +945,9 @@ fn return_err(e: i64) -> SysResult { Err(e) }
 
 fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> SysResult {
     let path = read_cstr(path, 4096)?;
-    let argv = read_str_array(argv)?;
-    let envp = read_str_array(envp)?;
+    let mut room = ARG_MAX;
+    let argv = read_str_array(argv, 8, &mut room)?;
+    let envp = read_str_array(envp, 8, &mut room)?;
     process::execve(f, &path, argv, envp).map(|_| 0)
 }
 

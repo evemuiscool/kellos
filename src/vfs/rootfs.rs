@@ -67,6 +67,11 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
             tmpfs::add_static(&bin, a, 0o755, bb);
         }
     }
+    // Scripts start with `#!/usr/bin/env sh` (libtoolize), `#!/usr/bin/env python3` and
+    // the like: env is BusyBox's /bin/env.
+    if usr_bin.ops.lookup(&usr_bin, "env").ok().flatten().is_none() && bin.ops.lookup(&bin, "env").ok().flatten().is_some() {
+        tmpfs::add_symlink(&usr_bin, "env", "/bin/env");
+    }
     let has_bash = programs.iter().any(|(n, _)| *n == "bash");
     let motd: &'static [u8] = if has_bash {
         b"Welcome to Kellos! Programs live in /bin (try: ls /bin).\n\
