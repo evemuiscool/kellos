@@ -27,6 +27,8 @@ package (or to none) and removes packages that others need.
 | `gcc` | native GCC 14 and binutils (C, C++), with `libstdc++` for the programs it builds | static (Kellos) |
 | `curl` | curl 8 over OpenSSL, and libcurl for building programs (`pkg-config --static --libs libcurl`) | kellos |
 | `make`, `cmake`, `ninja`, `pkgconf` | GNU make, CMake (Kellos is Linux to it), Ninja, pkg-config | kellos |
+| `perl` | Perl 5.44 with its XS modules; CPAN installs to `/usr/local` | kellos |
+| `autoconf`, `automake`, `libtool`, `m4`, `bison`, `flex`, `patch`, `diffutils` | what `./configure && make` and `autoreconf` need | kellos |
 | `firefox` | Debian's Firefox ESR | glibc |
 | `git` | Debian's git | glibc |
 | `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
@@ -112,6 +114,12 @@ port. Without the toolchain, it builds a static Linux (glibc) kpkg instead.
 | `/var/lib/kpkg/installed/<name>.json` | each installed package: version, files, conffile sums |
 | `/var/cache/kpkg/` | downloaded packages (`kpkg clean`) |
 
+Source tarballs build on Kellos with `./configure && make`. Kellos's `uname` says
+`kellos`, which GNU's `config.guess` doesn't know yet: the gcc package's
+`/opt/gcc/share/config.site` (set as `CONFIG_SITE` by `/etc/profile.d/gcc.sh`) tells
+configure scripts the build system is `x86_64-pc-linux-musl`, and automake's
+`config.guess` knows Kellos for projects set up with `autoreconf -i`.
+
 ## Making packages
 
 The package format, recipes, `pkg-build.sh` and signing are documented in kpkg's own
@@ -133,6 +141,8 @@ it. `cargo test --test pkg_python` installs Python, then tries its extension mod
 `/usr/local` and out again) and a venv. `cargo test --test pkg_devtools` installs GCC, curl, make,
 CMake, Ninja and pkgconf, then builds C and C++ projects with them (make, CMake with
 Ninja and with make, a libcurl program through pkg-config). `cargo test --test
-pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
+pkg_buildtools` installs Perl and the GNU build tools, builds an XS module, a
+bison/flex program and an autotools project with a libtool library, and GNU hello from
+its release tarball. `cargo test --test pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
 from the kpkg checkout's recipes, built with this tree (`KELLOS`). kpkg's own unit
 tests (versions, path rules, signatures, URLs) are in its repository.
