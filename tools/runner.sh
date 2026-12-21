@@ -290,7 +290,7 @@ GPT
           fi ;;
       esac
       bash "$P/test/tls.sh" "$ROOT/target/pkg-tls" 10.0.2.100
-      pkg_img="$OUT/pkg-run.img"
+      pkg_img="$OUT/pkg-run-$name.img"
       rm -f "$pkg_img"
       truncate -s $(( (pkg_sectors + 4096) * 512 )) "$pkg_img"
       printf 'label: gpt\nfirst-lba: 2048\nstart=2048, size=%s, type=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC, name="KELLOS-DATA"\n' "$pkg_sectors" |
@@ -371,7 +371,14 @@ GPT
       # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
       mem=256M
       rm -f "$ROOT/target/test-swap.img"
-      truncate -s 512M "$ROOT/target/test-swap.img" ;;
+      truncate -s 512M "$ROOT/target/test-swap.img"
+      # Room for a 64 MiB swap file, which the test disk as build.rs makes it hasn't.
+      rust_img="$ROOT/target/test-swapfile.img"
+      cp --sparse=always "$ROOT/target/test-disk.img" "$rust_img"
+      if [ "$(stat -c %s "$rust_img")" -lt $((256 << 20)) ]; then
+        truncate -s 256M "$rust_img"
+        PATH="$PATH:/sbin:/usr/sbin" resize2fs -f "$rust_img" >/dev/null 2>&1
+      fi ;;
   esac
 fi
 smp="${KELLOS_SMP:-4}"
@@ -494,7 +501,7 @@ if $test_mode; then
           -device usb-storage,bus=xhci.0,port=1,drive=stick) ;;
     pkg*)
       q+=(-device qemu-xhci,id=xhci
-          -drive "file=$OUT/pkg-run.img,if=none,id=stick,format=raw,cache=unsafe"
+          -drive "file=$OUT/pkg-run-$name.img,if=none,id=stick,format=raw,cache=unsafe"
           -device usb-storage,bus=xhci.0,port=1,drive=stick
           -netdev "user,id=net0,guestfwd=tcp:10.0.2.100:443-cmd:socat - TCP:127.0.0.1:$pkg_port" -device e1000,netdev=net0) ;;
     persist*)
@@ -607,10 +614,10 @@ if [ "$rc" = 33 ]; then
               || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
     pkg*)
       # The test unmounts the stick at its end: the partition must be clean.
-      dd if="$OUT/pkg-run.img" of="$OUT/pkg-check.img" bs=512 skip=2048 count="$pkg_sectors" status=none
-      PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$OUT/pkg-check.img" \
+      dd if="$OUT/pkg-run-$name.img" of="$OUT/pkg-check-$name.img" bs=512 skip=2048 count="$pkg_sectors" status=none
+      PATH="$PATH:/sbin:/usr/sbin" e2fsck -fn "$OUT/pkg-check-$name.img" \
         || { echo "runner: $name: the data partition is not clean after kpkg's work" >&2; exit 1; }
-      rm -f "$OUT/pkg-check.img" ;;
+      rm -f "$OUT/pkg-check-$name.img" "$OUT/pkg-run-$name.img" ;;
     fat*) "$ROOT/tools/fatcheck.sh" "$ROOT/target/test-fat.img" || { echo "runner: $name: the FAT partitions are not as the test left them" >&2; exit 1; } ;;
     selfhost*)
       # The kernel Kellos built: off the disk, into a boot image, and booted.
