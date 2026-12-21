@@ -18,6 +18,14 @@ static long sigmask(int how, unsigned long set) {
     return old;
 }
 
+/* ppoll (271) or pselect6 (270) on nothing for `ms`, with `mask` blocked meanwhile. */
+static long wait_masked(int nr, long ms, unsigned long *mask) {
+    long ts[2] = { ms / 1000, ms % 1000 * 1000000 };
+    unsigned long arg[2] = { (unsigned long)mask, 8 };
+    if (nr == 271) return syscall6(271, 0, 0, (long)ts, (long)mask, 8, 0);
+    return syscall6(270, 0, 0, 0, 0, (long)ts, (long)arg);
+}
+
 static volatile int got[65];
 static volatile double fp_in_handler;
 static void handler(int sig) {
@@ -65,6 +73,27 @@ int main(void) {
     int fds[2]; pipe(fds);
     r = read(fds[0], &c, 1); /* nobody writes: the alarm interrupts it */
     check("blocking read interrupted with EINTR", r == -4 && got[14] == 2);
+
+    /* The way to wait for a signal without a race: blocked, except in ppoll/pselect. */
+    unsigned long usr1 = 1UL << (10 - 1), none = 0;
+    for (int nr = 270; nr <= 271; nr++) {
+        print(nr == 271 ? "ppoll:\n" : "pselect6:\n");
+        sigmask(0, usr1);
+        got[10] = 0;
+        kill(getpid(), 10);
+        check("without a mask, a blocked signal doesn't interrupt", wait_masked(nr, 50, 0) == 0 && got[10] == 0);
+        check("nor when the mask blocks it too", wait_masked(nr, 50, &usr1) == 0 && got[10] == 0);
+        check("a pending signal the mask lets in: handler and EINTR", wait_masked(nr, 5000, &none) == -4 && got[10] == 1);
+        check("the old mask is back", sigmask(0, 0) & usr1);
+        long parent = getpid(), p = fork();
+        if (p == 0) { long ts[2] = { 0, 200000000 }; syscall3(35 /* nanosleep */, (long)ts, 0, 0); kill(parent, 10); exit(0); }
+        on(17, 0);
+        check("one that comes while waiting, too", wait_masked(nr, 5000, &none) == -4 && got[10] == 2);
+        while (wait4(p, &st, 0, 0) == -4) {}
+        kill(getpid(), 10);
+        sigmask(1, usr1); getpid();
+        check("and unblocking delivers again", got[10] == 3);
+    }
 
     print(fails ? "SIGNAL TESTS FAILED\n" : "all signal tests passed\n");
     return fails;

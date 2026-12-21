@@ -180,7 +180,7 @@ fn fcntl(fd: u32, cmd: u32, arg: u32) -> SysResult {
 
 /// select: descriptor sets are arrays of 32-bit words, and so may end halfway through a
 /// 64-bit one. `t`: the timeout, converted already.
-fn select(s: &mut Scratch, call: u64, n: u32, sets: [u32; 3], t: u64) -> SysResult {
+fn select(s: &mut Scratch, call: u64, n: u32, sets: [u32; 3], t: u64, mask: u32) -> SysResult {
     if n as i32 <= -1 { return Err(EINVAL); }
     let bytes = n.min(64 * 1024).div_ceil(32) as u64 * 4;
     let mut p = [0u64; 3];
@@ -190,7 +190,12 @@ fn select(s: &mut Scratch, call: u64, n: u32, sets: [u32; 3], t: u64) -> SysResu
         b.resize(b.len().next_multiple_of(8), 0);
         *to = s.put_bytes(&b)?;
     }
-    let r = native(call, [n as u64, p[0], p[1], p[2], t, 0])?;
+    // pselect6: the signal mask's address and size, in 32 bits.
+    let mask = match mask {
+        0 => 0,
+        m => { let [p, size]: [u32; 2] = read_user(m as u64)?; s.put_bytes(&[(p as u64).to_le_bytes(), (size as u64).to_le_bytes()].concat())? }
+    };
+    let r = native(call, [n as u64, p[0], p[1], p[2], t, mask])?;
     for (&from, &to) in p.iter().zip(&sets) { if to != 0 { copy_to_user(to as u64, &user_bytes(from, bytes)?)?; } }
     Ok(r)
 }
@@ -482,10 +487,10 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
         82 => {
             let [n, r, w, e, t]: [u32; 5] = read_user(w[0])?;
             let t = time_in(s, t)?;
-            select(s, nr::SELECT, n, [r, w, e], t)
+            select(s, nr::SELECT, n, [r, w, e], t, 0)
         }
-        142 => { let t = time_in(s, a4)?; select(s, nr::SELECT, a0, [a1, a2, a3], t) }
-        308 => { let t = time_in(s, a4)?; select(s, nr::PSELECT6, a0, [a1, a2, a3], t) }
+        142 => { let t = time_in(s, a4)?; select(s, nr::SELECT, a0, [a1, a2, a3], t, 0) }
+        308 => { let t = time_in(s, a4)?; select(s, nr::PSELECT6, a0, [a1, a2, a3], t, w[5] as u32) }
         309 => { let t = time_in(s, a2)?; native(nr::PPOLL, [w[0], w[1], t, w[3], w[4], 0]) }
         90 => {
             let m: [u32; 6] = read_user(w[0])?;

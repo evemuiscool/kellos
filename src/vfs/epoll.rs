@@ -401,11 +401,7 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
     let ms_deadline = |t: u64| -> Option<u64> {
         if (t as i32) < 0 { None } else { Some(crate::time::monotonic_ns().saturating_add(t as i32 as u64 * 1_000_000)) }
     };
-    let sigmask = |p: u64, size: u64| -> core::result::Result<Option<u64>, i64> {
-        if p == 0 { return Ok(None); }
-        if size != 8 { return Err(EINVAL); }
-        read_user::<u64>(p).map(Some)
-    };
+    let sigmask = super::syscalls::read_sigmask;
     Some(match n {
         nr::EPOLL_CREATE => sys_epoll_create(a[0]),
         nr::EPOLL_CREATE1 => sys_epoll_create1(a[0]),

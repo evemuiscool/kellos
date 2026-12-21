@@ -134,7 +134,6 @@ pub fn getattr(i: &InodeRef) -> Result<Stat> {
 /// The file system calls: `None` for numbers that aren't one of them.
 pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
     let [a0, a1, a2, a3, a4, a5] = a;
-    let _ = a5;
     Some(match n {
         nr::READ => sys_read(a0, a1, a2),
         nr::WRITE => sys_write(a0, a1, a2),
@@ -228,7 +227,8 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
         nr::POLL => sys_poll(a0, a1, if (a2 as i32) < 0 { None } else { Some(a2 as i32 as u64) }), // int timeout
         nr::PPOLL => {
             let t = if a2 == 0 { None } else { match read_user::<[u64; 2]>(a2) { Ok(ts) => match crate::syscall::timespec_ns(ts) { Ok(ns) => Some(ns.div_ceil(1_000_000)), Err(e) => return Some(Err(e)) }, Err(e) => return Some(Err(e)) } };
-            sys_poll(a0, a1, t)
+            let mask = match read_sigmask(a3, a4) { Ok(m) => m, Err(e) => return Some(Err(e)) };
+            with_sigmask(mask, || sys_poll(a0, a1, t))
         }
         nr::SELECT | nr::PSELECT6 => {
             let t = if a4 == 0 { None } else {
@@ -241,7 +241,12 @@ pub fn dispatch(n: u64, a: [u64; 6]) -> Option<SysResult> {
                     Err(e) => return Some(Err(e)),
                 }
             };
-            sys_select(a0, a1, a2, a3, t)
+            // pselect6's sixth argument points at the mask's address and size.
+            let mask = if n == nr::SELECT || a5 == 0 { Ok(None) } else {
+                read_user::<[u64; 2]>(a5).and_then(|[p, size]| read_sigmask(p, size))
+            };
+            let mask = match mask { Ok(m) => m, Err(e) => return Some(Err(e)) };
+            with_sigmask(mask, || sys_select(a0, a1, a2, a3, t))
         }
         _ => return None,
     })
@@ -904,6 +909,24 @@ fn poll_wait(files: &[FileRef], timeout_ms: Option<u64>, mut ready: impl FnMut()
         !matches!(result, Ok(0))
     })?;
     result
+}
+
+/// The signal mask argument of ppoll, pselect6 and epoll_pwait; None if there is none.
+pub(crate) fn read_sigmask(p: u64, size: u64) -> core::result::Result<Option<u64>, i64> {
+    if p == 0 { return Ok(None); }
+    if size != 8 { return Err(EINVAL); }
+    read_user::<u64>(p).map(Some)
+}
+
+/// `wait` with `mask` blocked instead, if there is one. When a signal interrupted it,
+/// the mask stays for the way out of the system call, so that a signal only `mask` lets
+/// through gets its handler (which returns to the old mask).
+fn with_sigmask(mask: Option<u64>, wait: impl FnOnce() -> SysResult) -> SysResult {
+    let Some(m) = mask else { return wait() };
+    crate::signal::set_temporary_mask(m);
+    let r = wait();
+    if !matches!(r, Err(EINTR) | Err(ERESTARTNOHAND)) { crate::signal::restore_temporary_mask(); }
+    r
 }
 
 fn sys_poll(fds: u64, nfds: u64, timeout_ms: Option<u64>) -> SysResult {
