@@ -25,6 +25,8 @@ package (or to none) and removes packages that others need.
 | `rust` | the native Rust toolchain: rustc, cargo, rustdoc, rustfmt, std for `x86_64-unknown-kellos`, plus rust-src and `x86_64-unknown-none` (for building Kellos on Kellos) | kellos |
 | `python` | Python 3.13 and pip: ssl, ctypes, sqlite3, lzma, readline, curses and the rest of the standard library; `pip install` goes to `/usr/local` | kellos |
 | `gcc` | native GCC 14 and binutils (C, C++), with `libstdc++` for the programs it builds | static (Kellos) |
+| `curl` | curl 8 over OpenSSL, and libcurl for building programs (`pkg-config --static --libs libcurl`) | kellos |
+| `make`, `cmake`, `ninja`, `pkgconf` | GNU make, CMake (Kellos is Linux to it), Ninja, pkg-config | kellos |
 | `firefox` | Debian's Firefox ESR | glibc |
 | `git` | Debian's git | glibc |
 | `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
@@ -128,7 +130,9 @@ signing, a package changed after signing, and removing. `cargo test --test pkg_r
 installs the native Rust toolchain package, and builds and runs a cargo project with
 it. `cargo test --test pkg_python` installs Python, then tries its extension modules
 (TLS against the test server, ctypes, SQLite, compression), pip (a wheel into
-`/usr/local` and out again) and a venv. `cargo test --test pkg_apps` does GCC and
-Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
+`/usr/local` and out again) and a venv. `cargo test --test pkg_devtools` installs GCC, curl, make,
+CMake, Ninja and pkgconf, then builds C and C++ projects with them (make, CMake with
+Ninja and with make, a libcurl program through pkg-config). `cargo test --test
+pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
 from the kpkg checkout's recipes, built with this tree (`KELLOS`). kpkg's own unit
 tests (versions, path rules, signatures, URLs) are in its repository.

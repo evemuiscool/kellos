@@ -185,7 +185,7 @@ GPT
       # with its list changed after signing; d: b with hello's package changed after
       # signing. a and b also hold hello-native (test/), a native Kellos program with
       # its own library.
-      case "$name" in pkg_rust*|pkg_apps*|pkg_python*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
+      case "$name" in pkg_rust*|pkg_apps*|pkg_python*|pkg_devtools*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
       [ -w /dev/kvm ] && use_kvm=1
       . "$ROOT/tools/lib/config.sh" "$ROOT"
@@ -209,6 +209,8 @@ GPT
       fi
       # pkg_apps*: native GCC and Firefox (recipes/{gcc,firefox}.sh) from
       # repository x; 4 GiB of RAM and a 3 GiB stick.
+      # pkg_devtools*: gcc, curl, make, cmake, ninja and pkgconf from repository v; 3 GiB
+      # of RAM and a 2 GiB stick.
       # pkg_python*: Python (recipes/python.sh) and ca-certificates from repository
       # p; 2 GiB of RAM and a 1 GiB stick.
       # pkg_rust*: the native Rust toolchain (recipes/rust.sh) from repository r,
@@ -223,6 +225,14 @@ GPT
             rm -rf "$pkg_repo/x"
             bash "$P/tools/pkg-build.sh" --out "$pkg_repo/x" --key "$pkg_key" "$P/recipes/gcc.sh" "$P/recipes/firefox.sh" >/dev/null \
               || { echo "runner: building the gcc and firefox packages failed" >&2; exit 1; }
+          fi ;;
+        pkg_devtools*)
+          mem=3G pkg_sectors=4186112 pkg_list=v
+          if [ ! -f "$pkg_repo/v/index.json" ] || [ -n "$(find "$P/recipes" "$P/tools/build-kellos-native.sh" "$KELLOS_TOOLCHAIN_DIR/native-gcc/bin/gcc" \
+               -newer "$pkg_repo/v/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/v"
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/v" --key "$pkg_key" "$P/recipes/ca-certificates.sh" "$P/recipes/gcc.sh" \
+              "$P"/recipes/{curl,make,cmake,ninja,pkgconf}.sh >/dev/null || { echo "runner: building the developer tool packages failed" >&2; exit 1; }
           fi ;;
         pkg_python*)
           mem=2G pkg_sectors=2093056 pkg_list=p
