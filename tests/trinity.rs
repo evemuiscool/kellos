@@ -126,3 +126,14 @@ fn huge_seek_offsets_do_not_overflow() { expect_ok(&["repro_lseek"]); }
 /// now it reads on into that message and stops after it, like Linux.
 #[test_case]
 fn unix_waitall_stops_at_message_boundaries() { expect_ok(&["repro_waitall"]); }
+
+/// A blocking send to a datagram AF_UNIX socket with a full queue that then stopped
+/// receiving (shutdown(SHUT_RD)) spun forever with interrupts off (syzkaller, "no output
+/// from test machine"); now EPIPE like Linux.
+#[test_case]
+fn unix_datagrams_to_a_shut_socket_fail() { expect_ok(&["repro_dgramshut"]); }
+
+/// PR_SET_PDEATHSIG was accepted and ignored, so a stopped test process outlived its
+/// sandbox and kept its TAP device (syzkaller, "tun: ioctl(TUNSETIFF) failed").
+#[test_case]
+fn parent_death_signals_are_sent() { expect_ok(&["repro_pdeath"]); }

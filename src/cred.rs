@@ -36,6 +36,9 @@ impl Cred {
     /// Is `gid` the filesystem group id or one of the supplementary groups (Linux's
     /// in_group_p)?
     pub fn in_group(&self, gid: u32) -> bool { self.fsgid == gid || self.groups.binary_search(&gid).is_ok() }
+
+    /// The ids the process acts with: changing one resets PR_SET_PDEATHSIG.
+    pub fn acting(&self) -> [u32; 4] { [self.euid, self.egid, self.fsuid, self.fsgid] }
 }
 
 // Capability numbers (linux/capability.h).
@@ -116,11 +119,17 @@ pub fn exec_creds(mode: u32, uid: u32, gid: u32, nosuid: bool) -> (Cred, [u64; 3
     })
 }
 
-/// prctl options about credentials: PR_GET_KEEPCAPS / PR_SET_KEEPCAPS.
+/// prctl options about credentials: PR_GET_KEEPCAPS / PR_SET_KEEPCAPS, and
+/// PR_SET_PDEATHSIG / PR_GET_PDEATHSIG, which a change of credentials resets.
 pub fn prctl(option: u64, a: [u64; 4]) -> Option<SysResult> {
+    const PR_SET_PDEATHSIG: u32 = 1;
+    const PR_GET_PDEATHSIG: u32 = 2;
     const PR_GET_KEEPCAPS: u32 = 7;
     const PR_SET_KEEPCAPS: u32 = 8;
     Some(match option as u32 {
+        PR_SET_PDEATHSIG if a[0] <= 64 => { process::with_current(|p| p.pdeath_sig = a[0] as u8); Ok(0) }
+        PR_SET_PDEATHSIG => Err(EINVAL),
+        PR_GET_PDEATHSIG => crate::syscall::write_user(a[0], process::with_current(|p| p.pdeath_sig) as u32).map(|_| 0),
         PR_GET_KEEPCAPS => Ok(with_cred(|c| c.keepcaps) as u64),
         PR_SET_KEEPCAPS if a[0] <= 1 => { with_cred(|c| c.keepcaps = a[0] == 1); Ok(0) }
         PR_SET_KEEPCAPS => Err(EINVAL),
@@ -144,7 +153,9 @@ fn set_ids(w: Which, f: impl FnOnce(&mut Cred, bool) -> SysResult) -> SysResult 
     process::with_current(|p| {
         let pr = privileged(p, w);
         let old = (p.cred.uid, p.cred.euid, p.cred.suid);
+        let act = p.cred.acting();
         let r = f(&mut p.cred, pr)?;
+        if p.cred.acting() != act { p.pdeath_sig = 0; }
         if matches!(w, Which::User) { fix_caps_setuid(p, old); }
         Ok(r)
     })
@@ -236,6 +247,7 @@ pub fn sys_setfsid(w: Which, id: u64) -> SysResult {
         let (r, e, s, fs) = ids(&mut pr.cred, w);
         let old = *fs;
         if id != KEEP && (p || [*r, *e, *s, *fs].contains(&id)) { *fs = id; }
+        if *fs != old { pr.pdeath_sig = 0; }
         if matches!(w, Which::User) { fix_caps_setfsuid(pr, old); }
         Ok(old as u64)
     })

@@ -445,6 +445,8 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
             None => return Err(if had_peer { ECONNREFUSED } else { ENOTCONN }),
         },
     };
+    // (No SIGPIPE for datagrams, here and below.)
+    if s.kind == SOCK_DGRAM && s.st.lock().shut & SEND_SHUTDOWN != 0 { return Err(EPIPE); }
     if s.kind != SOCK_STREAM && data.len() > target.st.lock().rcvbuf.max(DEFAULT_BUF) { return Err(EMSGSIZE); }
     // An empty write to a stream sends nothing, descriptors included (as on Linux).
     if s.kind == SOCK_STREAM && data.is_empty() { return Ok(0); }
@@ -455,8 +457,12 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
         // Room for the next piece? (Stream: any; messages: all of it, or an empty queue.)
         let r = {
             let mut ts = target.st.lock();
-            if ts.closed || (s.connection() && ts.shut & RCV_SHUTDOWN != 0) {
-                Err(if s.connection() { EPIPE } else { ECONNREFUSED })
+            // Every reason the wait below ends for must be dealt with here, or this loops
+            // forever: a datagram socket that stopped receiving counts too.
+            if ts.closed && !s.connection() {
+                Err(ECONNREFUSED)
+            } else if ts.closed || ts.shut & RCV_SHUTDOWN != 0 {
+                Err(EPIPE)
             } else {
                 let room = ts.rcvbuf.saturating_sub(ts.rx_bytes);
                 let n = if s.kind == SOCK_STREAM { room.min(left) } else { left };
@@ -478,7 +484,7 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
             }
         };
         match r {
-            Err(EPIPE) => { if sent > 0 { break; } sigpipe(flags); return Err(EPIPE); }
+            Err(EPIPE) if s.connection() => { if sent > 0 { break; } sigpipe(flags); return Err(EPIPE); }
             Err(e) => return Err(e),
             Ok(usize::MAX) => {
                 if nonblock { if sent > 0 { break; } return Err(EAGAIN); }

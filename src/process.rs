@@ -291,6 +291,8 @@ pub struct Process {
     pub kcov: Option<Arc<crate::kcov::Trace>>,
     /// prctl(PR_SET_NO_NEW_PRIVS): inherited, never cleared.
     pub no_new_privs: bool,
+    /// Signal to send this thread's process when its parent dies (PR_SET_PDEATHSIG); 0: none.
+    pub pdeath_sig: u8,
     /// User and group ids (see `cred`).
     pub cred: crate::cred::Cred,
 }
@@ -314,7 +316,7 @@ impl Process {
             start_tick: crate::task::timer::ticks(), umask: 0o022, child_wq: WaitQueue::new_arc(), sleep_timer: None, kthread: None,
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
-            caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false,
+            caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false, pdeath_sig: 0,
             cred: crate::cred::Cred::ROOT,
             #[cfg(kellos_kcov)]
             kcov: None,
@@ -1070,10 +1072,11 @@ pub fn exit_thread(wstatus: i32) -> ! {
             // parent).
             let init = INIT_PID.load(Ordering::Relaxed);
             let new_parent = if init != tgid && s.procs.contains_key(&init) { init } else { 0 };
-            let orphans: Vec<(Pid, bool)> = s.procs.values().filter(|p| p.ppid == tgid && p.tgid != tgid)
-                .map(|p| (p.pid, p.pid == p.tgid && p.sig.group.lock().stopped)).collect();
-            for &(o, stopped) in &orphans {
+            let orphans: Vec<(Pid, bool, u8)> = s.procs.values().filter(|p| p.ppid == tgid && p.tgid != tgid)
+                .map(|p| (p.pid, p.pid == p.tgid && p.sig.group.lock().stopped, p.pdeath_sig)).collect();
+            for &(o, stopped, pdeath) in &orphans {
                 s.procs.get_mut(&o).unwrap().ppid = new_parent;
+                if pdeath != 0 { s.send_signal(o, pdeath); }
                 // Orphaned stopped job: nobody is left to `fg` it (Linux: SIGHUP + SIGCONT).
                 if stopped {
                     s.send_signal(o, crate::signal::SIGHUP);
@@ -1485,6 +1488,7 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
         let c = current_pid();
         let p = s.procs.get_mut(&c).unwrap();
         p.name = basename(path);
+        if secure || p.cred.acting() != new_cred.acting() { p.pdeath_sig = 0; }
         p.cred = new_cred;
         p.caps = new_caps;
         p.strace = p.strace.max(strace);
