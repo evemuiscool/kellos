@@ -433,6 +433,13 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
             let new = times_in::<4>(s, a1)?;
             with_longs::<4>(s, a2, |old| native(nr::SETITIMER, [w[0], new, old, 0, 0, 0]))
         }
+        177 => { let t = time_in(s, a2)?; native(nr::RT_SIGTIMEDWAIT, [w[0], w[1], t, w[3], 0, 0]) }
+        259 => conv::timer_create(a0, a1, a2),
+        260 => {
+            let new = times_in::<4>(s, a2)?;
+            with_longs::<4>(s, a3, |old| native(nr::TIMER_SETTIME, [w[0], w[1], new, old, 0, 0]))
+        }
+        261 => with_longs::<4>(s, a1, |p| native(nr::TIMER_GETTIME, [w[0], p, 0, 0, 0, 0])),
         105 => with_longs::<4>(s, a1, |p| native(nr::GETITIMER, [w[0], p, 0, 0, 0, 0])),
         162 => { let t = time_in(s, a0)?; native(nr::NANOSLEEP, [t, 0, 0, 0, 0, 0]) }
         265 => with_longs::<2>(s, a1, |p| native(nr::CLOCK_GETTIME, [w[0], p, 0, 0, 0, 0])),

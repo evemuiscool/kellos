@@ -10,12 +10,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifndef KCLIB_STATIC
 #include <dlfcn.h>
@@ -129,6 +132,34 @@ static void plugin(void) {
 }
 #endif
 
+/* timer_create(SIGEV_THREAD) (the libc's thread sits in sigwaitinfo), sigwait. */
+static sem_t ticks;
+static void tick(union sigval v) { if (v.sival_int == 1234) sem_post(&ticks); }
+static void timers(void) {
+    struct sigevent e = { .sigev_notify = SIGEV_THREAD, .sigev_notify_function = tick, .sigev_value.sival_int = 1234 };
+    struct itimerspec s = { { 0, 10000000 }, { 0, 10000000 } }, cur;
+    timer_t t;
+    sem_init(&ticks, 0, 0);
+    int ok = timer_create(CLOCK_MONOTONIC, &e, &t) == 0;
+    CHECK(ok);
+    if (!ok) return;
+    CHECK(timer_settime(t, 0, &s, NULL) == 0);
+    for (int i = 0; i < 5; i++) {
+        struct timespec end;
+        clock_gettime(CLOCK_REALTIME, &end); end.tv_sec += 5;
+        CHECK(sem_timedwait(&ticks, &end) == 0);
+    }
+    CHECK(timer_gettime(t, &cur) == 0 && cur.it_interval.tv_nsec == 10000000);
+    CHECK(timer_delete(t) == 0);
+    sigset_t set;
+    int sig = 0;
+    sigemptyset(&set); sigaddset(&set, SIGTERM);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);
+    kill(getpid(), SIGTERM);
+    CHECK(sigwait(&set, &sig) == 0 && sig == SIGTERM);
+    printf("%s timers ok\n", self);
+}
+
 int main(int argc, char **argv) {
 #ifdef KCLIB_STATIC
     self = "kclibtest-static";
@@ -145,6 +176,7 @@ int main(int argc, char **argv) {
     CHECK(syscall(SYS_getpid) == getpid());
     file_io();
     threads();
+    timers();
 #ifndef KCLIB_STATIC
     plugin();
 #endif

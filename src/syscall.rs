@@ -133,6 +133,12 @@ pub mod nr {
     pub const GETITIMER: u64 = 36;
     pub const ALARM: u64 = 37;
     pub const SETITIMER: u64 = 38;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
+    pub const TIMER_CREATE: u64 = 222;
+    pub const TIMER_SETTIME: u64 = 223;
+    pub const TIMER_GETTIME: u64 = 224;
+    pub const TIMER_GETOVERRUN: u64 = 225;
+    pub const TIMER_DELETE: u64 = 226;
     pub const TKILL: u64 = 200;
     pub const TGKILL: u64 = 234;
     pub const PIPE: u64 = 22;
@@ -743,6 +749,12 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::ALARM => Ok(signal::set_alarm(a0.saturating_mul(1_000_000), 0).0.div_ceil(1_000_000)),
         nr::SETITIMER => sys_setitimer(a0, a1, a2),
         nr::GETITIMER => sys_getitimer(a0, a1),
+        nr::RT_SIGTIMEDWAIT => signal::sys_rt_sigtimedwait(a0, a1, a2, a3),
+        nr::TIMER_CREATE => crate::posix_timers::sys_timer_create(a0, a1, a2),
+        nr::TIMER_SETTIME => crate::posix_timers::sys_timer_settime(a0, a1, a2, a3),
+        nr::TIMER_GETTIME => crate::posix_timers::sys_timer_gettime(a0, a1),
+        nr::TIMER_GETOVERRUN => crate::posix_timers::sys_timer_getoverrun(a0),
+        nr::TIMER_DELETE => crate::posix_timers::sys_timer_delete(a0),
         nr::TKILL => sys_tgkill(None, a0, a1),
         nr::TGKILL => sys_tgkill(Some(a0), a1, a2),
         nr::SCHED_YIELD => { process::schedule(); Ok(0) }

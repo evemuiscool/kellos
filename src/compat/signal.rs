@@ -143,6 +143,17 @@ fn restore_fpu(b: &[u8; FP_SIZE]) {
 
 // ---------------- delivery ----------------
 
+/// A 64-bit siginfo_t as the 32-bit one.
+pub fn siginfo32(sig: u8, info: &[u64; 16]) -> [u32; 32] {
+    let mut i = [0u32; 32];
+    // si_signo, si_errno, si_code; for SIGSYS si_call_addr, si_syscall, si_arch; for a
+    // timer si_timerid, si_overrun, si_value.
+    (i[0], i[1], i[2]) = (info[0] as u32, (info[0] >> 32) as u32, info[1] as u32);
+    if sig == SIGSYS { (i[3], i[4], i[5]) = (info[2] as u32, info[3] as u32, (info[3] >> 32) as u32); }
+    else if i[2] as i32 == signal::SI_TIMER { (i[3], i[4], i[5]) = (info[2] as u32, (info[2] >> 32) as u32, info[3] as u32); }
+    i
+}
+
 fn die(sig: u8, why: &str) -> ! {
     crate::serial_println!("[proc] pid {}: 32-bit signal {}: {}", process::current_pid(), sig, why);
     process::exit_current(process::signaled(SIGSEGV))
@@ -172,13 +183,9 @@ pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u6
     let restorer = |default: u64| if a.flags & SA_RESTORER != 0 && a.restorer != 0 { a.restorer as u32 } else { default as u32 };
     let (info_at, uc_at) = (at + core::mem::offset_of!(RtSigFrame, info) as u64, at + core::mem::offset_of!(RtSigFrame, uc_flags) as u64);
     let r = copy_to_user(fp, &save_fpu()).and_then(|()| if rt {
-        let mut i = [0u32; 32];
-        // si_signo, si_errno, si_code; for SIGSYS si_call_addr, si_syscall, si_arch.
-        (i[0], i[1], i[2]) = (info[0] as u32, (info[0] >> 32) as u32, info[1] as u32);
-        if sig == SIGSYS { (i[3], i[4], i[5]) = (info[2] as u32, info[3] as u32, (info[3] >> 32) as u32); }
         write_user(at, RtSigFrame {
             pretcode: restorer(if kellos { TRAMP_KELLOS } else { TRAMP_RT_SIGRETURN }),
-            sig: sig as u32, pinfo: info_at as u32, puc: uc_at as u32, info: i,
+            sig: sig as u32, pinfo: info_at as u32, puc: uc_at as u32, info: siginfo32(sig, &info),
             uc_flags: 0, uc_link: 0, uc_stack: [0, 2 /* SS_DISABLE */, 0],
             mc: sc, sigmask: [old_mask as u32, (old_mask >> 32) as u32],
             retcode: [0xb8, 173, 0, 0, 0, 0xcd, 0x80, 0], // how gdb knows the frame

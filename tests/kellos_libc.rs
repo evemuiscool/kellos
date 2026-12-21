@@ -67,6 +67,7 @@ fn dynamic_program_is_kellos() {
     expect(&out, &["kclibtest self abi=kellos interp=/lib/ld-kellos-x86_64.so.1\n",
                    "kclibtest file io ok\n",
                    "kclibtest threads ok: 4 threads, counter 40000, 4 saw abi=kellos\n",
+                   "kclibtest timers ok\n",
                    "kclibtest dlopen ok: kplugin_compute(6)=19,20, built for kellos libc\n",
                    "kclibtest child abi=kellos\n",
                    "kclibtest all ok\nexit=0"]);
@@ -81,6 +82,7 @@ fn static_program_is_kellos() {
     expect(&out, &["kclibtest-static self abi=kellos interp=none\n",
                    "kclibtest-static file io ok\n",
                    "kclibtest-static threads ok: 4 threads, counter 40000, 4 saw abi=kellos\n",
+                   "kclibtest-static timers ok\n",
                    "kclibtest-static child abi=kellos\n",
                    "kclibtest-static all ok\nexit=0"]);
     assert!(!out.contains("FAIL") && !out.contains("abi=linux"), "{}", out);

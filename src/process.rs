@@ -1083,7 +1083,9 @@ pub fn exit_thread(wstatus: i32) -> ! {
                 if let Some(np) = s.procs.get(&new_parent) { let q = np.child_wq.clone(); s.defer_wake(&q); }
             }
             let p = &s.procs[&cur];
-            p.sig.group.lock().alarm = None;
+            let mut g = p.sig.group.lock();
+            g.alarm = None;
+            g.timers.clear();
         }
         let p = s.procs.get_mut(&cur).unwrap();
         p.state = if leader { State::Zombie(wstatus) } else { State::Dead };

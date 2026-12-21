@@ -129,6 +129,7 @@
 125  capget                       125
 126  capset                       126
 127  rt_sigpending                127
+128  rt_sigtimedwait              128
 130  rt_sigsuspend                130
 131  sigaltstack                  compat
 132  utime                        132
@@ -188,6 +189,7 @@
 218  set_tid_address              218
 219  restart_syscall              219
 221  fadvise64                    221     ullu
+222  timer_create                 compat
 223  timer_settime                223
 224  timer_gettime                224
 225  timer_getoverrun             225

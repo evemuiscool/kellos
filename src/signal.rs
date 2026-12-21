@@ -6,6 +6,7 @@
 //! default "terminate" actions. So a handler for a signal sent to a process that is
 //! spinning without making system calls runs at its next system call: blocking
 //! calls (read, wait4, nanosleep, ...) are interrupted with EINTR.
+use crate::posix_timers::{self, Notify, PosixTimer, TimerInfo};
 use crate::process::{self, Process};
 use crate::syscall::errno::*;
 use crate::syscall::{self, SyscallFrame};
@@ -65,6 +66,9 @@ pub struct SigGroup {
     /// (alarm_dequeued), like Linux's dequeue_signal: re-arming from the timer softirq
     /// let a 1 µs interval refire forever and starve the CPU.
     pub alarm_wait: bool,
+    /// timer_create's timers, and the id to try for the next one.
+    pub timers: alloc::vec::Vec<PosixTimer>,
+    pub next_timer: i32,
     /// Job control: stopped by a stop signal (every thread parks until SIGCONT / SIGKILL).
     pub stopped: bool,
     /// For the parent's wait4: stopped by this signal (WUNTRACED) / continued (WCONTINUED),
@@ -83,7 +87,7 @@ pub type SigGroupRef = alloc::sync::Arc<crate::sync::SpinLock<SigGroup>>;
 impl SigGroup {
     fn new(actions: [SigAction; 64]) -> SigGroupRef {
         alloc::sync::Arc::new(crate::sync::SpinLock::new(SigGroup {
-            actions, pending: 0, alarm: None, alarm_wait: false, stopped: false, stop_report: None, cont_report: false, group_exit: None,
+            actions, pending: 0, alarm: None, alarm_wait: false, timers: alloc::vec::Vec::new(), next_timer: 0, stopped: false, stop_report: None, cont_report: false, group_exit: None,
             sfd_wq: crate::sync::WaitQueue::new_arc(),
         }))
     }
@@ -141,17 +145,22 @@ impl SigState {
         (self.pending | g.pending) & bit(SIGKILL) != 0 || g.group_exit.is_some()
     }
 
-    /// What execve keeps: ignored signals stay ignored, handlers go back to default.
+    /// What execve keeps: ignored signals stay ignored, handlers go back to default,
+    /// timer_create's timers are gone.
     pub fn exec_reset(&mut self) {
-        for a in self.group.lock().actions.iter_mut() {
+        let mut g = self.group.lock();
+        for a in g.actions.iter_mut() {
             if a.handler != SIG_IGN { *a = SigAction::default(); }
         }
+        g.timers.clear();
+        drop(g);
         self.saved_mask = None;
     }
 }
 
 /// Make `sig` pending for `p`'s whole process, or (`thread`) for `p` alone, unless it
-/// would be ignored. Returns whether it was queued.
+/// would be ignored (a blocked signal never is, like on Linux: sigwait or a signalfd may
+/// want it). Returns whether it was queued.
 pub fn post(p: &mut Process, sig: u8, thread: bool) -> bool {
     if sig == 0 || sig > 64 { return false; }
     let grp = p.sig.group.clone();
@@ -170,19 +179,61 @@ pub fn post(p: &mut Process, sig: u8, thread: bool) -> bool {
         p.sig.pending &= !bit(SIGCONT);
     }
     let a = g.actions[sig as usize - 1];
-    if sig != SIGKILL && (a.handler == SIG_IGN || (a.handler == SIG_DFL && default_ignores(sig))) { return false; }
+    let blocked = p.sig.blocked & bit(sig) != 0;
+    if sig != SIGKILL && !blocked && (a.handler == SIG_IGN || (a.handler == SIG_DFL && default_ignores(sig))) { return false; }
     if thread { p.sig.pending |= bit(sig); } else { g.pending |= bit(sig); }
     true
 }
 
-enum Next { Nothing, Kill(u8), Stop(u8), Park, Zap, Handler(u8, SigAction) }
+/// A signal taken from a pending set: what its siginfo says if a timer sent it, and the
+/// expiry to arm the alarm timer for (`arm_alarm`, with no locks held).
+struct Taken { sig: u8, timer: Option<TimerInfo>, rearm: Option<u64> }
+
+/// Take `sig`, pending for the thread itself (`own`) or its process.
+fn take_pending(p: &mut SigState, g: &mut SigGroup, sig: u8, own: bool) -> Taken {
+    let target = if own { Notify::Thread(process::current_pid()) } else { Notify::Process };
+    let (timer, mut rearm, more) = posix_timers::dequeued(g, sig, target);
+    if !more { if own { p.pending &= !bit(sig); } else { g.pending &= !bit(sig); } }
+    if sig == SIGALRM && timer.is_none() { rearm = alarm_dequeued(g); }
+    Taken { sig, timer, rearm }
+}
+
+/// Take one pending signal in `mask` from the current thread, its own first, then its
+/// process's, whatever its action (signalfd, sigtimedwait).
+pub fn take_in(mask: u64) -> Option<(u8, Option<TimerInfo>)> {
+    let t = process::with_current(|p| {
+        let grp = p.sig.group.clone();
+        let mut g = grp.lock();
+        let own = p.sig.pending & mask != 0;
+        let d = if own { p.sig.pending & mask } else { g.pending & mask };
+        if d == 0 { return None; }
+        Some(take_pending(&mut p.sig, &mut g, d.trailing_zeros() as u8 + 1, own))
+    })?;
+    if let Some(at) = t.rearm { arm_alarm(at); }
+    Some((t.sig, t.timer))
+}
+
+/// siginfo_t: SI_USER without details, or SI_TIMER.
+fn siginfo(sig: u8, timer: Option<TimerInfo>) -> [u64; 16] {
+    let mut i = [0u64; 16];
+    i[0] = sig as u64; // si_signo, si_errno
+    if let Some(t) = timer {
+        i[1] = SI_TIMER as u32 as u64; // si_code
+        i[2] = t.id as u32 as u64 | (t.overrun as u32 as u64) << 32; // si_timerid, si_overrun
+        i[3] = t.value; // si_value
+    }
+    i
+}
+pub const SI_TIMER: i32 = -2;
+
+enum Next { Nothing, Kill(u8), Stop(u8), Park, Zap, Handler(u8, SigAction, Option<TimerInfo>) }
 
 /// Take the next deliverable signal: default actions are resolved here (ignored ones
 /// are dropped), a handled one is returned (and removed from pending only if `take`).
 /// With `keep_fatal` one that kills the process stays pending too, for `deliver`.
 /// Thread-directed signals come first, like Linux.
 fn next_signal(take: bool, keep_fatal: bool) -> Next {
-    let mut rearm = None;
+    let mut rearm: Option<u64> = None;
     let next = process::with_sched(|s| {
         let cur = process::current_pid();
         let p = s.procs.get_mut(&cur).unwrap();
@@ -201,14 +252,14 @@ fn next_signal(take: bool, keep_fatal: bool) -> Next {
             let sig = d.trailing_zeros() as u8 + 1;
             let a = g.actions[sig as usize - 1];
             let handled = sig != SIGKILL && a.handler != SIG_DFL && a.handler != SIG_IGN;
-            if handled && !take { return Next::Handler(sig, a); }
+            if handled && !take { return Next::Handler(sig, a, None); }
             let fatal = sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig) && !is_stop(sig));
             if fatal && keep_fatal { return Next::Kill(sig); }
-            if own { p.sig.pending &= !bit(sig); } else { g.pending &= !bit(sig); }
-            if sig == SIGALRM { rearm = alarm_dequeued(&mut g); }
+            let t = take_pending(&mut p.sig, &mut g, sig, own);
+            rearm = rearm.into_iter().chain(t.rearm).min();
             if handled {
                 if a.flags & SA_RESETHAND != 0 { g.actions[sig as usize - 1] = SigAction::default(); }
-                return Next::Handler(sig, a);
+                return Next::Handler(sig, a, t.timer);
             }
             if is_stop(sig) && a.handler == SIG_DFL { return Next::Stop(sig); }
             if fatal { return Next::Kill(sig); }
@@ -342,7 +393,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         let n = next_signal(true, false);
         if !act(&n) { break n; }
     };
-    let Next::Handler(sig, a) = next else {
+    let Next::Handler(sig, a, timer) = next else {
         // Nothing to run: rt_sigsuspend's temporary mask ends here.
         process::with_current(|p| if let Some(m) = p.sig.saved_mask.take() { p.sig.blocked = m });
         if restart { f.rcx -= 2; return f.rax; }
@@ -354,9 +405,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         true => ((-EINTR) as u64, f.rcx),
         false => (ret, f.rcx),
     };
-    let mut info = [0u64; 16];
-    info[0] = sig as u64; // si_signo (si_errno, si_code = 0: SI_USER)
-    push_frame(f, sig, a, ret, rip, info)
+    push_frame(f, sig, a, ret, rip, siginfo(sig, timer))
 }
 
 /// A seccomp filter trapped the system call in `f`: run the SIGSYS handler, which finds
@@ -496,7 +545,7 @@ pub fn set_action(sig: u64, new: Option<SigAction>) -> Result<SigAction, i64> {
     if sig == 0 || sig > 64 { return Err(EINVAL); }
     let sig = sig as u8;
     if new.is_some() && (sig == SIGKILL || sig == SIGSTOP) { return Err(EINVAL); }
-    Ok(process::with_current(|p| {
+    let (old, rearm) = process::with_current(|p| {
         let grp = p.sig.group.clone();
         let mut g = grp.lock();
         let slot = &mut g.actions[sig as usize - 1];
@@ -505,13 +554,17 @@ pub fn set_action(sig: u64, new: Option<SigAction>) -> Result<SigAction, i64> {
             *slot = n;
             // Setting a signal to be ignored discards it if pending (POSIX; only this
             // thread's own pending set is looked at, plus the process's).
-            if n.handler == SIG_IGN || (n.handler == SIG_DFL && default_ignores(sig)) {
+            let ignored = n.handler == SIG_IGN || (n.handler == SIG_DFL && default_ignores(sig));
+            if ignored {
                 p.sig.pending &= !bit(sig);
                 g.pending &= !bit(sig);
             }
+            return (old, posix_timers::action_changed(&mut g, sig, ignored));
         }
-        old
-    }))
+        (old, None)
+    });
+    if let Some(at) = rearm { arm_alarm(at); }
+    Ok(old)
 }
 
 pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, size: u64) -> Result<u64, i64> {
@@ -559,6 +612,30 @@ pub fn sys_sigsuspend(mask: Option<u64>) -> Result<u64, i64> {
     }
 }
 
+/// rt_sigtimedwait (sigwait, sigwaitinfo): take a pending signal in `set` without running
+/// a handler, waiting for one until the timeout (null: for ever; EAGAIN). They count as
+/// blocked meanwhile. Another signal's handler ends the wait: EINTR.
+pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> Result<u64, i64> {
+    if size != 8 { return Err(EINVAL); }
+    let set = syscall::read_user::<u64>(set)? & !UNBLOCKABLE;
+    let timeout = if timeout == 0 { None } else { Some(syscall::timespec_ns(syscall::read_user(timeout)?)?) };
+    let mut got = take_in(set);
+    if got.is_none() && timeout != Some(0) {
+        let (q, blocked) = process::with_current(|p| (p.sig.group.lock().sfd_wq.clone(), p.sig.blocked));
+        set_temporary_mask(blocked | set);
+        let deadline = timeout.map(|ns| crate::time::monotonic_ns().saturating_add(ns));
+        process::wait_interruptible(&[&q], deadline, EINTR, || { got = take_in(set); got.is_some() })?;
+        restore_temporary_mask();
+    }
+    let (sig, timer) = got.ok_or(EAGAIN)?;
+    if info != 0 {
+        let i = siginfo(sig, timer);
+        if crate::compat::current_is_32bit() { syscall::write_user(info, crate::compat::signal::siginfo32(sig, &i))?; }
+        else { syscall::write_user(info, i)?; }
+    }
+    Ok(sig as u64)
+}
+
 /// setitimer(ITIMER_REAL) / alarm(): SIGALRM after a delay (µs), then every
 /// `interval_us` if non-zero. Returns the previous (time left, interval) in µs.
 /// `SigState::alarm` holds (deadline, interval) in monotonic ns; one kernel timer is
@@ -599,7 +676,7 @@ pub fn alarm_dequeued(g: &mut SigGroup) -> Option<u64> {
     Some(at)
 }
 
-/// Arm the alarm timer for `at` (signalfd's dequeue path).
+/// Arm the alarm timer for `at`, if it isn't armed for something earlier.
 pub fn arm_alarm(at: u64) { alarm_timer().mod_timer_earlier(at); }
 
 /// The alarm timer, and the deadline it is armed for.
@@ -619,17 +696,25 @@ fn alarm_timer() -> &'static AlarmTimer {
     T.call_once(|| AlarmTimer { t: crate::timer::Timer::new("alarms", fire_alarms), at: core::sync::atomic::AtomicU64::new(0) })
 }
 
-/// Timer callback (softirq): send SIGALRM for every expired alarm, re-arm intervals,
-/// and re-arm the timer for the next one.
+/// Timer callback (softirq): send SIGALRM for every expired alarm and the signals of
+/// expired POSIX timers, and re-arm the timer for the next one.
 fn fire_alarms() {
     let now = crate::time::monotonic_ns();
     let next = process::with_sched(|s| {
         let mut due = alloc::vec::Vec::new();
         let mut next = u64::MAX;
+        let mut timers = alloc::vec::Vec::new();
         // One alarm per process: look at each group once, through its leader (which
         // stays in the table, maybe as a zombie, while any thread lives).
         for p in s.procs.values_mut().filter(|p| p.pid == p.tgid) {
             let mut g = p.sig.group.lock();
+            for t in g.timers.iter_mut() {
+                match t.due() {
+                    Some(at) if now >= at => if t.expire() { timers.push((p.pid, t.notify, t.signo)); },
+                    Some(at) => next = next.min(at),
+                    None => {}
+                }
+            }
             if let Some((at, iv)) = g.alarm {
                 if g.alarm_wait { continue; }
                 if now >= at {
@@ -644,6 +729,13 @@ fn fire_alarms() {
         // An ignored SIGALRM is never dequeued: the periodic alarm then stays stopped, as
         // on Linux, until setitimer/alarm sets it again.
         for pid in due { s.send_signal(pid, SIGALRM); }
+        for (pid, to, sig) in timers {
+            let sent = match to { Notify::Thread(tid) => s.send_thread_signal(tid, sig), _ => s.send_signal(pid, sig) };
+            // Dropped (ignored): a periodic timer waits for that to change (action_changed).
+            if !sent { if let Some(p) = s.procs.get(&pid) {
+                p.sig.group.lock().timers.iter_mut().filter(|t| t.notify == to && t.signo == sig).for_each(|t| t.queued = false);
+            } }
+        }
         next
     });
     if next != u64::MAX { alarm_timer().mod_timer_earlier(next); }

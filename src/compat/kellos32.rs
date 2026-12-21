@@ -68,6 +68,7 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
             c.tls_desc = tls(c.flags, c.tls)?;
             process::clone(f, &c)
         }
+        nr::TIMER_CREATE => conv::timer_create(a0, a1, a2),
         nr::RT_SIGACTION => conv::rt_sigaction(a0, a1, a2, a3),
         nr::RT_SIGRETURN => Ok(sig32::rt_sigreturn(f)),
         nr::SIGALTSTACK => conv::sigaltstack(a0, a1),

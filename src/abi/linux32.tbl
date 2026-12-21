@@ -155,7 +155,7 @@
 174  rt_sigaction                 compat
 175  rt_sigprocmask               14
 176  rt_sigpending                127
-177  rt_sigtimedwait              128
+177  rt_sigtimedwait              compat
 178  rt_sigqueueinfo              129
 179  rt_sigsuspend                130
 180  pread64                      17      uuul
@@ -232,9 +232,9 @@
 256  epoll_wait                   232
 257  remap_file_pages             216
 258  set_tid_address              218
-259  timer_create                 222
-260  timer_settime                223
-261  timer_gettime                224
+259  timer_create                 compat
+260  timer_settime                compat
+261  timer_gettime                compat
 262  timer_getoverrun             225
 263  timer_delete                 226
 264  clock_settime                227
@@ -382,6 +382,7 @@
 417  recvmmsg_time64              compat
 418  mq_timedsend_time64          242
 419  mq_timedreceive_time64       243
+421  rt_sigtimedwait_time64       128
 422  futex_time64                 202
 423  sched_rr_get_interval_time64 148
 424  pidfd_send_signal            424

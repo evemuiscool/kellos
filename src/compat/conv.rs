@@ -177,6 +177,19 @@ pub fn vfork(f: &SyscallFrame) -> SysResult {
     process::clone(f, &process::CloneArgs { flags: CLONE_VM | CLONE_VFORK, exit_signal: signal::SIGCHLD, ..Default::default() })
 }
 
+/// timer_create: `struct sigevent` starts with a pointer-sized value.
+pub fn timer_create(clock: u32, event: u32, id: u32) -> SysResult {
+    let mut s = Scratch::new()?;
+    let event = match event {
+        0 => 0,
+        e => {
+            let [value, signo, notify, tid]: [u32; 4] = read_user(e as u64)?;
+            s.put([value, 0, signo, notify, tid, 0])?
+        }
+    };
+    native(nr::TIMER_CREATE, [clock as u64, event, id as u64, 0, 0, 0])
+}
+
 /// set_robust_list: the list itself has 32-bit links (`futex::exit_robust_list`).
 pub fn set_robust_list(head: u32, len: u32) -> SysResult {
     if len != 12 { return Err(EINVAL); }
