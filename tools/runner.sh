@@ -12,6 +12,7 @@
 #                             fullscreen window on a 4K monitor; default: 1280x800)
 #   KELLOS_SERIAL=stdio       QEMU -serial target for `cargo run` (e.g. file:serial.log)
 #   KELLOS_QEMU_EXTRA="..."   extra QEMU arguments
+#   KELLOS_KVM=1              run on the host's CPU (KVM), not an emulated one
 #   KELLOS_TEST_TIMEOUT=300   seconds before a test kernel is killed
 #   KELLOS_RAMDISK=file       load `file` as the bootloader ramdisk (mounted at /disk)
 #   KELLOS_DISK=file          data disk for `cargo run` (default disk.img; "none" = no disk)
@@ -367,6 +368,20 @@ GPT
       monitor_sock="$OUT/selfhost-monitor.sock" ;;
     wifi_card*) # a real card's timing (tools/wifi-test/card.sh)
       [ -w /dev/kvm ] && use_kvm=1 ;;
+    golang*)
+      # user/go/gotest on a copy of the test disk, if there is a Go compiler
+      # (tests/golang.rs). Nothing is downloaded: it uses only the standard library.
+      mem=1G
+      go=$(command -v go || { [ -x "$HOME/go/bin/go" ] && echo "$HOME/go/bin/go"; } || true)
+      if [ -n "$go" ]; then
+        rust_img="$ROOT/target/test-go.img"
+        (cd "$ROOT/user/go/gotest" && GOPATH="$ROOT/target/go/path" GOCACHE="$ROOT/target/go/cache" GOTOOLCHAIN=local \
+          GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 "$go" build -ldflags="-s -w" -trimpath -o "$ROOT/target/go/gotest" .) \
+          || { echo "runner: building user/go/gotest failed" >&2; exit 1; }
+        cp --sparse=always "$ROOT/target/test-disk.img" "$rust_img"
+        printf 'write %s gotest\nset_inode_field gotest mode 0100755\n' "$ROOT/target/go/gotest" |
+          PATH="$PATH:/sbin:/usr/sbin" debugfs -w -f - "$rust_img" >/dev/null 2>&1
+      fi ;;
     swap*)
       # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
       mem=256M
@@ -381,6 +396,7 @@ GPT
       fi ;;
   esac
 fi
+[ "${KELLOS_KVM:-0}" = 1 ] && use_kvm=1
 smp="${KELLOS_SMP:-4}"
 case "$name" in *_up-*|*_up) smp=1 ;; esac
 q=(qemu-system-x86_64 -m "$mem" -smp "$smp" -serial "$serial" -no-reboot)
