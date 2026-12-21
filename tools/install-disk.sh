@@ -145,6 +145,14 @@ fi
 # What must not change, checksummed now and after.
 read -r -a protect <<< "$PROTECT"
 sums_before="$(python3 -I "$PLAN" sums "$target" "${protect[@]}")"
+check_same() { # regions
+  local now was
+  now="$(python3 -I "$PLAN" sums "$target" "$@")"
+  was="$(grep -F -f <(printf '%s \n' "$@") <<< "$sums_before")"
+  [ "$was" = "$now" ] && return 0
+  diff <(echo "$was") <(echo "$now") >&2 || true
+  die "REGIONS THAT WERE TO STAY THE SAME CHANGED (above: byte offset:length). See docs/install.md, Recovery"
+}
 tbl_before="$(mktemp)" tbl_after="$(mktemp)"
 sfdisk -J "$target" > "$tbl_before"
 
@@ -243,6 +251,8 @@ fi
 esp_fill "$esp_mt" "$files" || die "copying the boot files failed"
 echo "EFI: $(cd "$files" && du -sh . | cut -f1) of boot files written (kernel, ramdisk, bootloader)"
 sync
+# Nothing that was to stay the same changed.
+check_same "${protect[@]}"
 
 # The native Rust toolchain onto the data partition (/opt/rust), new or replaced.
 if $toolchain; then
@@ -261,7 +271,9 @@ fi
 # Firefox onto the data partition (/opt/firefox), new or replaced.
 if $firefox; then
   if [ -x /usr/lib/firefox-esr/firefox-esr ]; then
-    if $image; then
+    if $image && $update && debugfs -R "stat /opt/firefox" "$target?offset=$((DATA_START * 512))" 2>/dev/null | grep -q '^Inode:'; then
+      echo "firefox: /opt/firefox kept (replacing it needs a real disk, which can be mounted)"
+    elif $image; then
       bash "$ROOT/tools/install-firefox.sh" --data "$target" --offset $((DATA_START * 512)) | sed 's/^install-firefox: //; s/^/firefox: /'
     else
       bash "$ROOT/tools/install-firefox.sh" --data "$data_dev" | sed 's/^install-firefox: //; s/^/firefox: /'
@@ -271,12 +283,14 @@ if $firefox; then
   fi
 fi
 
-# Nothing that was to stay the same changed.
-sums_after="$(python3 -I "$PLAN" sums "$target" "${protect[@]}")"
-if [ "$sums_before" != "$sums_after" ]; then
-  diff <(echo "$sums_before") <(echo "$sums_after") >&2 || true
-  die "REGIONS THAT WERE TO STAY THE SAME CHANGED (above: byte offset:length). See docs/install.md, Recovery"
-fi
+# Again after those. They write to the data partition (an update's was protected until
+# here), so not its regions.
+others=()
+for r in "${protect[@]}"; do
+  off=${r%%:*}
+  [ "$off" -ge $((DATA_START * 512)) ] && [ "$off" -lt $(((DATA_START + DATA_SIZE) * 512)) ] || others+=("$r")
+done
+check_same "${others[@]}"
 echo "checked: boot code, existing partitions' entries and their first and last MiB unchanged"
 
 echo
