@@ -85,6 +85,7 @@ pub const KSTACK_SIZE: usize = 64 * 1024;
 
 pub const SIGINT: u8 = 2;
 pub const SIGILL: u8 = 4;
+pub const SIGTRAP: u8 = 5;
 pub const SIGBUS: u8 = 7;
 pub const SIGFPE: u8 = 8;
 pub const SIGKILL: u8 = 9;
@@ -1364,6 +1365,9 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     // The scratch area came with the copied address space; a shared one has only ours.
     if f & CLONE_VM == 0 { p.compat_scratch = with_current(|p| p.compat_scratch); }
     p.fds = fds; p.fs = fsc; p.sig = sig; p.cmdline = cmdline; p.exe = exe; p.exe_path = exe_path; p.umask = umask;
+    // Two tasks in one address space can't share an alternate signal stack (a vfork
+    // parent waits meanwhile).
+    if f & (CLONE_VM | CLONE_VFORK) == CLONE_VM { p.sig.alt = crate::signal::AltStack::NONE; }
     p.strace = strace;
     p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred;
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }

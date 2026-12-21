@@ -232,6 +232,18 @@ unsafe extern "C" fn irq_common() {
         "pop rbp",
         "iretq",
         "2:",
+        "jmp {user}",
+        kernel = sym irq_from_kernel,
+        user = sym user_common,
+    );
+}
+
+/// The rest of the way in from user mode, for interrupts and exceptions. On the stack: the
+/// vector (above it, an exception's error code), the user's rbp, and what the CPU pushed.
+#[unsafe(naked)]
+unsafe extern "C" fn user_common() {
+    core::arch::naked_asm!(
+        "cld",
         "push 0",                   // keeps the stack 16-byte aligned at the call
         "push qword ptr [rsp+56]",  // .ss
         "push r11",                 // .er11
@@ -240,15 +252,15 @@ unsafe extern "C" fn irq_common() {
         "push qword ptr [rsp+80]",  // .user_rsp
         "push qword ptr [rsp+64]",  // .rcx = rip
         "push qword ptr [rsp+88]",  // .r11 = rflags
-        "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
+        "push qword ptr [rsp+72]",  // .rbp: the register may hold an error code by now
+        "push rbx", "push r12", "push r13", "push r14", "push r15",
         "push r9", "push r8", "push r10", "push rdx", "push rsi", "push rdi", "push rax",
         "mov rdi, rsp",
-        "movzx esi, byte ptr [rsp + {frame} + 8]",
+        "mov rsi, [rsp + {frame} + 8]",
         "xor ebp, ebp",
         "call {user}",
         "jmp {exit}",
-        kernel = sym irq_from_kernel,
-        user = sym irq_from_user,
+        user = sym from_user,
         exit = sym crate::syscall::return_to_user,
         frame = const core::mem::size_of::<SyscallFrame>(),
     );
@@ -256,9 +268,16 @@ unsafe extern "C" fn irq_common() {
 
 extern "C" fn irq_from_kernel(vector: u8) { dispatch(vector); }
 
-/// Returns the user's rax.
-extern "C" fn irq_from_user(f: &mut SyscallFrame, vector: u8) -> u64 {
-    let action = dispatch(vector);
+/// An interrupt or exception (`what`: vector | error code << 8) came from user mode, whose
+/// registers are `f`. Returns the user's rax.
+extern "C" fn from_user(f: &mut SyscallFrame, what: u64) -> u64 {
+    let vector = what as u8;
+    let action = if vector >= 32 { dispatch(vector) } else {
+        let handler = user_exception(f, vector, what >> 8);
+        x86_64::instructions::interrupts::disable();
+        if let Some(rax) = handler { return rax; }
+        IRQ_NONE
+    };
     // Returning to user mode: the only place the kernel preempts.
     if crate::sync::percpu::need_resched() { process::schedule(); }
     // Signals: posted by the handlers or their bottom halves (^C from the keyboard
@@ -272,6 +291,109 @@ extern "C" fn irq_from_user(f: &mut SyscallFrame, vector: u8) -> u64 {
     f.rax
 }
 
+/// Entry points for the exceptions user code can cause. From kernel mode the
+/// `x86-interrupt` handler takes over, with everything as the CPU left it; from user mode
+/// it is `from_user`, like an interrupt.
+macro_rules! exceptions {
+    ($($name:ident = $vector:literal $code:tt $kernel:ident;)*) => { $(
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() { exceptions!(@$code $vector $kernel) }
+    )* };
+    (@plain $vector:literal $kernel:ident) => { core::arch::naked_asm!(
+        "test byte ptr [rsp + 8], 3", "jz {kernel}",
+        "push rbp", "push {v}", "jmp {common}",
+        v = const $vector, kernel = sym $kernel, common = sym user_common) };
+    // The CPU pushed an error code: rbp takes its place, and it goes with the vector.
+    (@code $vector:literal $kernel:ident) => { core::arch::naked_asm!(
+        "test byte ptr [rsp + 16], 3", "jz {kernel}",
+        "xchg rbp, [rsp]", "shl rbp, 8", "or rbp, {v}", "push rbp", "jmp {common}",
+        v = const $vector, kernel = sym $kernel, common = sym user_common) };
+}
+exceptions! {
+    divide_error = 0 plain divide_error_handler;
+    debug = 1 plain debug_handler;
+    breakpoint = 3 plain breakpoint_handler;
+    overflow = 4 plain unexpected_handler;
+    bound_range = 5 plain unexpected_handler;
+    invalid_opcode = 6 plain invalid_opcode_handler;
+    invalid_tss = 10 code invalid_tss_handler;
+    segment_not_present = 11 code segment_not_present_handler;
+    stack_segment = 12 code stack_segment_handler;
+    general_protection = 13 code gpf_handler;
+    page_fault = 14 code page_fault_handler;
+    x87_error = 16 plain unexpected_handler;
+    alignment_check = 17 code unexpected_code_handler;
+    simd_error = 19 plain unexpected_handler;
+}
+
+/// si_code of a floating-point exception: FPE_FLT*, from its x87 or SSE flag bits.
+fn fpe_code(flags: u32) -> i32 {
+    match flags {
+        f if f & 1 != 0 => 7,    // FLTINV
+        f if f & 4 != 0 => 3,    // FLTDIV
+        f if f & 8 != 0 => 4,    // FLTOVF
+        f if f & 0x12 != 0 => 5, // FLTUND (or a denormal operand)
+        f if f & 0x20 != 0 => 6, // FLTRES
+        _ => 0,
+    }
+}
+
+/// An exception in user code. None: dealt with, try the instruction again. Some(rax): a
+/// signal's handler runs instead. (With no handler, the process is gone.)
+fn user_exception(f: &mut SyscallFrame, vector: u8, err: u64) -> Option<u64> {
+    use crate::mm::FaultError;
+    const SI_KERNEL: i32 = 0x80;
+    let mut trap = crate::signal::Trap { no: vector as u64, err, cr2: 0 };
+    let rip = f.rcx;
+    let (sig, code, addr, what) = match vector {
+        0 => (process::SIGFPE, 1 /* FPE_INTDIV */, rip, "divide error"),
+        1 => {
+            unsafe { core::arch::asm!("mov dr6, {}", in(reg) 0xffff_0ff0u64, options(nomem, nostack)) };
+            (process::SIGTRAP, 2 /* TRAP_TRACE */, rip, "single step")
+        }
+        3 => (process::SIGTRAP, SI_KERNEL, 0, "breakpoint"),
+        4 => (process::SIGSEGV, SI_KERNEL, 0, "overflow"),
+        5 => (process::SIGSEGV, SI_KERNEL, 0, "bound range exceeded"),
+        6 => (process::SIGILL, 2 /* ILL_ILLOPN */, rip, "illegal instruction"),
+        // SIGBUS for #SS and #NP, SIGSEGV for #TS, as on Linux.
+        10 => (process::SIGSEGV, SI_KERNEL, 0, "invalid TSS"),
+        11 => (process::SIGBUS, SI_KERNEL, 0, "segment not present"),
+        12 => (process::SIGBUS, SI_KERNEL, 0, "stack segment fault"),
+        13 => (process::SIGSEGV, SI_KERNEL, 0, "general protection fault"),
+        14 => {
+            let addr = x86_64::registers::control::Cr2::read_raw();
+            let (write, exec) = (err & 2 != 0, err & 16 != 0);
+            // Like a system call: the task's own kernel stack, nothing held, may sleep.
+            x86_64::instructions::interrupts::enable();
+            let Err(e) = crate::mm::fault::user_fault(addr, write, exec) else { return None };
+            trap.cr2 = addr;
+            let (sig, code, what) = match e {
+                FaultError::Segv(c) => (process::SIGSEGV, c, if c == crate::mm::SEGV_ACCERR { "segfault (access)" } else { "segfault" }),
+                FaultError::Bus(c) => (process::SIGBUS, c, if c == crate::mm::BUS_ADRERR { "bus error (past end of file)" } else { "bus error (I/O)" }),
+                FaultError::Oom => {
+                    serial_println!("[proc] pid {}: out of memory at {:#x}", process::current_pid(), addr);
+                    process::exit_current(process::signaled(process::SIGKILL))
+                }
+            };
+            let how = if write { "writing" } else if exec { "executing" } else { "reading" };
+            return Some(crate::signal::deliver_fault(f, sig, code, addr, trap, format_args!("{} {} {:#x}", what, how, addr)));
+        }
+        16 => {
+            let (mut sw, mut cw) = (0u16, 0u16);
+            unsafe { core::arch::asm!("fnstsw [{}]", "fnstcw [{}]", in(reg) &mut sw, in(reg) &mut cw, options(nostack)) };
+            (process::SIGFPE, fpe_code((sw & !cw) as u32), rip, "x87 floating-point exception")
+        }
+        17 => (process::SIGBUS, 1 /* BUS_ADRALN */, 0, "misaligned access"),
+        19 => {
+            let mut csr = 0u32;
+            unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack)) };
+            (process::SIGFPE, fpe_code(csr & !(csr >> 7) & 0x3f), rip, "SSE floating-point exception")
+        }
+        _ => (process::SIGSEGV, SI_KERNEL, 0, "unknown exception"),
+    };
+    Some(crate::signal::deliver_fault(f, sig, code, addr, trap, format_args!("{}", what)))
+}
+
 macro_rules! stubs {
     ($($v:literal)*) => { [$(stub::<$v> as unsafe extern "C" fn()),*] };
 }
@@ -280,16 +402,26 @@ static STUBS: [unsafe extern "C" fn(); 224] = stubs!(32 33 34 35 36 37 38 39 40 
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
         let mut idt = InterruptDescriptorTable::new();
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
-        idt.general_protection_fault.set_handler_fn(gpf_handler);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-        idt.divide_error.set_handler_fn(divide_error_handler);
-        // Without these a user #SS (e.g. a non-canonical stack pointer) or #NP/#TS found
-        // no gate, and the #GP for that made it a double fault.
-        idt.stack_segment_fault.set_handler_fn(stack_segment_handler);
-        idt.segment_not_present.set_handler_fn(segment_not_present_handler);
-        idt.invalid_tss.set_handler_fn(invalid_tss_handler);
+        // Every exception user code can cause needs its gate, or the #GP or #NP for that is
+        // what arrives instead.
+        let at = |f: unsafe extern "C" fn()| x86_64::VirtAddr::new(f as *const () as u64);
+        unsafe {
+            idt.divide_error.set_handler_addr(at(divide_error));
+            idt.debug.set_handler_addr(at(debug));
+            // int3 and into are for user code to use.
+            idt.breakpoint.set_handler_addr(at(breakpoint)).set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            idt.overflow.set_handler_addr(at(overflow)).set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            idt.bound_range_exceeded.set_handler_addr(at(bound_range));
+            idt.invalid_opcode.set_handler_addr(at(invalid_opcode));
+            idt.invalid_tss.set_handler_addr(at(invalid_tss));
+            idt.segment_not_present.set_handler_addr(at(segment_not_present));
+            idt.stack_segment_fault.set_handler_addr(at(stack_segment));
+            idt.general_protection_fault.set_handler_addr(at(general_protection));
+            idt.page_fault.set_handler_addr(at(page_fault));
+            idt.x87_floating_point.set_handler_addr(at(x87_error));
+            idt.alignment_check.set_handler_addr(at(alignment_check));
+            idt.simd_floating_point.set_handler_addr(at(simd_error));
+        }
         unsafe {
             idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
             idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(gdt::NMI_IST_INDEX);
@@ -297,7 +429,7 @@ lazy_static! {
         for (i, s) in STUBS.iter().enumerate() {
             unsafe { idt[32 + i as u8].set_handler_addr(x86_64::VirtAddr::new(*s as *const () as u64)) };
         }
-        // 32-bit system calls: the one gate user code may use besides int3.
+        // 32-bit system calls: the other gate user code may use.
         unsafe {
             idt[crate::compat::SYSCALL_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::compat::int80_entry as *const () as u64))
                 .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
@@ -401,16 +533,19 @@ fn eoi(vector: u8) {
     }
 }
 
-fn from_user(frame: &InterruptStackFrame) -> bool {
-    frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3
+// ---------- exceptions in the kernel ----------
+
+/// Nothing in the kernel single-steps: a user's trap flag that got this far ends here.
+extern "x86-interrupt" fn debug_handler(mut frame: InterruptStackFrame) {
+    unsafe {
+        frame.as_mut().update(|f| f.cpu_flags.remove(x86_64::registers::rflags::RFlags::TRAP_FLAG));
+        core::arch::asm!("mov dr6, {}", in(reg) 0xffff_0ff0u64, options(nomem, nostack));
+    }
 }
 
-fn kill_user(frame: &InterruptStackFrame, sig: u8, what: core::fmt::Arguments) -> ! {
-    let pid = process::current_pid();
-    let rip = frame.instruction_pointer.as_u64();
-    let at = crate::mm::describe_addr(pid, rip).unwrap_or_default();
-    serial_println!("[proc] pid {}: {} (rip {:#x} {})", pid, what, rip, at);
-    process::exit_current(process::signaled(sig))
+extern "x86-interrupt" fn unexpected_handler(frame: InterruptStackFrame) { panic!("EXCEPTION: UNEXPECTED\n{:#?}", frame); }
+extern "x86-interrupt" fn unexpected_code_handler(frame: InterruptStackFrame, code: u64) {
+    panic!("EXCEPTION: UNEXPECTED (code {:#x})\n{:#?}", code, frame);
 }
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
@@ -427,7 +562,6 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code
 
 #[cfg_attr(not(kellos_amdgpu), allow(unused_mut))]
 extern "x86-interrupt" fn invalid_opcode_handler(mut frame: InterruptStackFrame) {
-    if from_user(&frame) { kill_user(&frame, process::SIGILL, format_args!("illegal instruction")); }
     // WARN_ON in Linux's DRM code is a ud2 with an entry in its bug table.
     #[cfg(kellos_amdgpu)]
     if let Some(next) = crate::kc::linux::warn_trap(frame.instruction_pointer.as_u64()) {
@@ -438,28 +572,22 @@ extern "x86-interrupt" fn invalid_opcode_handler(mut frame: InterruptStackFrame)
 }
 
 extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
-    if from_user(&frame) { kill_user(&frame, process::SIGFPE, format_args!("divide error")); }
     panic!("EXCEPTION: DIVIDE ERROR\n{:#?}", frame);
 }
 
 extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, code: u64) {
-    if from_user(&frame) { kill_user(&frame, process::SIGSEGV, format_args!("general protection fault")); }
     panic!("EXCEPTION: GENERAL PROTECTION FAULT (code {:#x})\n{:#?}", code, frame);
 }
 
-// SIGBUS for #SS and #NP, SIGSEGV for #TS, as on Linux.
 extern "x86-interrupt" fn stack_segment_handler(frame: InterruptStackFrame, code: u64) {
-    if from_user(&frame) { kill_user(&frame, process::SIGBUS, format_args!("stack segment fault")); }
     panic!("EXCEPTION: STACK SEGMENT FAULT (code {:#x})\n{:#?}", code, frame);
 }
 
 extern "x86-interrupt" fn segment_not_present_handler(frame: InterruptStackFrame, code: u64) {
-    if from_user(&frame) { kill_user(&frame, process::SIGBUS, format_args!("segment not present")); }
     panic!("EXCEPTION: SEGMENT NOT PRESENT (code {:#x})\n{:#?}", code, frame);
 }
 
 extern "x86-interrupt" fn invalid_tss_handler(frame: InterruptStackFrame, code: u64) {
-    if from_user(&frame) { kill_user(&frame, process::SIGSEGV, format_args!("invalid TSS")); }
     panic!("EXCEPTION: INVALID TSS (code {:#x})\n{:#?}", code, frame);
 }
 
@@ -467,31 +595,6 @@ extern "x86-interrupt" fn page_fault_handler(mut frame: InterruptStackFrame, cod
     use x86_64::registers::control::Cr2;
     let addr = Cr2::read_raw();
     let write = code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
-    let exec = code.contains(PageFaultErrorCode::INSTRUCTION_FETCH);
-    if from_user(&frame) {
-        // Like a system call: the task's own kernel stack, nothing held, may sleep.
-        x86_64::instructions::interrupts::enable();
-        match crate::mm::fault::user_fault(addr, write, exec) {
-            Ok(()) => {
-                if crate::sync::percpu::need_resched() { process::schedule(); }
-                if process::signal_pending() { process::check_signals(); }
-                x86_64::instructions::interrupts::disable();
-                // Still there: one with a handler, which needs all the user's registers.
-                // An interrupt right after the iretq takes it.
-                if process::signal_pending() { crate::smp::kick_self(); }
-                return;
-            }
-            Err(e) => {
-                use crate::mm::FaultError;
-                let (sig, what) = match e {
-                    FaultError::Segv(c) => (process::SIGSEGV, if c == crate::mm::SEGV_ACCERR { "segfault (access)" } else { "segfault" }),
-                    FaultError::Bus(c) => (process::SIGBUS, if c == crate::mm::BUS_ADRERR { "bus error (past end of file)" } else { "bus error (I/O)" }),
-                    FaultError::Oom => (process::SIGKILL, "out of memory"),
-                };
-                kill_user(&frame, sig, format_args!("{} {} {:#x}", what, if write { "writing" } else if exec { "executing" } else { "reading" }, addr));
-            }
-        }
-    }
     // The kernel touching user memory that isn't present (normally `check_user` faults
     // it in first). Only from a context that may sleep.
     let irqs_were_on = frame.cpu_flags.bits() & 0x200 != 0;

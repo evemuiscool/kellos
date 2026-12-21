@@ -216,7 +216,8 @@ pub(crate) fn enable_sse() {
     unsafe {
         Cr0::update(|f| {
             f.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
-            f.insert(Cr0Flags::MONITOR_COPROCESSOR);
+            // NUMERIC_ERROR: x87 exceptions are #MF, not an interrupt from the PIC.
+            f.insert(Cr0Flags::MONITOR_COPROCESSOR | Cr0Flags::NUMERIC_ERROR);
             // Ring 0 honours read-only pages too: a kernel write into a copy-on-write
             // page must fault rather than silently modify the other process's memory.
             f.insert(Cr0Flags::WRITE_PROTECT);

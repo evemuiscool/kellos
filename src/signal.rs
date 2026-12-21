@@ -32,6 +32,7 @@ pub const SIGSYS: u8 = 31;
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 const SA_RESTART: u64 = 0x1000_0000;
+const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
 pub const SA_RESTORER: u64 = 0x0400_0000;
@@ -101,6 +102,8 @@ pub struct SigState {
     pub blocked: u64,
     /// The mask to restore after a handler interrupts `rt_sigsuspend`.
     pub saved_mask: Option<u64>,
+    /// sigaltstack: where SA_ONSTACK handlers run.
+    pub alt: AltStack,
     pub group: SigGroupRef,
     /// Told to exit: the group is exiting, or another thread is in execve.
     pub zap: bool,
@@ -116,16 +119,16 @@ impl SigState {
         Self::with_actions(a)
     }
     fn with_actions(actions: [SigAction; 64]) -> SigState {
-        SigState { pending: 0, blocked: 0, saved_mask: None, group: SigGroup::new(actions), zap: false, parked: false }
+        SigState { pending: 0, blocked: 0, saved_mask: None, alt: AltStack::NONE, group: SigGroup::new(actions), zap: false, parked: false }
     }
     /// A new thread of the same group (clone with CLONE_THREAD): same mask, nothing pending.
     pub fn new_thread(&self) -> SigState {
-        SigState { pending: 0, blocked: self.blocked, saved_mask: None, group: self.group.clone(), zap: false, parked: false }
+        SigState { pending: 0, blocked: self.blocked, saved_mask: None, alt: AltStack::NONE, group: self.group.clone(), zap: false, parked: false }
     }
     /// A new process (fork): same dispositions and mask, nothing pending, no alarm.
     pub fn fork(&self) -> SigState {
         let actions = self.group.lock().actions;
-        SigState { pending: 0, blocked: self.blocked, saved_mask: None, group: SigGroup::new(actions), zap: false, parked: false }
+        SigState { pending: 0, blocked: self.blocked, saved_mask: None, alt: self.alt, group: SigGroup::new(actions), zap: false, parked: false }
     }
     /// Signals this thread could take now (its own and the process's, unblocked).
     pub fn deliverable(&self) -> u64 {
@@ -156,7 +159,83 @@ impl SigState {
         g.timers.clear();
         drop(g);
         self.saved_mask = None;
+        self.alt = AltStack::NONE;
     }
+}
+
+// ---------------- alternate stacks ----------------
+
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
+/// Forget the alternate stack while a handler is on it (sigreturn brings it back), so
+/// that the handler may switch away from it.
+pub const SS_AUTODISARM: u32 = 1 << 31;
+const MINSIGSTKSZ: u64 = 2048;
+
+/// A thread's alternate signal stack; none if `size` is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltStack { pub sp: u64, pub flags: u32, pub size: u64 }
+
+impl AltStack {
+    pub const NONE: AltStack = AltStack { sp: 0, flags: SS_DISABLE, size: 0 };
+    /// Is a program with stack pointer `sp` running on it?
+    fn on(&self, sp: u64) -> bool {
+        self.flags & SS_AUTODISARM == 0 && sp > self.sp && sp - self.sp <= self.size
+    }
+}
+
+/// sigaltstack: the current one as user space sees it (`sp` is the caller's stack
+/// pointer), and set a new one.
+pub fn sigaltstack(new: Option<AltStack>, sp: u64) -> Result<AltStack, i64> {
+    process::with_current(|p| {
+        let cur = p.sig.alt;
+        let state = if cur.size == 0 { SS_DISABLE } else if cur.on(sp) { SS_ONSTACK } else { 0 };
+        let old = AltStack { flags: state | cur.flags & SS_AUTODISARM, ..cur };
+        if let Some(n) = new {
+            if cur.on(sp) { return Err(EPERM); }
+            p.sig.alt = match n.flags & !SS_AUTODISARM {
+                SS_DISABLE => AltStack::NONE,
+                0 | SS_ONSTACK if n.size < MINSIGSTKSZ => return Err(ENOMEM),
+                0 | SS_ONSTACK => n,
+                _ => return Err(EINVAL),
+            };
+        }
+        Ok(old)
+    })
+}
+
+pub fn sys_sigaltstack(new: u64, old: u64, sp: u64) -> Result<u64, i64> {
+    let n = if new == 0 { None } else {
+        let [sp, flags, size] = syscall::read_user::<[u64; 3]>(new)?;
+        Some(AltStack { sp, flags: flags as u32, size })
+    };
+    let o = sigaltstack(n, sp)?;
+    if old != 0 { syscall::write_user(old, [o.sp, o.flags as u64, o.size])?; }
+    Ok(0)
+}
+
+/// Where the frame for a handler with `flags` goes, for a program at stack pointer `sp`.
+pub struct FrameStack {
+    /// The frame goes below this ...
+    pub top: u64,
+    /// ... but not below this: the end of the alternate stack.
+    pub limit: u64,
+    /// What sigreturn restores.
+    pub alt: AltStack,
+}
+
+pub fn frame_stack(flags: u64, sp: u64, red_zone: u64) -> FrameStack {
+    process::with_current(|p| {
+        let alt = p.sig.alt;
+        let on = alt.on(sp);
+        let enter = flags & SA_ONSTACK != 0 && alt.size != 0 && !on;
+        if alt.flags & SS_AUTODISARM != 0 { p.sig.alt = AltStack::NONE; }
+        FrameStack {
+            top: if enter { alt.sp.wrapping_add(alt.size) } else { sp.wrapping_sub(red_zone) },
+            limit: if enter || on { alt.sp } else { 0 },
+            alt,
+        }
+    })
 }
 
 /// Make `sig` pending for `p`'s whole process, or (`thread`) for `p` alone, unless it
@@ -376,7 +455,7 @@ struct SigFrame {
     info: [u64; 16],
 }
 
-pub const USER_RFLAGS: u64 = 0xCD5 | 0x400 | 0x40000; // arithmetic flags, DF, AC
+pub const USER_RFLAGS: u64 = 0xCD5 | 0x100 | 0x10000 | 0x40000; // arithmetic flags, DF, TF, RF, AC
 
 /// In `SyscallFrame::rax` for `deliver`: this isn't a system call's result, whatever it
 /// looks like, so there is nothing to restart (Linux's orig_ax = -1).
@@ -418,7 +497,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
         true => ((-EINTR) as u64, f.rcx),
         false => (ret, f.rcx),
     };
-    push_frame(f, sig, a, ret, rip, siginfo(sig, timer))
+    push_frame(f, sig, a, ret, rip, siginfo(sig, timer), Trap::default())
 }
 
 /// A seccomp filter trapped the system call in `f`: run the SIGSYS handler, which finds
@@ -426,15 +505,7 @@ pub fn deliver(f: &mut SyscallFrame, ret: u64) -> u64 {
 /// (rax = the number). What it leaves in the saved rax becomes the call's result. Like
 /// Linux's force_sig, a blocked or unhandled SIGSYS kills.
 pub fn deliver_sigsys(f: &mut SyscallFrame, t: crate::seccomp::Trap) -> u64 {
-    let a = process::with_current(|p| {
-        let blocked = p.sig.blocked & bit(SIGSYS) != 0;
-        let mut g = p.sig.group.lock();
-        let a = g.actions[SIGSYS as usize - 1];
-        if blocked || a.handler == SIG_DFL || a.handler == SIG_IGN { return None; }
-        if a.flags & SA_RESETHAND != 0 { g.actions[SIGSYS as usize - 1] = SigAction::default(); }
-        Some(a)
-    });
-    let Some(a) = a else {
+    let Some(a) = forced_action(SIGSYS) else {
         crate::serial_println!("[seccomp] pid {} killed: syscall {} trapped, SIGSYS not handled", process::current_pid(), t.nr);
         process::exit_current(process::signaled(SIGSYS))
     };
@@ -444,7 +515,7 @@ pub fn deliver_sigsys(f: &mut SyscallFrame, t: crate::seccomp::Trap) -> u64 {
     info[1] = SYS_SECCOMP; // si_code
     info[2] = f.rcx; // si_call_addr
     info[3] = t.nr as u64 | (t.arch as u64) << 32; // si_syscall, si_arch
-    push_frame(f, SIGSYS, a, f.rax, f.rcx, info)
+    push_frame(f, SIGSYS, a, f.rax, f.rcx, info, Trap::default())
 }
 
 /// Block what `a` says while its handler for `sig` runs; returns the mask to restore after.
@@ -457,10 +528,60 @@ pub fn block_for_handler(sig: u8, a: &SigAction) -> u64 {
     })
 }
 
+/// What the CPU said about the fault a signal is for: the sigcontext's trapno, err and
+/// cr2. Zeros for other signals.
+#[derive(Clone, Copy, Default)]
+pub struct Trap { pub no: u64, pub err: u64, pub cr2: u64 }
+
+/// The program's own instruction at `f.rcx` faulted: run the handler for `sig` right
+/// there (it may repair the cause and return, to try the instruction again, or change the
+/// ucontext). Like Linux's force_sig_fault, if it is blocked, ignored or not handled the
+/// process dies; `what` then goes to the kernel log. Returns the value to put in rax.
+pub fn deliver_fault(f: &mut SyscallFrame, sig: u8, code: i32, addr: u64, trap: Trap, what: core::fmt::Arguments) -> u64 {
+    let Some(a) = forced_action(sig) else {
+        let pid = process::current_pid();
+        let at = crate::mm::describe_addr(pid, f.rcx).unwrap_or_default();
+        crate::serial_println!("[proc] pid {}: {} (rip {:#x} {})", pid, what, f.rcx, at);
+        process::exit_current(process::signaled(sig))
+    };
+    let mut info = [0u64; 16];
+    info[0] = sig as u64; // si_signo, si_errno
+    info[1] = code as u32 as u64; // si_code
+    info[2] = addr; // si_addr
+    push_frame(f, sig, a, f.rax, f.rcx, info, trap)
+}
+
+/// The handler for a signal that can't wait, taken; None if there is none or `sig` is
+/// blocked.
+fn forced_action(sig: u8) -> Option<SigAction> {
+    process::with_current(|p| {
+        let blocked = p.sig.blocked & bit(sig) != 0;
+        let mut g = p.sig.group.lock();
+        let a = g.actions[sig as usize - 1];
+        if blocked || a.handler == SIG_DFL || a.handler == SIG_IGN { return None; }
+        if a.flags & SA_RESETHAND != 0 { g.actions[sig as usize - 1] = SigAction::default(); }
+        Some(a)
+    })
+}
+
+/// The FPU as a handler finds it, whatever the program did to it (with an exception
+/// unmasked and pending, say, the handler's first x87 instruction would fault).
+pub fn reset_fpu() {
+    #[repr(C, align(16))]
+    struct Fx([u8; 512]);
+    static INIT: Fx = {
+        let mut b = [0; 512];
+        (b[0], b[1]) = (0x7f, 0x03); // control word
+        (b[24], b[25]) = (0x80, 0x1f); // MXCSR
+        Fx(b)
+    };
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) INIT.0.as_ptr(), options(nostack)) };
+}
+
 /// Make the return to user mode enter `a`'s handler for `sig`, on a frame from which
 /// rt_sigreturn resumes at `rip` with `ret` in rax. Returns the handler's rax.
-fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, info: [u64; 16]) -> u64 {
-    if crate::compat::current_is_32bit() { return crate::compat::signal::push_frame(f, sig, a, ret, rip, info); }
+fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, info: [u64; 16], trap: Trap) -> u64 {
+    if crate::compat::current_is_32bit() { return crate::compat::signal::push_frame(f, sig, a, ret, rip, info, trap); }
     if f.cs != 0 && !(process::USER_START..process::USER_END).contains(&a.handler) { // iretq needs a sane rip
         process::exit_current(process::signaled(SIGSEGV));
     }
@@ -469,13 +590,14 @@ fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, i
         process::exit_current(process::signaled(SIGSEGV));
     }
 
-    // Lay out the frame below the red zone: FPU state, then the sigframe, aligned so
+    // Lay out the frame on the alternate stack or below the red zone: FPU state, then the sigframe, aligned so
     // the handler starts as if called (rsp + 8 is 16-byte aligned).
     // An interrupted program's rsp can be anything: check_user refuses what wraps.
-    let fx_addr = f.user_rsp.wrapping_sub(128 + 512) & !63;
+    let stack = frame_stack(a.flags, f.user_rsp, 128);
+    let fx_addr = stack.top.wrapping_sub(512) & !63;
     let size = core::mem::size_of::<SigFrame>() as u64;
     let frame_addr = (fx_addr.wrapping_sub(size) & !15).wrapping_sub(8);
-    if syscall::check_user(frame_addr, fx_addr.wrapping_add(512).wrapping_sub(frame_addr), true).is_err() {
+    if frame_addr < stack.limit || syscall::check_user(frame_addr, fx_addr.wrapping_add(512).wrapping_sub(frame_addr), true).is_err() {
         crate::serial_println!("[proc] pid {}: no stack room for signal {}", process::current_pid(), sig);
         process::exit_current(process::signaled(SIGSEGV));
     }
@@ -495,15 +617,16 @@ fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, i
     let (rcx, r11, cs) = if f.cs == 0 { (f.rcx, f.r11, USER_CS as u64) } else { (f.ecx, f.er11, f.cs) };
     let fr = SigFrame {
         pretcode: a.restorer,
-        uc_flags: 0, uc_link: 0, ss_sp: 0, ss_flags: 2 /* SS_DISABLE */, ss_size: 0,
+        uc_flags: 0, uc_link: 0, ss_sp: stack.alt.sp, ss_flags: stack.alt.flags as u64, ss_size: stack.alt.size,
         gregs: [f.r8, f.r9, f.r10, r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
-                f.rdx, ret, rcx, f.user_rsp, rip, f.r11, cs | (USER_DS as u64) << 48, 0, 0, old_mask, 0],
+                f.rdx, ret, rcx, f.user_rsp, rip, f.r11, cs | (USER_DS as u64) << 48, trap.err, trap.no, old_mask, trap.cr2],
         fpstate: fx_addr,
         reserved: [0; 8],
         sigmask: old_mask,
         info,
     };
     if syscall::write_user(frame_addr, fr).is_err() { no_room(); }
+    reset_fpu();
 
     let uc = frame_addr + 8;
     let info_addr = frame_addr + core::mem::offset_of!(SigFrame, info) as u64;
@@ -549,6 +672,7 @@ pub fn sigreturn(f: &mut SyscallFrame) -> Result<u64, i64> {
     (f.ecx, f.er11) = (g[14], g[3]);
     (f.cs, f.ss) = (cs as u64, USER_DS as u64);
     f.rax = NO_RESTART;
+    let _ = sigaltstack(Some(AltStack { sp: fr.ss_sp, flags: fr.ss_flags as u32, size: fr.ss_size }), f.user_rsp);
     process::with_current(|p| p.sig.blocked = fr.sigmask & !UNBLOCKABLE);
     Ok(g[13]) // rax: the interrupted syscall's result, or the program's own
 }
@@ -687,12 +811,20 @@ pub fn get_alarm() -> (u64, u64) {
     }
 }
 
+/// The time after which the next expiry of a timer with period `iv` may come, at `now`. A
+/// period shorter than its signal takes to handle would otherwise be due again whenever
+/// the handler returns, and the program itself would never run another instruction.
+pub fn rearm_from(now: u64, iv: u64) -> u64 {
+    const GAP_NS: u64 = 200_000;
+    if iv < GAP_NS { now.saturating_add(GAP_NS) } else { now }
+}
+
 /// SIGALRM was dequeued: a periodic alarm waiting for that (`alarm_wait`) moves to its
 /// first period after now. Returns the expiry to arm the alarm timer for.
 pub fn alarm_dequeued(g: &mut SigGroup) -> Option<u64> {
     if !core::mem::take(&mut g.alarm_wait) { return None; }
     let (at, iv) = g.alarm?;
-    let now = crate::time::monotonic_ns();
+    let now = rearm_from(crate::time::monotonic_ns(), iv);
     let n = 1 + now.saturating_sub(at) / iv;
     let at = at.saturating_add(n.saturating_mul(iv));
     g.alarm = Some((at, iv));

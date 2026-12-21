@@ -31,7 +31,12 @@ struct ksigaction { void (*handler)(int, void *, void *); unsigned long flags; v
 
 int failed;
 static void check(int ok, const char *what) {
-    print(ok ? "ok   " : "FAIL "); print(what); print("\n");
+    static long last;
+    long ts[2], ms, shown;
+    syscall6(SYS_clock_gettime, 1, (long)ts, 0, 0, 0, 0);
+    ms = ts[0] * 1000 + ts[1] / 1000000;
+    shown = last ? ms - last : 0; last = ms;
+    print(ok ? "ok   " : "FAIL "); print(what); print(" ("); print_num(shown); print(" ms)\n");
     if (!ok) failed = 1;
 }
 
@@ -202,6 +207,15 @@ static void faulting(void) {
     check(ok && alarms >= 20, "among page faults");
 }
 
+/* A timer due again before its handler is done must leave the program some time. */
+static void starving(void) {
+    alarms = 0;
+    every(1);
+    for (volatile long i = 0; i < 3000000; i++) ;
+    every(0);
+    check(alarms > 0, "the program gets on in spite of a 1 us timer");
+}
+
 /* No stack for the frame: the program dies, and only it. */
 static void without_a_stack(void) {
     int st = 0;
@@ -227,6 +241,7 @@ int main(void) {
     blocked();
     nested();
     faulting();
+    starving();
     without_a_stack();
     if (!failed) print("busysig ok\n");
     return failed;

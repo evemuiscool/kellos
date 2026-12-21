@@ -747,7 +747,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::RT_SIGPENDING => signal::sys_rt_sigpending(a0, a1),
         nr::RT_SIGSUSPEND => if a1 != 8 { Err(EINVAL) } else { read_user::<u64>(a0).and_then(|m| signal::sys_sigsuspend(Some(m))) },
         nr::PAUSE => signal::sys_sigsuspend(None),
-        nr::SIGALTSTACK => if a1 != 0 { write_user(a1, [0u64, 2, 0]).map(|_| 0) } else { Ok(0) }, // no alternate stacks
+        nr::SIGALTSTACK => signal::sys_sigaltstack(a0, a1, f.user_rsp),
         nr::ALARM => Ok(signal::set_alarm(a0.saturating_mul(1_000_000), 0).0.div_ceil(1_000_000)),
         nr::SETITIMER => sys_setitimer(a0, a1, a2),
         nr::GETITIMER => sys_getitimer(a0, a1),

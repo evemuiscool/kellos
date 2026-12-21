@@ -415,7 +415,7 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
         }
         119 => Ok(sig32::sigreturn(f)),
         173 => Ok(sig32::rt_sigreturn(f)),
-        186 => conv::sigaltstack(a0, a1),
+        186 => conv::sigaltstack(f, a0, a1),
 
         // times
         13 => {

@@ -71,7 +71,7 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
         nr::TIMER_CREATE => conv::timer_create(a0, a1, a2),
         nr::RT_SIGACTION => conv::rt_sigaction(a0, a1, a2, a3),
         nr::RT_SIGRETURN => Ok(sig32::rt_sigreturn(f)),
-        nr::SIGALTSTACK => conv::sigaltstack(a0, a1),
+        nr::SIGALTSTACK => conv::sigaltstack(f, a0, a1),
         nr::SET_ROBUST_LIST => conv::set_robust_list(a0, a1),
         nr::GET_ROBUST_LIST => conv::get_robust_list(a0, a1, a2),
         nr::ARCH_PRCTL => arch_prctl(a0, a1),

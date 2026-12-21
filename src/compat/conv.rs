@@ -219,9 +219,14 @@ pub fn rt_sigaction(sig: u32, act: u32, old: u32, size: u32) -> SysResult {
     Ok(0)
 }
 
-/// sigaltstack: there are no alternate stacks, as for 64-bit programs (SS_DISABLE).
-pub fn sigaltstack(_new: u32, old: u32) -> SysResult {
-    if old != 0 { write_user(old as u64, [0u32, 2, 0])?; }
+/// sigaltstack, with a 32-bit stack_t.
+pub fn sigaltstack(f: &SyscallFrame, new: u32, old: u32) -> SysResult {
+    let n = if new == 0 { None } else {
+        let [sp, flags, size] = read_user::<[u32; 3]>(new as u64)?;
+        Some(crate::signal::AltStack { sp: sp as u64, flags, size: size as u64 })
+    };
+    let o = crate::signal::sigaltstack(n, f.user_rsp as u32 as u64)?;
+    if old != 0 { write_user(old as u64, [o.sp as u32, o.flags, o.size as u32])?; }
     Ok(0)
 }
 

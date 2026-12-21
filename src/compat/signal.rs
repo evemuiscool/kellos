@@ -151,6 +151,7 @@ pub fn siginfo32(sig: u8, info: &[u64; 16]) -> [u32; 32] {
     (i[0], i[1], i[2]) = (info[0] as u32, (info[0] >> 32) as u32, info[1] as u32);
     if sig == SIGSYS { (i[3], i[4], i[5]) = (info[2] as u32, info[3] as u32, (info[3] >> 32) as u32); }
     else if i[2] as i32 == signal::SI_TIMER { (i[3], i[4], i[5]) = (info[2] as u32, (info[2] >> 32) as u32, info[3] as u32); }
+    else if matches!(sig, 4 | 5 | 7 | 8 | 11) && i[2] as i32 > 0 { i[3] = info[2] as u32; } // a fault's si_addr
     i
 }
 
@@ -160,25 +161,27 @@ fn die(sig: u8, why: &str) -> ! {
 }
 
 /// `signal::push_frame` for a 32-bit program.
-pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, info: [u64; 16]) -> u64 {
+pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u64, info: [u64; 16], trap: signal::Trap) -> u64 {
     let kellos = crate::abi::current() == crate::abi::Abi::Kellos;
     let rt = kellos || a.flags & SA_SIGINFO != 0;
     if a.handler >= TASK_SIZE { die(sig, "bad handler address"); }
+    let stack = signal::frame_stack(a.flags, f.user_rsp as u32 as u64, 0);
     let size = if rt { core::mem::size_of::<RtSigFrame>() } else { core::mem::size_of::<SigFrame>() } as u64;
-    let Some(fp) = (f.user_rsp as u32 as u64).checked_sub(FP_SIZE as u64 + size + 64) else { die(sig, "no stack") };
+    let Some(fp) = (stack.top as u32 as u64).checked_sub(FP_SIZE as u64 + size + 64) else { die(sig, "no stack") };
     let fp = (fp + size + 32) & !15;
     // As if called: esp + 4 is 16-byte aligned.
     let at = ((fp - size) & !15) - 4;
+    if at < stack.limit { die(sig, "no room on the alternate stack"); }
 
     let s = seg::current();
     let old_mask = signal::block_for_handler(sig, &a);
     let sc = Context {
         gs: s.gs as u32, fs: s.fs as u32, es: s.es as u32, ds: s.ds as u32,
         di: f.rdi as u32, si: f.rsi as u32, bp: f.rbp as u32, sp: f.user_rsp as u32, bx: f.rbx as u32, dx: f.rdx as u32,
-        cx: f.ecx as u32, ax: ret as u32, trapno: 0, err: 0, ip: rip as u32,
+        cx: f.ecx as u32, ax: ret as u32, trapno: trap.no as u32, err: trap.err as u32, ip: rip as u32,
         cs: if f.cs == 0 { USER_CS as u32 } else { f.cs as u32 },
         flags: f.r11 as u32, sp_at_signal: f.user_rsp as u32, ss: if f.ss == 0 { USER_DS as u32 } else { f.ss as u32 },
-        fpstate: fp as u32, oldmask: old_mask as u32, cr2: 0,
+        fpstate: fp as u32, oldmask: old_mask as u32, cr2: trap.cr2 as u32,
     };
     let restorer = |default: u64| if a.flags & SA_RESTORER != 0 && a.restorer != 0 { a.restorer as u32 } else { default as u32 };
     let (info_at, uc_at) = (at + core::mem::offset_of!(RtSigFrame, info) as u64, at + core::mem::offset_of!(RtSigFrame, uc_flags) as u64);
@@ -186,7 +189,7 @@ pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u6
         write_user(at, RtSigFrame {
             pretcode: restorer(if kellos { TRAMP_KELLOS } else { TRAMP_RT_SIGRETURN }),
             sig: sig as u32, pinfo: info_at as u32, puc: uc_at as u32, info: siginfo32(sig, &info),
-            uc_flags: 0, uc_link: 0, uc_stack: [0, 2 /* SS_DISABLE */, 0],
+            uc_flags: 0, uc_link: 0, uc_stack: [stack.alt.sp as u32, stack.alt.flags, stack.alt.size as u32],
             mc: sc, sigmask: [old_mask as u32, (old_mask >> 32) as u32],
             retcode: [0xb8, 173, 0, 0, 0, 0xcd, 0x80, 0], // how gdb knows the frame
         })
@@ -197,6 +200,7 @@ pub fn push_frame(f: &mut SyscallFrame, sig: u8, a: SigAction, ret: u64, rip: u6
         })
     });
     if r.is_err() { die(sig, "no room on the stack"); }
+    signal::reset_fpu();
 
     let d = USER_DS;
     seg::set_current(&seg::Segs { ds: d, es: d, ..s });
@@ -221,7 +225,10 @@ pub fn sigreturn(f: &mut SyscallFrame) -> u64 {
 pub fn rt_sigreturn(f: &mut SyscallFrame) -> u64 {
     let at = (f.user_rsp as u32).wrapping_sub(4) as u64;
     let Ok(fr) = read_user::<RtSigFrame>(at) else { die(0, "bad frame in rt_sigreturn") };
-    restore(f, &fr.mc, fr.sigmask[0] as u64 | (fr.sigmask[1] as u64) << 32)
+    let ax = restore(f, &fr.mc, fr.sigmask[0] as u64 | (fr.sigmask[1] as u64) << 32);
+    let [sp, flags, size] = fr.uc_stack;
+    let _ = signal::sigaltstack(Some(signal::AltStack { sp: sp as u64, flags, size: size as u64 }), f.user_rsp);
+    ax
 }
 
 fn restore(f: &mut SyscallFrame, c: &Context, mask: u64) -> u64 {

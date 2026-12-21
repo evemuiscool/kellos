@@ -75,9 +75,6 @@ pub fn kick_signals(target: usize) {
     if target != cpu_id() && percpu::is_online(target) { send(target, RESCHED_VECTOR); }
 }
 
-/// Interrupt this CPU as soon as interrupts are on (without a LAPIC, the next tick will).
-pub fn kick_self() { if lapic::is_enabled() { send(cpu_id(), RESCHED_VECTOR); } }
-
 /// CPU 0's timer heap changed (an earlier timer was armed elsewhere).
 pub fn kick_timer() { send(0, TIMER_VECTOR); }
 

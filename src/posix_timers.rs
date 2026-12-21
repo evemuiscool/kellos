@@ -67,7 +67,8 @@ impl PosixTimer {
     fn forward(&mut self) -> Option<u64> {
         self.overrun = 0;
         if !core::mem::take(&mut self.expired) { return None; }
-        let missed = monotonic_ns().saturating_sub(self.next) / self.interval;
+        let from = crate::signal::rearm_from(monotonic_ns(), self.interval);
+        let missed = from.saturating_sub(self.next) / self.interval;
         self.overrun = missed.min(i32::MAX as u64) as i32;
         self.next = self.next.saturating_add((missed + 1).saturating_mul(self.interval));
         Some(self.next)
