@@ -205,3 +205,46 @@ fn cost_of_a_timed_wait() {
     let wait = (monotonic_ns() - t0) / n;
     serial_println!("[perf] timer arm+disarm: {} ns; timed wait that sleeps 0 times: {} ns", arm, wait);
 }
+
+/// A timer armed on another CPU while CPU 0, which runs them all, is going idle: CPU 0
+/// must be set to wake for it. (It once looked for the earliest timer, and said when it
+/// would wake only later: a timer armed in between waited for the next unrelated event,
+/// seconds away.)
+#[test_case]
+fn timers_armed_while_cpu0_goes_idle_are_not_missed() {
+    use kellos::sync::percpu;
+    if percpu::online_count() < 2 { serial_println!("(skipped: one CPU)"); return; }
+    // The result: missed + 1.
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let t = kellos::kthread::spawn_on(1, "armer", || {
+        let fired = Arc::new(AtomicU64::new(0));
+        let f = fired.clone();
+        let wake = Timer::new("wake", move || { f.fetch_add(1, SeqCst); });
+        let late = Timer::new("late", || {});
+        let (mut seed, mut missed) = (0x9e3779b97f4a7c15u64, 0);
+        let end = monotonic_ns() + 8_000_000_000;
+        let mut rounds = 0;
+        while monotonic_ns() < end {
+            let n = fired.load(SeqCst);
+            wake.mod_timer(monotonic_ns() + 20_000);
+            while fired.load(SeqCst) == n { kellos::sync::cpu_relax(); }
+            kellos::time::ndelay(rnd(&mut seed) % 30_000);
+            // Further away than any tick CPU 0 may have been waiting for.
+            let at = monotonic_ns() + 15_000_000;
+            late.mod_timer(at);
+            while percpu::cpu(0).next_event.load(SeqCst) > at {
+                if monotonic_ns() > at + 5_000_000 { missed += 1; break; }
+                kellos::sync::cpu_relax();
+            }
+            late.del_timer();
+            rounds += 1;
+        }
+        serial_println!("[ktimer] {} timers armed as CPU 0 went idle, {} missed", rounds, missed);
+        DONE.store(missed + 1, SeqCst);
+        0
+    });
+    // Asleep, so that CPU 0 is idle.
+    while DONE.load(SeqCst) == 0 { timer::msleep(500); }
+    t.stop();
+    assert_eq!(DONE.load(SeqCst), 1, "timers were missed");
+}

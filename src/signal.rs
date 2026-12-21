@@ -835,12 +835,15 @@ pub fn alarm_dequeued(g: &mut SigGroup) -> Option<u64> {
 pub fn arm_alarm(at: u64) { alarm_timer().mod_timer_earlier(at); }
 
 /// The alarm timer, and the deadline it is armed for.
-struct AlarmTimer { t: crate::timer::Timer, at: core::sync::atomic::AtomicU64 }
+struct AlarmTimer { t: crate::timer::Timer, at: crate::sync::SpinLock<u64> }
 impl AlarmTimer {
+    /// Under the lock: of two CPUs that both found it not armed, the later deadline would
+    /// win if it came second. (If it expires meanwhile, `fire_alarms` looks at every
+    /// deadline, which the caller has already stored.)
     fn mod_timer_earlier(&self, at: u64) {
-        use core::sync::atomic::Ordering::*;
-        if !self.t.pending() || at < self.at.load(Relaxed) {
-            self.at.store(at, Relaxed);
+        let mut armed = self.at.lock();
+        if !self.t.pending() || at < *armed {
+            *armed = at;
             self.t.mod_timer(at);
         }
     }
@@ -848,7 +851,7 @@ impl AlarmTimer {
 
 fn alarm_timer() -> &'static AlarmTimer {
     static T: spin::Once<AlarmTimer> = spin::Once::new();
-    T.call_once(|| AlarmTimer { t: crate::timer::Timer::new("alarms", fire_alarms), at: core::sync::atomic::AtomicU64::new(0) })
+    T.call_once(|| AlarmTimer { t: crate::timer::Timer::new("alarms", fire_alarms), at: crate::sync::SpinLock::new(0) })
 }
 
 /// Timer callback (softirq): send SIGALRM for every expired alarm and the signals of

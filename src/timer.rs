@@ -289,7 +289,7 @@ pub fn init_cpu() {
 /// CPU 0, from the `TIMER_VECTOR` IPI: a timer was armed elsewhere.
 pub fn reprogram() { program_next(); }
 
-/// Program the clock event for `at` (monotonic ns).
+/// Program the clock event for `at` (monotonic ns), which `next_event` already says.
 fn program(at: u64) {
     match MODE.load(Ordering::Relaxed) {
         MODE_TSC_DEADLINE => crate::lapic::arm_tsc_deadline(crate::time::ns_to_tsc(at).max(1)),
@@ -297,9 +297,8 @@ fn program(at: u64) {
             let now = monotonic_ns();
             crate::lapic::arm_oneshot_ns(at.saturating_sub(now).clamp(1_000, crate::lapic::max_oneshot_ns()));
         }
-        _ => return,
+        _ => {}
     }
-    this_cpu().next_event.store(at, Ordering::Relaxed);
 }
 
 /// Program the clock event for the next tick or timer, whichever comes first.
@@ -307,7 +306,12 @@ fn program_next() {
     if MODE.load(Ordering::Relaxed) == MODE_PERIODIC { return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let c = this_cpu();
-        let mut timer = if percpu::cpu_id() == 0 { earliest(&mut BASE.lock()).unwrap_or(u64::MAX) } else { u64::MAX };
+        // CPU 0 holds the lock until it has said when it will wake: `mod_timer` on another
+        // CPU then either added its timer in time for `earliest`, or compares it with the
+        // new `next_event` and sends the IPI. (Against the old one it might not, and the
+        // timer would wait for whatever wakes CPU 0 next, maybe seconds later.)
+        let mut base = (percpu::cpu_id() == 0).then(|| BASE.lock());
+        let mut timer = base.as_mut().and_then(|b| earliest(b)).unwrap_or(u64::MAX);
         // Already expired and the softirq is on its way: don't re-interrupt for it.
         if timer <= monotonic_ns() && c.softirq_pending.load(Ordering::Relaxed) & (1 << Softirq::Timer as u32) != 0 {
             timer = u64::MAX;
@@ -319,6 +323,8 @@ fn program_next() {
             // Nothing due: still wake up now and then (keeps the counter in range).
             at = monotonic_ns() + crate::lapic::max_oneshot_ns().min(10_000_000_000);
         }
+        c.next_event.store(at, Ordering::Relaxed);
+        drop(base);
         program(at);
     });
 }
