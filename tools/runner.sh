@@ -218,6 +218,8 @@ GPT
       # of RAM and a 2 GiB stick.
       # pkg_python*: Python (recipes/python.sh) and ca-certificates from repository
       # p; 2 GiB of RAM and a 1 GiB stick.
+      # pkg_rusttools*: ripgrep, fd, bat, eza, hyperfine and zoxide from repository u; 2 GiB
+      # of RAM and a 1 GiB stick.
       # pkg_rust*: the native Rust toolchain (recipes/rust.sh) from repository r,
       # built from the Kellos toolchain's dist tarballs when they are newer; 3 GiB of
       # RAM (rustc) and a 2 GiB stick.
@@ -269,6 +271,15 @@ GPT
             rm -rf "$pkg_repo/p"
             bash "$P/tools/pkg-build.sh" --out "$pkg_repo/p" --key "$pkg_key" "$P/recipes/ca-certificates.sh" "$P/recipes/python.sh" >/dev/null \
               || { echo "runner: building the python package failed" >&2; exit 1; }
+          fi ;;
+        pkg_rusttools*)
+          mem=2G pkg_sectors=2093056 pkg_list=u
+          if [ ! -f "$pkg_repo/u/index.json" ] || [ -n "$(find "$P/recipes" "$P/tools/build-kellos-rust.sh" \
+               -newer "$pkg_repo/u/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/u"
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/u" --key "$pkg_key" \
+              "$P"/recipes/{ripgrep,fd,bat,eza,hyperfine,zoxide}.sh >/dev/null \
+              || { echo "runner: building the Rust tool packages failed" >&2; exit 1; }
           fi ;;
         pkg_rust*)
           mem=3G pkg_sectors=4186112 pkg_list=r

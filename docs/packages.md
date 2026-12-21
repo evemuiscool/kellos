@@ -35,6 +35,8 @@ package (or to none) and removes packages that others need.
 | `rsync` | file copying, locally or over SSH | kellos |
 | `zip`, `unzip`, `xz`, `zstd` | archives and compression (zip and unzip with Debian's patches) | kellos |
 | `jq`, `sqlite` | JSON filter; the `sqlite3` shell | kellos |
+| `ripgrep`, `fd`, `bat`, `eza` | `rg` (with PCRE2), and modern `find`, `cat` and `ls` in Rust | kellos |
+| `hyperfine`, `zoxide` | command benchmarks; a `cd` that learns (`eval "$(zoxide init bash)"`) | kellos |
 | `firefox` | Debian's Firefox ESR | glibc |
 | `git` | Debian's git | glibc |
 | `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
@@ -151,6 +153,6 @@ pkg_buildtools` installs Perl and the GNU build tools, builds an XS module, a
 bison/flex program and an autotools project with a libtool library, and GNU hello from
 its release tarball. `cargo test --test pkg_clitools` installs the everyday tools and uses
 each: the full-screen ones in tmux panes, OpenSSH and rsync against Kellos's own SSH
-server. `cargo test --test pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
+server. `cargo test --test pkg_rusttools` does the same for the Rust ones. `cargo test --test pkg_apps` does GCC and Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
 from the kpkg checkout's recipes, built with this tree (`KELLOS`). kpkg's own unit
 tests (versions, path rules, signatures, URLs) are in its repository.
