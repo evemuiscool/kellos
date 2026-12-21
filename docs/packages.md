@@ -23,6 +23,7 @@ package (or to none) and removes packages that others need.
 | package | what | runtime |
 |---|---|---|
 | `rust` | the native Rust toolchain: rustc, cargo, rustdoc, rustfmt, std for `x86_64-unknown-kellos`, plus rust-src and `x86_64-unknown-none` (for building Kellos on Kellos) | kellos |
+| `python` | Python 3.13 and pip: ssl, ctypes, sqlite3, lzma, readline, curses and the rest of the standard library; `pip install` goes to `/usr/local` | kellos |
 | `gcc` | native GCC 14 and binutils (C, C++), with `libstdc++` for the programs it builds | static (Kellos) |
 | `firefox` | Debian's Firefox ESR | glibc |
 | `git` | Debian's git | glibc |
@@ -62,15 +63,19 @@ anyway):
   one per line, in `/etc/ld-kellos-x86_64.path.d/<name>.path`. The Kellos dynamic
   linker reads those after `/etc/ld-kellos-x86_64.path`. An rpath of
   `$ORIGIN/../lib` works too, and is what the Rust toolchain uses.
-  `pkg/test/hello-native.sh` is a small example built with `kellos-gcc`.
-  `pkg/recipes/rust.sh` packages the native Rust toolchain (`kpkg install rust`).
+  kpkg's `test/hello-native.sh` is a small example built with `kellos-gcc`, and its
+  `recipes/rust.sh` and `recipes/python.sh` package the native Rust toolchain and
+  Python.
 - **Debian's programs** (`runtime: glibc`) find their libraries through
   `/etc/ld.so.cache`. A package lists its library directory in
   `/etc/ld.so.conf.d/<name>.conf`, and kpkg runs `/sbin/ldconfig` (Debian's, static,
   in the ramdisk) after every change. See [software.md](software.md), "Notes for a
   package installer".
 
-kpkg itself is a native Kellos program. `tools/build-kpkg.sh` cross-builds it for
+kpkg itself is a native Kellos program. Its source, the recipes for kellos.org/pkg and
+the tools that build packages are their own repository,
+[evemuiscool/kpkg](https://github.com/evemuiscool/kpkg), checked out beside this tree
+(`KELLOS_PKG` in `kellos.env`, default `../kpkg`). `tools/build-kpkg.sh` cross-builds it for
 `x86_64-unknown-kellos`, statically linked against the Kellos C library, with the Kellos
 toolchain's stage 1 compiler. It does this the way the toolchain builds its own tools:
 the crates are vendored, their Linux code is enabled for Kellos by
@@ -105,50 +110,12 @@ port. Without the toolchain, it builds a static Linux (glibc) kpkg instead.
 | `/var/lib/kpkg/installed/<name>.json` | each installed package: version, files, conffile sums |
 | `/var/cache/kpkg/` | downloaded packages (`kpkg clean`) |
 
-## Package format
-
-A package is a zstd-compressed tar archive, `<name>_<version>.kpkg`. Its first entry
-is `.kpkg.json`, the manifest:
-
-```json
-{
- "name": "git",
- "version": "2.47.3-0+deb13u1",
- "summary": "Distributed version control (Debian's git)",
- "runtime": "glibc",
- "depends": [{"name": "ca-certificates"}],
- "conffiles": []
-}
-```
-
-The rest are paths relative to `/`. `depends` entries may have `"min": "<version>"`.
-`runtime` is `static`, `glibc`, `musl` or `kellos` (see above).
-Versions compare as runs of digits (numerically) and of everything else (byte by byte),
-so `1.9` < `1.10` and `1.0` < `1.0-1`.
-
-A repository is a directory of packages with `index.json` (the manifests, plus each
-file's name, size, SHA-256 and installed size) and `index.json.sig`.
-
 ## Making packages
 
-On the build machine (Debian):
-
-    tools/build-kpkg.sh                       kpkg for the ramdisk, and kpkg-repo for the host
-    tools/pkg-build.sh --out REPO --key KEY pkg/recipes/*.sh
-
-A recipe (`pkg/recipes/*.sh`) sets `pkg_name`, `pkg_version`, `pkg_summary`,
-`pkg_runtime`, `pkg_depends` and `pkg_conffiles`. It defines `build()`, which lays the
-files out in the current directory as they go under `/`. `pkg/recipes/git.sh` shows
-how a Debian program moves to `/opt/<name>` (see [software.md](software.md)).
-`target/kpkg-host/release/kpkg-repo` makes keys (`keygen`), checks packages (`check`)
-and indexes and signs a repository (`index REPO KEY`).
-
-Kellos's own repository is signed with the key whose public half is
-`pkg/keys/kellos.pub` (built into `/etc/kpkg/keys/kellos.pub`). The secret half is kept
-off the source tree, by whoever publishes the packages.
-
-To try kpkg on the build machine, point `--root DIR` (or `KPKG_ROOT`) at a scratch
-tree with `etc/kpkg/` in it.
+The package format, recipes, `pkg-build.sh` and signing are documented in kpkg's own
+[README](https://github.com/evemuiscool/kpkg#readme). Kellos's own repository is
+signed with the key whose public half is `pkg/keys/kellos.pub` here (built into
+`/etc/kpkg/keys/kellos.pub`).
 
 ## Tests
 
@@ -159,6 +126,9 @@ edited conffile, a native package with its own library (and its refusal without 
 Kellos dynamic linker), git with its dependency and libraries, a list changed after
 signing, a package changed after signing, and removing. `cargo test --test pkg_rust`
 installs the native Rust toolchain package, and builds and runs a cargo project with
-it. Afterwards the runner checks the
-partition with `e2fsck`. `cargo test` in `pkg/kpkg` (from `/`, with
-`--manifest-path`) runs kpkg's own unit tests (versions, path rules, signatures, URLs).
+it. `cargo test --test pkg_python` installs Python, then tries its extension modules
+(TLS against the test server, ctypes, SQLite, compression), pip (a wheel into
+`/usr/local` and out again) and a venv. `cargo test --test pkg_apps` does GCC and
+Firefox. Afterwards the runner checks the partition with `e2fsck`. The packages come
+from the kpkg checkout's recipes, built with this tree (`KELLOS`). kpkg's own unit
+tests (versions, path rules, signatures, URLs) are in its repository.

@@ -1,4 +1,4 @@
-//! Native GCC and Debian's Firefox as packages (pkg/recipes/{gcc,firefox}.sh), from a
+//! Native GCC and Debian's Firefox as packages (kpkg's recipes/{gcc,firefox}.sh), from a
 //! signed repository over HTTPS onto the data partition of a USB stick (tools/runner.sh
 //! pkg_apps*): C and C++ programs built and run with that GCC, and a page rendered by
 //! that Firefox (headless, to a screenshot).

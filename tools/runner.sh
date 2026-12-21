@@ -179,54 +179,68 @@ GPT
       # kpkg (tests/pkg.rs, docs/packages.md): a USB stick with a fresh KELLOS-DATA
       # partition whose /etc/kpkg points at test repositories, target/test-pkg-repo/,
       # signed by target/test-pkg.key and served over HTTPS at 10.0.2.100 by
-      # pkg/test/serve.py, with a certificate from a test CA (target/pkg-tls) that the
-      # stick's /etc/kpkg/ca trusts. a: hello 1.0 (pkg/test), ca-certificates and git
-      # (pkg/recipes); b: hello 2.0 and the same; c: b with its list changed after
-      # signing; d: b with hello's package changed after signing. a and b also hold
-      # hello-native (pkg/test), a native Kellos program with its own library.
-      case "$name" in pkg_rust*|pkg_apps*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
+      # test/serve.py in the kpkg checkout (KELLOS_PKG), with a certificate from a test
+      # CA (target/pkg-tls) that the stick's /etc/kpkg/ca trusts. a: hello 1.0 (kpkg's
+      # test/), ca-certificates and git (its recipes/); b: hello 2.0 and the same; c: b
+      # with its list changed after signing; d: b with hello's package changed after
+      # signing. a and b also hold hello-native (test/), a native Kellos program with
+      # its own library.
+      case "$name" in pkg_rust*|pkg_apps*|pkg_python*) KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-2400} ;; esac
       KELLOS_TEST_TIMEOUT=${KELLOS_TEST_TIMEOUT:-900}
       [ -w /dev/kvm ] && use_kvm=1
+      . "$ROOT/tools/lib/config.sh" "$ROOT"
+      # kpkg's recipes build with this tree (its libc, toolchain settings).
+      P="$KELLOS_PKG"; export KELLOS="$ROOT"
+      [ -x "$P/tools/pkg-build.sh" ] || { echo "runner: no kpkg checkout at $P (tools/build-kpkg.sh clones it)" >&2; exit 1; }
       [ -x "$ROOT/user/prebuilt/kpkg/usr/bin/kpkg" ] || { echo "runner: no kpkg in the image: run tools/build-kpkg.sh, then build again" >&2; exit 1; }
       pkg_repo="$ROOT/target/test-pkg-repo"; pkg_key="$ROOT/target/test-pkg.key"
-      if [ ! -f "$pkg_repo/d/index.json" ] || [ -n "$(find "$ROOT/pkg/test" "$ROOT/pkg/recipes" "$ROOT/pkg/kpkg/src" "$ROOT/tools/pkg-build.sh" /usr/bin/git -newer "$pkg_repo/d/index.json" | head -1)" ]; then
+      if [ ! -f "$pkg_repo/d/index.json" ] || [ -n "$(find "$P/test" "$P/recipes" "$P/kpkg/src" "$P/tools/pkg-build.sh" /usr/bin/git -newer "$pkg_repo/d/index.json" | head -1)" ]; then
         rm -rf "$pkg_repo"
-        HELLO_VERSION=1.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/a" "$ROOT/pkg/test/hello.sh" "$ROOT/pkg/test/hello-native.sh" \
-          "$ROOT/pkg/recipes/ca-certificates.sh" "$ROOT/pkg/recipes/git.sh" >/dev/null || { echo "runner: building the test packages failed" >&2; exit 1; }
-        HELLO_VERSION=2.0 bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/b" "$ROOT/pkg/test/hello.sh" >/dev/null
+        HELLO_VERSION=1.0 bash "$P/tools/pkg-build.sh" --out "$pkg_repo/a" "$P/test/hello.sh" "$P/test/hello-native.sh" \
+          "$P/recipes/ca-certificates.sh" "$P/recipes/git.sh" >/dev/null || { echo "runner: building the test packages failed" >&2; exit 1; }
+        HELLO_VERSION=2.0 bash "$P/tools/pkg-build.sh" --out "$pkg_repo/b" "$P/test/hello.sh" >/dev/null
         cp "$pkg_repo"/a/ca-certificates_* "$pkg_repo"/a/git_* "$pkg_repo"/a/hello-native_* "$pkg_repo/b/"
-        kr="$ROOT/target/kpkg-host/release/kpkg-repo"
+        kr="$P/target/kpkg-host/release/kpkg-repo"
         [ -f "$pkg_key" ] || "$kr" keygen "$pkg_key" >/dev/null
         "$kr" index "$pkg_repo/a" "$pkg_key" >/dev/null
         "$kr" index "$pkg_repo/b" "$pkg_key" >/dev/null
         cp -r "$pkg_repo/b" "$pkg_repo/c"; sed -i 's/Says hello/Says HELLO/' "$pkg_repo/c/index.json"
         cp -r "$pkg_repo/b" "$pkg_repo/d"; printf X | dd of="$pkg_repo/d/hello_2.0.kpkg" bs=1 seek=100 conv=notrunc 2>/dev/null
       fi
-      # pkg_apps*: native GCC and Firefox (pkg/recipes/{gcc,firefox}.sh) from
+      # pkg_apps*: native GCC and Firefox (recipes/{gcc,firefox}.sh) from
       # repository x; 4 GiB of RAM and a 3 GiB stick.
-      # pkg_rust*: the native Rust toolchain (pkg/recipes/rust.sh) from repository r,
+      # pkg_python*: Python (recipes/python.sh) and ca-certificates from repository
+      # p; 2 GiB of RAM and a 1 GiB stick.
+      # pkg_rust*: the native Rust toolchain (recipes/rust.sh) from repository r,
       # built from the Kellos toolchain's dist tarballs when they are newer; 3 GiB of
       # RAM (rustc) and a 2 GiB stick.
       pkg_sectors=1044480 pkg_list=a
       case "$name" in
         pkg_apps*)
           mem=4G pkg_sectors=6283264 pkg_list=x
-          if [ ! -f "$pkg_repo/x/index.json" ] || [ -n "$(find "$ROOT/pkg/recipes/gcc.sh" "$ROOT/pkg/recipes/firefox.sh" \
+          if [ ! -f "$pkg_repo/x/index.json" ] || [ -n "$(find "$P/recipes/gcc.sh" "$P/recipes/firefox.sh" \
                "$ROOT/tools/lib/firefox-data.sh" /usr/lib/firefox-esr/firefox-esr -newer "$pkg_repo/x/index.json" | head -1)" ]; then
             rm -rf "$pkg_repo/x"
-            bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/x" --key "$pkg_key" "$ROOT/pkg/recipes/gcc.sh" "$ROOT/pkg/recipes/firefox.sh" >/dev/null \
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/x" --key "$pkg_key" "$P/recipes/gcc.sh" "$P/recipes/firefox.sh" >/dev/null \
               || { echo "runner: building the gcc and firefox packages failed" >&2; exit 1; }
+          fi ;;
+        pkg_python*)
+          mem=2G pkg_sectors=2093056 pkg_list=p
+          if [ ! -f "$pkg_repo/p/index.json" ] || [ -n "$(find "$P/recipes/python.sh" "$P/recipes/ca-certificates.sh" \
+               "$P/tools/build-kellos-python.sh" -newer "$pkg_repo/p/index.json" | head -1)" ]; then
+            rm -rf "$pkg_repo/p"
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/p" --key "$pkg_key" "$P/recipes/ca-certificates.sh" "$P/recipes/python.sh" >/dev/null \
+              || { echo "runner: building the python package failed" >&2; exit 1; }
           fi ;;
         pkg_rust*)
           mem=3G pkg_sectors=4186112 pkg_list=r
-          . "$ROOT/tools/lib/config.sh" "$ROOT"
-          if [ ! -f "$pkg_repo/r/index.json" ] || [ -n "$(find "$KELLOS_TOOLCHAIN_DIST" "$ROOT/pkg/recipes/rust.sh" -newer "$pkg_repo/r/index.json" | head -1)" ]; then
+          if [ ! -f "$pkg_repo/r/index.json" ] || [ -n "$(find "$KELLOS_TOOLCHAIN_DIST" "$P/recipes/rust.sh" -newer "$pkg_repo/r/index.json" | head -1)" ]; then
             rm -rf "$pkg_repo/r"
-            bash "$ROOT/tools/pkg-build.sh" --out "$pkg_repo/r" --key "$pkg_key" "$ROOT/pkg/recipes/rust.sh" >/dev/null \
+            bash "$P/tools/pkg-build.sh" --out "$pkg_repo/r" --key "$pkg_key" "$P/recipes/rust.sh" >/dev/null \
               || { echo "runner: building the rust package failed (KELLOS_TOOLCHAIN_DIST)" >&2; exit 1; }
           fi ;;
       esac
-      bash "$ROOT/pkg/test/tls.sh" "$ROOT/target/pkg-tls" 10.0.2.100
+      bash "$P/test/tls.sh" "$ROOT/target/pkg-tls" 10.0.2.100
       pkg_img="$OUT/pkg-run.img"
       rm -f "$pkg_img"
       truncate -s $(( (pkg_sectors + 4096) * 512 )) "$pkg_img"
@@ -240,7 +254,7 @@ GPT
       PATH="$PATH:/sbin:/usr/sbin" debugfs -w -f "$pkg_tmp/cmds" "$pkg_img?offset=$((2048 * 512))" >/dev/null 2>&1
       rm -rf "$pkg_tmp"
       rm -f "$OUT/pkg-port"
-      python3 "$ROOT/pkg/test/serve.py" "$pkg_repo" "$ROOT/target/pkg-tls/server.crt" "$ROOT/target/pkg-tls/server.key" "$OUT/pkg-port" &
+      python3 "$P/test/serve.py" "$pkg_repo" "$ROOT/target/pkg-tls/server.crt" "$ROOT/target/pkg-tls/server.key" "$OUT/pkg-port" &
       tls_pid=$!
       for _ in $(seq 50); do [ -s "$OUT/pkg-port" ] && break; sleep 0.1; done
       [ -s "$OUT/pkg-port" ] || { echo "runner: the test HTTPS server didn't start" >&2; exit 1; }

@@ -1,4 +1,4 @@
-//! The native Rust toolchain as a package (pkg/recipes/rust.sh): `kpkg install rust`
+//! The native Rust toolchain as a package (kpkg's recipes/rust.sh): `kpkg install rust`
 //! onto the data partition of a USB stick, from a signed repository over HTTPS
 //! (tools/runner.sh pkg_rust*), then a cargo project built and run with it.
 #![no_std]

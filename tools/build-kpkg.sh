@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# kpkg, Kellos's package manager (pkg/kpkg, docs/packages.md), for the ramdisk:
+# kpkg, Kellos's package manager (docs/packages.md), for the ramdisk. Its source is its
+# own repository, https://github.com/evemuiscool/kpkg, checked out at KELLOS_PKG
+# (tools/lib/config.sh; default ../kpkg, cloned if it isn't there).
 #   user/prebuilt/kpkg/usr/bin/kpkg   a native Kellos program (x86_64-unknown-kellos,
 #                                     static, on the Kellos libc), cross-built with the
 #                                     Kellos toolchain's stage 1 compiler
@@ -9,8 +11,8 @@
 #   user/prebuilt/kpkg/sbin/ldconfig  the host's (Debian's is static-pie): kpkg runs it
 #                                     after each change, for glibc's /etc/ld.so.cache
 # build.rs puts the tree into the root filesystem, as it does tools/build-disktools.sh's.
-# Also builds the host's kpkg and kpkg-repo (target/kpkg-host/release/) for
-# tools/pkg-build.sh.
+# Also builds the host's kpkg and kpkg-repo (target/kpkg-host/release/), as kpkg's
+# tools/pkg-build.sh does.
 #
 # The native build works as the toolchain's own does (tools/kellos-toolchain/): kpkg's
 # crates are vendored into target/kpkg-native, given target_os = "kellos" wherever they
@@ -20,8 +22,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/lib/config.sh" "$ROOT"
 out="$ROOT/user/prebuilt/kpkg"
-man="$ROOT/pkg/kpkg/Cargo.toml"
 die() { echo "build-kpkg: $*" >&2; exit 1; }
+if [ ! -d "$KELLOS_PKG" ]; then
+  git clone "${KELLOS_PKG_REPO:-https://github.com/evemuiscool/kpkg.git}" "$KELLOS_PKG" || die "can't clone kpkg into $KELLOS_PKG (set KELLOS_PKG in kellos.env)"
+fi
+src="$KELLOS_PKG/kpkg"
+man="$src/Cargo.toml"
+[ -f "$man" ] || die "$KELLOS_PKG doesn't look like a kpkg checkout (no kpkg/Cargo.toml)"
 
 # The host's tools. From /, so the kernel's .cargo/config.toml (its target, build-std)
 # doesn't apply.
@@ -34,10 +41,10 @@ if [ -z "${KPKG_LINUX:-}" ] && [ -x "$rustc1" ] && [ -n "$klibc" ]; then
   bash "$ROOT/tools/build-kellos-libc.sh"
   kl="$ROOT/third_party/kellos-libc"
   nat="$ROOT/target/kpkg-native"
-  stamp="$(cat "$man" "$ROOT/pkg/kpkg/Cargo.lock" "$0" "$ROOT/tools/kellos-toolchain/rewrite-cfgs.py" | sha256sum | cut -c1-16)"
+  stamp="$(cat "$man" "$src/Cargo.lock" "$0" "$ROOT/tools/kellos-toolchain/rewrite-cfgs.py" | sha256sum | cut -c1-16)"
   if [ "$(cat "$nat/.stamp" 2>/dev/null)" != "$stamp" ]; then
     rm -rf "$nat"; mkdir -p "$nat"
-    cp "$man" "$ROOT/pkg/kpkg/Cargo.lock" "$nat/"
+    cp "$man" "$src/Cargo.lock" "$nat/"
     ( cd "$nat"
       cargo +nightly update -q -p libc --precise 0.2.180
       cargo +nightly update -q -p cc --precise 1.2.55
@@ -47,7 +54,7 @@ if [ -z "${KPKG_LINUX:-}" ] && [ -x "$rustc1" ] && [ -n "$klibc" ]; then
       printf '[source.crates-io]\nreplace-with = "vendored"\n[source.vendored]\ndirectory = "vendor"\n[patch.crates-io]\nlibc = { path = "%s" }\n' "$klibc" > .cargo/config.toml )
     echo "$stamp" > "$nat/.stamp"
   fi
-  rm -rf "$nat/src"; cp -r "$ROOT/pkg/kpkg/src" "$nat/src"
+  rm -rf "$nat/src"; cp -r "$src/src" "$nat/src"
   ( cd "$nat" && RUSTC="$rustc1" CC_x86_64_unknown_kellos="$kl/bin/kellos-gcc" AR_x86_64_unknown_kellos=ar \
       cargo +nightly build --offline --release --target x86_64-unknown-kellos --bin kpkg > "$nat/build.log" 2>&1 ) ||
     { grep -E '^error' -A6 "$nat/build.log" | head -40; die "the native build failed ($nat/build.log; KPKG_LINUX=1 builds the Linux one)"; }
