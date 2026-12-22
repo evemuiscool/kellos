@@ -584,8 +584,8 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     if into_itself { return Err(EINVAL); }
     let _vg = dst.as_ref().filter(|d| d.is_dir()).map(|d| d.lock.lock());
     oi.ops.rename(&oi, &oname, &ni, &nname, flags)?;
-    drop(_vg);
     dentry::d_delete(&nd);
+    drop(_vg);
     dentry::d_move(&od, &ndir.dentry, &nname);
     drop(_g2);
     drop(_g1);

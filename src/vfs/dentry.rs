@@ -13,7 +13,9 @@
 //! Memory pressure trims the LRU through a shrinker.
 //!
 //! A deleted or replaced name is *unhashed*: removed from its parent's map and the LRU,
-//! but anything still holding the dentry (an open file) keeps its inode.
+//! but anything still holding the dentry (an open file) keeps its inode. A deleted
+//! directory's cached children (all negative: it is empty) are unhashed with it, and it
+//! gets no new ones: on the LRU they would keep it, and its storage, alive.
 //!
 //! Locks: `LRU` (one global SpinLockNoIrq) and each dentry's `inner`; never nested in
 //! either direction (see sync/mod.rs). Dentries and inodes may be freed when an `Arc`
@@ -107,8 +109,10 @@ pub fn d_lookup(parent: &DentryRef, name: &str) -> Option<DentryRef> {
 }
 
 /// A new dentry `name` under `parent`. With `cache`, it is reachable by name (and goes on
-/// the LRU); otherwise it lives only as long as its users.
+/// the LRU), unless `parent` was deleted; otherwise it lives only as long as its users.
+/// The caller holds the directory's inode lock.
 pub fn d_alloc(parent: &DentryRef, name: &str, inode: Option<InodeRef>, cache: bool) -> DentryRef {
+    let cache = cache && parent.is_hashed();
     let d = Arc::new(Dentry {
         sb: parent.sb.clone(),
         inner: SpinLockNoIrq::new(Inner { name: String::from(name), parent: Some(parent.clone()), inode, children: BTreeMap::new(), hashed: cache }),
@@ -126,8 +130,12 @@ pub fn d_alloc(parent: &DentryRef, name: &str, inode: Option<InodeRef>, cache: b
 
 /// The name was deleted (unlink, rmdir, replaced by rename): the dentry is unhashed.
 /// Anything still holding it (an open file, a cwd) keeps its inode; later lookups of the
-/// name make a fresh (negative) dentry.
-pub fn d_delete(d: &DentryRef) { unhash(d) }
+/// name make a fresh (negative) dentry. For a directory the caller holds its inode lock.
+pub fn d_delete(d: &DentryRef) {
+    unhash(d);
+    let children: Vec<DentryRef> = d.inner.lock().children.values().filter_map(|w| w.upgrade()).collect();
+    for c in &children { unhash(c); }
+}
 
 /// Remove from the parent's name map and the LRU.
 pub fn unhash(d: &DentryRef) {

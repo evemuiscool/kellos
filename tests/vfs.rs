@@ -271,6 +271,37 @@ fn dentry_cache_caches_and_shrinks() {
     namei::rmdir(&root(), &root(), "/dc").unwrap();
 }
 
+/// Names looked up in a directory and not found stay cached, and a dentry keeps its
+/// parent: a deleted directory must not live on (with its storage) for them.
+#[test_case]
+fn deleted_directories_are_freed() {
+    use alloc::sync::Arc;
+    let dir = |p: &str| {
+        namei::mkdir(&root(), &root(), p, 0o755).unwrap();
+        for n in ["a", "b"] { assert_eq!(lookup(&alloc::format!("{}/{}", p, n)).err(), Some(ENOENT)); }
+        Arc::downgrade(&lookup(p).unwrap().inode())
+    };
+    let d = dir("/gone");
+    namei::rmdir(&root(), &root(), "/gone").unwrap();
+    assert!(d.upgrade().is_none(), "rmdir");
+
+    // Replaced by a rename.
+    let d = dir("/gone");
+    dir("/new");
+    namei::rename(&root(), &root(), "/new", &root(), "/gone", 0).unwrap();
+    assert!(d.upgrade().is_none(), "rename");
+    namei::rmdir(&root(), &root(), "/gone").unwrap();
+
+    // Looked into after it was deleted, by someone still in it.
+    let d = dir("/gone");
+    let cwd = lookup("/gone").unwrap();
+    namei::rmdir(&root(), &root(), "/gone").unwrap();
+    assert!(namei::lookup_path(&root(), &cwd, "c", namei::FOLLOW).is_err());
+    assert!(d.upgrade().is_some());
+    drop(cwd);
+    assert!(d.upgrade().is_none(), "deleted cwd");
+}
+
 #[test_case]
 fn hard_links_and_exdev() {
     open("/h1", O_CREAT | O_WRONLY).unwrap().write(b"x").unwrap();
