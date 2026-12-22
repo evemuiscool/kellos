@@ -61,7 +61,10 @@ Known differences from Linux:
 
 - `lseek` past 2 GiB fails with `EOVERFLOW`, as on an i386 kernel; a 64-bit Linux kernel
   returns the low half.
-- `ipc` (System V IPC) and `modify_ldt` are missing.
+- `modify_ldt` is missing, and so are message queues (`ipc` has the semaphore and shared
+  memory calls).
+- `semctl` and `shmctl` through `ipc` know only the `IPC_64` structures (glibc since 2.2,
+  musl): `IPC_STAT` and `IPC_SET` without that flag are `EINVAL`.
 - What 64-bit programs lack on Kellos, 32-bit ones lack too: see [SYSCALLS.md](../SYSCALLS.md).
 
 ### `int 0x80` in a 64-bit program

@@ -49,6 +49,10 @@ const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
     (1, "overflowuid", || b"65534\n".to_vec(), None),
     (1, "pid_max", || b"4194304\n".to_vec(), None),
     (1, "tainted", || b"0\n".to_vec(), None),
+    (1, "sem", crate::ipc::sem::proc_limits, None),
+    (1, "shmall", crate::ipc::shm::proc_shmmax, None),
+    (1, "shmmax", crate::ipc::shm::proc_shmmax, None),
+    (1, "shmmni", crate::ipc::shm::proc_shmmni, None),
     (2, "drop_caches", || b"0\n".to_vec(), Some(drop_caches)),
     (2, "max_map_count", || b"65530\n".to_vec(), None),
     (2, "overcommit_memory", || b"0\n".to_vec(), None),
@@ -86,6 +90,9 @@ enum Node {
     /// /proc/asound and its files (index into `ASOUND`).
     AsoundDir,
     AsoundFile(usize),
+    /// /proc/sysvipc and its files (index into `SYSVIPC`).
+    SysvipcDir,
+    SysvipcFile(usize),
     /// /proc/sys directories and files (indexes into `SYS_DIRS`, `SYS_FILES`).
     SysDir(usize),
     SysFile(usize),
@@ -96,6 +103,9 @@ const ASOUND: &[(&str, Gen)] = &[
     ("cards", crate::drivers::sound::proc_cards), ("pcm", crate::drivers::sound::proc_pcm),
     ("version", crate::drivers::sound::proc_version),
 ];
+
+/// /proc/sysvipc.
+const SYSVIPC: &[(&str, Gen)] = &[("sem", crate::ipc::sem::proc_sem), ("shm", crate::ipc::shm::proc_shm)];
 
 /// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). There is one
 /// namespace of each kind; the numbers are Linux's for the initial namespaces.
@@ -163,6 +173,8 @@ fn ino_of(n: Node) -> u64 {
         Node::NetFile(i) => 0x800 + i as u64,
         Node::AsoundDir => 9,
         Node::AsoundFile(i) => 0x900 + i as u64,
+        Node::SysvipcDir => 10,
+        Node::SysvipcFile(i) => 0x980 + i as u64,
         Node::SysDir(i) => 0xa00 + i as u64,
         Node::SysFile(i) => 0xb00 + i as u64,
     }
@@ -170,7 +182,7 @@ fn ino_of(n: Node) -> u64 {
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
-        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir | Node::AsoundDir
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir | Node::AsoundDir | Node::SysvipcDir
         | Node::SysDir(_) => S_IFDIR | 0o555,
         Node::SysFile(i) => if SYS_FILES[i].3.is_some() { S_IFREG | 0o644 } else { S_IFREG | 0o444 },
         Node::NsDir(_) => S_IFDIR | 0o511,
@@ -179,7 +191,7 @@ fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
         Node::PidFile(_, i) if PID_FILES[i] == "comm" => S_IFREG | 0o644,
-        Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) | Node::AsoundFile(_) => S_IFREG | 0o444,
+        Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) | Node::AsoundFile(_) | Node::SysvipcFile(_) => S_IFREG | 0o444,
     };
     // A process's files belong to its effective uid and gid (like Linux for a dumpable
     // process), so it can read its own /proc/<pid>/fd.
@@ -254,6 +266,7 @@ impl InodeOps for ProcOps {
                 if name == "self" { Some(Node::SelfLink) }
                 else if name == "net" { Some(Node::NetDir) }
                 else if name == "asound" { Some(Node::AsoundDir) }
+                else if name == "sysvipc" { Some(Node::SysvipcDir) }
                 else if name == "sys" { Some(Node::SysDir(0)) }
                 else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
                 else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
@@ -277,6 +290,7 @@ impl InodeOps for ProcOps {
             }
             Node::NetDir => crate::net::procnet::FILES.iter().position(|f| *f == name).map(Node::NetFile),
             Node::AsoundDir => ASOUND.iter().position(|f| f.0 == name).map(Node::AsoundFile),
+            Node::SysvipcDir => SYSVIPC.iter().position(|f| f.0 == name).map(Node::SysvipcFile),
             Node::SysDir(d) => SYS_DIRS.iter().enumerate().position(|(i, &(p, n))| i != 0 && p == d && n == name).map(Node::SysDir)
                 .or_else(|| SYS_FILES.iter().position(|&(p, n, ..)| p == d && n == name).map(Node::SysFile)),
             Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
@@ -295,6 +309,7 @@ impl InodeOps for ProcOps {
                 entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
                 entries.push((900, String::from("net"), ino_of(Node::NetDir), 4));
                 entries.push((901, String::from("asound"), ino_of(Node::AsoundDir), 4));
+                entries.push((903, String::from("sysvipc"), ino_of(Node::SysvipcDir), 4));
                 entries.push((902, String::from("sys"), ino_of(Node::SysDir(0)), 4));
                 for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
                 for p in process::procs_info() {
@@ -321,6 +336,9 @@ impl InodeOps for ProcOps {
                 for (i, &(p, n, ..)) in SYS_FILES.iter().enumerate() {
                     if p == d { entries.push((100 + i as u64, String::from(n), ino_of(Node::SysFile(i)), 8)); }
                 }
+            }
+            Node::SysvipcDir => {
+                for (i, n) in SYSVIPC.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::SysvipcFile(i)), 8)); }
             }
             Node::AsoundDir => {
                 for (i, n) in ASOUND.iter().enumerate() { entries.push((2 + i as u64, String::from(n.0), ino_of(Node::AsoundFile(i)), 8)); }
@@ -371,6 +389,7 @@ impl InodeOps for ProcOps {
     fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> {
         match self.0 {
             Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
+            Node::SysvipcFile(i) => { let g = SYSVIPC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::AsoundFile(i) => { let g = ASOUND[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::SysFile(i) => Arc::new(SysFile(i)),
             Node::NetFile(i) => Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(crate::net::procnet::FILES[i]))))),

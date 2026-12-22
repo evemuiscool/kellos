@@ -5,6 +5,7 @@
 //! take the 64-bit structures and so mostly need nothing from us.
 use super::conv;
 use super::{native, seg, signal as sig32, widen, Args, Entry, Scratch, COMPAT, NONE};
+use crate::ipc::{sem, shm, Layout, IPC_INFO, IPC_SET, IPC_STAT};
 use crate::process;
 use crate::signal::{self, SigAction, UNBLOCKABLE};
 use crate::syscall::errno::*;
@@ -341,6 +342,51 @@ fn sysinfo(out: u32) -> SysResult {
     Ok(0)
 }
 
+// ---------------- System V IPC ----------------
+
+/// ipc: every System V IPC call behind one number (libraries that must run on kernels
+/// before 5.1 use it). Message queues are missing, for 64-bit programs too.
+fn sysv_ipc(s: &mut Scratch, a: &Args) -> SysResult {
+    const SEMOP: u32 = 1; const SEMGET: u32 = 2; const SEMCTL: u32 = 3; const SEMTIMEDOP: u32 = 4;
+    const SHMAT: u32 = 21; const SHMDT: u32 = 22; const SHMGET: u32 = 23; const SHMCTL: u32 = 24;
+    let [call, first, second, third, ptr, fifth] = *a;
+    let w = widen(b"uuuuuu", a);
+    match call & 0xffff {
+        SEMOP => sem::sys_semtimedop(w[1], w[4], w[2], 0),
+        SEMTIMEDOP => { let t = time_in(s, fifth)?; sem::sys_semtimedop(w[1], w[4], w[2], t) }
+        SEMGET => sem::sys_semget(w[1], w[2], w[3]),
+        SEMCTL => {
+            if ptr == 0 { return Err(EINVAL); }
+            let arg: u32 = read_user(w[4])?;
+            let cmd = ipc64(third, &[IPC_SET, IPC_STAT, sem::SEM_STAT, sem::SEM_STAT_ANY])?;
+            sem::sys_semctl(w[1], w[2], cmd, arg as u64, Layout::Narrow)
+        }
+        SHMAT => {
+            if call >> 16 == 1 { return Err(EINVAL); } // iBCS2's way of returning the address
+            let at = shmat(first, ptr, second)?;
+            write_user(w[3], at as u32)?;
+            Ok(0)
+        }
+        SHMDT => shm::sys_shmdt(w[4]),
+        SHMGET => shm::sys_shmget(w[1], w[2], w[3]),
+        SHMCTL => {
+            let cmd = ipc64(second, &[IPC_SET, IPC_STAT, IPC_INFO, shm::SHM_STAT, shm::SHM_STAT_ANY])?;
+            shm::sys_shmctl(w[1], cmd, w[4], Layout::Narrow)
+        }
+        _ => Err(ENOSYS),
+    }
+}
+
+/// A *ctl command without its IPC_64 flag, which commands with a structure (`structs`)
+/// must have: without it they mean the structures of before Linux 2.4.
+fn ipc64(cmd: u32, structs: &[u32]) -> SysResult {
+    const IPC_64: u32 = 0x100;
+    if cmd & IPC_64 == 0 && structs.contains(&cmd) { return Err(EINVAL); }
+    Ok((cmd & !IPC_64) as u64)
+}
+
+fn shmat(id: u32, addr: u32, flags: u32) -> SysResult { shm::attach(id as i32, addr as u64, flags, !super::current_is_32bit()) }
+
 // ---------------- the calls ----------------
 
 /// i386 call `n`, one of the table's `compat` ones.
@@ -454,6 +500,12 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
         271 => { let t = times_in::<4>(s, a1)?; native(nr::UTIMES, [w[0], t, 0, 0, 0, 0]) }
         299 => { let t = times_in::<4>(s, a2)?; native(nr::FUTIMESAT, [w[0], w[1], t, 0, 0, 0]) }
         320 => { let t = times_in::<4>(s, a2)?; native(nr::UTIMENSAT, [w[0], w[1], t, w[3], 0, 0]) }
+
+        // System V IPC
+        117 => sysv_ipc(s, a),
+        394 => sem::sys_semctl(w[0], w[1], w[2], w[3], Layout::Narrow),
+        396 => shm::sys_shmctl(w[0], w[1], w[2], Layout::Narrow),
+        397 => shmat(a0, a1, a2),
 
         // files
         19 => {

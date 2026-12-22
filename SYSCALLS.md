@@ -126,6 +126,17 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 
 `/proc/<pid>/maps`, `smaps` and `statm` describe the address space; `/proc/meminfo` has `Mapped:`.
 
+## System V IPC
+| # | Name | Notes |
+|---|------|-------|
+| 64, 65, 220 | semget, semop, semtimedop | all or nothing; waiters are served in order, by whoever changes the set; `IPC_NOWAIT`, `SEM_UNDO` (shared by threads, `CLONE_SYSVSEM`); limits: 32000 sets of up to 32000, 256000 semaphores in all, 500 operations |
+| 66 | semctl | `GETVAL SETVAL GETALL SETALL GETPID GETNCNT GETZCNT`, `IPC_STAT IPC_SET IPC_RMID IPC_INFO`, `SEM_STAT SEM_STAT_ANY SEM_INFO` |
+| 29, 30, 67 | shmget, shmat, shmdt | zero-filled when touched, never swapped out; `SHM_RDONLY SHM_RND SHM_REMAP SHM_EXEC`; `SHM_HUGETLB` is `ENOMEM`; 4096 segments |
+| 31 | shmctl | `IPC_STAT IPC_SET IPC_RMID IPC_INFO`, `SHM_STAT SHM_STAT_ANY SHM_INFO`, `SHM_LOCK SHM_UNLOCK` (only the mode bit: nothing to do); a removed segment lives until its last detach |
+
+Permissions are checked as on Linux. `/proc/sysvipc/{sem,shm}`, `/proc/sys/kernel/{sem,shmmax,shmall,shmmni}`.
+Message queues (68-71) are not implemented. The code is in `src/ipc/`, the test `user/c/sysvtest.c`.
+
 ## Misc
 | # | Name | Notes |
 |---|------|-------|

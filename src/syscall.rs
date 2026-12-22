@@ -114,6 +114,14 @@ pub mod nr {
     pub const MLOCK2: u64 = 325;
     pub const GETCPU: u64 = 309;
     pub const WAITID: u64 = 247;
+    pub const SHMGET: u64 = 29;
+    pub const SHMAT: u64 = 30;
+    pub const SHMCTL: u64 = 31;
+    pub const SHMDT: u64 = 67;
+    pub const SEMGET: u64 = 64;
+    pub const SEMOP: u64 = 65;
+    pub const SEMCTL: u64 = 66;
+    pub const SEMTIMEDOP: u64 = 220;
     pub const MEMBARRIER: u64 = 324;
     pub const RSEQ: u64 = 334;
     pub const SETXATTR: u64 = 188; // ..= 199: setxattr, lsetxattr, fsetxattr, getxattr, lgetxattr,
@@ -280,6 +288,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const EBUSY: i64 = 16;
     pub const EINTR: i64 = 4;
+    pub const EIDRM: i64 = 43;
     pub const EAGAIN: i64 = 11;
     pub const ENFILE: i64 = 23;
     pub const EBADFD: i64 = 77;
@@ -637,6 +646,14 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
             _ => Err(EINVAL),
         },
         nr::FUTEX => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
+        nr::SEMGET => crate::ipc::sem::sys_semget(a0, a1, a2),
+        nr::SEMOP => crate::ipc::sem::sys_semtimedop(a0, a1, a2, 0),
+        nr::SEMTIMEDOP => crate::ipc::sem::sys_semtimedop(a0, a1, a2, a3),
+        nr::SEMCTL => crate::ipc::sem::sys_semctl(a0, a1, a2, a3, crate::ipc::Layout::Wide),
+        nr::SHMGET => crate::ipc::shm::sys_shmget(a0, a1, a2),
+        nr::SHMAT => crate::ipc::shm::attach(a0 as i32, a1, a2 as u32, false),
+        nr::SHMDT => crate::ipc::shm::sys_shmdt(a0),
+        nr::SHMCTL => crate::ipc::shm::sys_shmctl(a0, a1, a2, crate::ipc::Layout::Wide),
         nr::RSEQ | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
         // No extended attributes on any filesystem: reads find none, writes aren't supported.
         n @ nr::SETXATTR..=nr::REMOVEXATTR_LAST => match n {

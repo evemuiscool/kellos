@@ -295,6 +295,9 @@ pub struct Process {
     pub pdeath_sig: u8,
     /// User and group ids (see `cred`).
     pub cred: crate::cred::Cred,
+    /// What semop's SEM_UNDO is to undo at exit: shared by threads (CLONE_SYSVSEM), kept
+    /// by execve, not inherited by fork.
+    pub sem_undo: Option<crate::ipc::sem::UndoRef>,
 }
 
 /// Every capability Linux defines (CAP_LAST_CAP = 40, CAP_CHECKPOINT_RESTORE).
@@ -317,7 +320,7 @@ impl Process {
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
             caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false, pdeath_sig: 0,
-            cred: crate::cred::Cred::ROOT,
+            cred: crate::cred::Cred::ROOT, sem_undo: None,
             #[cfg(kellos_kcov)]
             kcov: None,
         }
@@ -1056,6 +1059,7 @@ pub fn exit_thread(wstatus: i32) -> ! {
         crate::tlb::load_cr3(k);
         drop(mm);
     }
+    crate::ipc::sem::exit();
     // Then files, cwd and exe, also while still Running: the last close can sleep for a
     // long time (closing /dev/nvidia0 shuts the GPU down), and a sleep once the state
     // below says Zombie/Dead would overwrite it and bring the task back to life.
@@ -1373,6 +1377,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     if f & (CLONE_VM | CLONE_VFORK) == CLONE_VM { p.sig.alt = crate::signal::AltStack::NONE; }
     p.strace = strace;
     p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred;
+    if f & CLONE_SYSVSEM != 0 { p.sem_undo = Some(crate::ipc::sem::current_undo()); }
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
     if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
     let vfork = (f & CLONE_VFORK != 0).then(|| Arc::new(crate::sync::Completion::new()));

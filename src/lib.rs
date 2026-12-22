@@ -29,6 +29,7 @@ pub mod gdt;
 pub mod hw;
 pub mod interrupts;
 pub mod iommu;
+pub mod ipc;
 pub mod kc;
 #[cfg(kellos_kcov)]
 pub mod kcov;
