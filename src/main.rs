@@ -63,6 +63,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Some(Err(e)) => println!("/data: data partition not mounted ({})", e),
         None => {}
     }
+    if let Err(e) = kellos::persist::machine_id() { println!("/etc/machine-id: {}", e); }
     match if installer { None } else { kellos::persist::setup_boot() } {
         Some(Ok(desc)) => println!("/boot: {}", desc),
         Some(Err(e)) => println!("/boot: EFI partition not mounted ({})", e),

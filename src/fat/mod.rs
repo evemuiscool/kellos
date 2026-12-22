@@ -1452,16 +1452,9 @@ pub struct FatType { name: &'static str, lfn: bool }
 
 impl FileSystemType for FatType {
     fn name(&self) -> &'static str { self.name }
+    fn device(&self, source: &str) -> Result<Option<u64>> { Ok(Some(bdev::devno_of(&crate::ext2::source_device(source)?))) }
     fn mount(&self, source: &str, flags: u64, data: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
-        let dev = if source.starts_with('/') {
-            let p = vfs::namei::lookup_path(&vfs::current_root(), &vfs::current_cwd(), source, vfs::namei::FOLLOW)?;
-            let i = p.inode();
-            if i.mode() & vfs::S_IFMT != vfs::S_IFBLK { return Err(ENOTBLK); }
-            let rdev = i.meta.lock().rdev;
-            bdev::device(rdev).ok_or(ENXIO)?
-        } else {
-            crate::block::find(source).ok_or(ENOENT)?
-        };
+        let dev = crate::ext2::source_device(source)?;
         if crate::ext2::mount_source(&dev).is_none() && !dev.read_only() && !crate::block::under_hypervisor() && dev.role().is_none() && !dev.is_unlocked() {
             return Err(EPERM);
         }

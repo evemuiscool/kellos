@@ -197,6 +197,22 @@ pub fn setup() -> Option<Result<String, &'static str>> {
     Some(layout(DATA).map(|binds| format!("{}; {}", desc, binds)))
 }
 
+/// Give this system its /etc/machine-id (D-Bus and Steam want one): random, made at the
+/// first boot, and kept when /etc is on the data partition.
+pub fn machine_id() -> Result<(), &'static str> {
+    const FILE: &str = "/etc/machine-id";
+    if read(FILE).is_some_and(|b| b.trim_ascii().len() == 32) { return Ok(()); }
+    let mut id = [0u8; 16];
+    crate::net::wifi::random(&mut id);
+    // As systemd makes them: a version 4 UUID.
+    id[6] = id[6] & 0x0f | 0x40;
+    id[8] = id[8] & 0x3f | 0x80;
+    let mut s = String::new();
+    for b in id { s.push_str(&format!("{:02x}", b)); }
+    s.push('\n');
+    write(FILE, s.as_bytes(), 0o444)
+}
+
 /// Lay out the data filesystem mounted at `data` and bind its directories into
 /// place. Returns a description of what was done.
 pub fn layout(data: &str) -> Result<String, &'static str> {

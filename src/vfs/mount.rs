@@ -57,6 +57,8 @@ pub trait FileSystemType: Send + Sync {
     /// Make a new instance. `source` is the device (or a name, for virtual filesystems).
     /// Returns the superblock and its root inode.
     fn mount(&self, source: &str, flags: u64, data: &str) -> Result<(Arc<SuperBlock>, InodeRef)>;
+    /// The device number of the block device `source`, for filesystems that are on one.
+    fn device(&self, _source: &str) -> Result<Option<u64>> { Ok(None) }
 }
 
 /// One mounted filesystem's operations (Linux's super_operations).
@@ -487,6 +489,27 @@ pub fn do_mount(source: &str, target: &Path, fstype: &str, flags: u64, data: &st
     let user_ns = userns::current();
     // In a user namespace: only what gives access to nothing that exists.
     if user_ns.is_some() && !matches!(t.name(), "tmpfs" | "ramfs") { return Err(EPERM); }
+    // A device has one filesystem, however often it is mounted: a second one would not
+    // see what the first has changed and not yet written, and overwrite it.
+    if let Some(dev) = t.device(source)? {
+        if let Some(m) = mounts().into_iter().find(|m| m.sb.dev == dev) {
+            // EROFS, on which mount(8) tries read-only. (Linux: EBUSY either way.)
+            match (m.sb.read_only(), flags & MS_RDONLY != 0) {
+                (true, false) => return Err(EROFS),
+                (false, true) => return Err(EBUSY),
+                _ => {}
+            }
+            let mut root = m.root.clone();
+            while let Some(p) = root.parent() { root = p; }
+            if !target.dentry.is_hashed() && !target.dentry.is_root() { return Err(ENOENT); }
+            publish(&new_mount(m.sb.clone(), root, flags), Some(target.clone()), target.mnt.ns.load(Ordering::Relaxed));
+            return Ok(());
+        }
+        // Unmounted with MNT_DETACH, and still in use.
+        let mut on = ON_DEVICES.lock();
+        on.retain(|s| s.strong_count() != 0);
+        if on.iter().filter_map(|s| s.upgrade()).any(|s| s.dev == dev && s.live.load(Ordering::Relaxed) != 0) { return Err(EBUSY); }
+    }
     let (sb, root) = t.mount(source, flags & (MNT_FLAGS | MS_SILENT), data)?;
     *sb.owner.lock() = user_ns;
     let d = Dentry::new_root(&sb, root);
@@ -559,8 +582,12 @@ pub fn bind(src: &Path, target: &Path) -> Result<()> {
     bind_locked(src, target, false)
 }
 
+/// Filesystems on block devices that were ever attached and may still be in use.
+static ON_DEVICES: SpinLockNoIrq<Vec<Weak<SuperBlock>>> = SpinLockNoIrq::new(Vec::new());
+
 fn attach(sb: Arc<SuperBlock>, root: DentryRef, target: &Path, flags: u64) -> Result<()> {
     if !target.dentry.is_hashed() && !target.dentry.is_root() { return Err(ENOENT); }
+    if super::major(sb.dev) != 0 { ON_DEVICES.lock().push(Arc::downgrade(&sb)); }
     publish(&new_mount(sb, root, flags), Some(target.clone()), target.mnt.ns.load(Ordering::Relaxed));
     Ok(())
 }

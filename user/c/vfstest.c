@@ -324,6 +324,14 @@ static int t_mount(const char *d) {
     CHECK(mount(dev, "/tmp/mnt", "ext2") == 0, "mount elsewhere", 0);
     char buf[32] = {0};
     CHECK(get_file("/tmp/mnt/persist.txt", buf, 32) == 16 && memeq(buf, "survives remount", 16), "data after remount", 0);
+    /* Mounted twice, it is one filesystem: each place sees at once what the other wrote. */
+    mkdir("/tmp/mnt2", 0755);
+    CHECK(syscall6(SYS_mount, (long)dev, (long)"/tmp/mnt2", (long)"ext2", 1 /* MS_RDONLY */, 0, 0) == -EBUSY, "read-only beside read-write", 0);
+    CHECK(mount(dev, "/tmp/mnt2", "ext2") == 0, "mount twice", 0);
+    CHECK(put_file("/tmp/mnt2/twice.txt", "one filesystem") == 0, "write in the second", 0);
+    CHECK(get_file("/tmp/mnt/twice.txt", buf, 32) == 14 && memeq(buf, "one filesystem", 14), "read in the first", 0);
+    CHECK(unlink("/tmp/mnt/twice.txt") == 0 && stat("/tmp/mnt2/twice.txt", &st) == -ENOENT, "removed in both", 0);
+    CHECK(umount("/tmp/mnt2") == 0, "umount the second", 0);
     unlink("/tmp/mnt/persist.txt");
     CHECK(umount("/tmp/mnt") == 0, "umount 2", 0);
     CHECK(mount(dev, "/disk", "ext2") == 0, "mount back", 0);

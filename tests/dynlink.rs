@@ -129,6 +129,25 @@ fn glibc_host_programs() {
                         printf 'b\\nc\\na\\n' | ./sort; echo \"sort=$?\"\n\
                         ./stat -c '%s %F' /etc/hostname; echo \"stat=$?\"\nexit 0\n");
     if out.contains("\nskip") { return; }
-    expect(&out, &["/lib64 -> /disk/lib64", "ls=0", "a\nb\nc", "sort=0", "7 regular file", "stat=0"]);
+    expect(&out, &[" /lib64\nls=0", "ls=0", "a\nb\nc", "sort=0", "7 regular file", "stat=0"]);
     assert_eq!(st, exited(0), "{}", out);
+}
+
+/// glibc's directories are real ones here, not links into /disk, and the system gets an
+/// id that stays the same.
+#[test_case]
+fn debian_paths_and_machine_id() {
+    if !have_glibc() { return; }
+    kellos::persist::machine_id().unwrap();
+    let (st, out) = sh("cp /etc/machine-id /tmp/mid; wc -c < /etc/machine-id; grep -cE '^[0-9a-f]{32}$' /etc/machine-id\n\
+        for d in /lib64 /lib/x86_64-linux-gnu; do echo \"$d=$(realpath $d)\"; done\n\
+        realpath /lib64/ld-linux-x86-64.so.2; cat /etc/ld.so.conf.d/kellos.conf; ghello >/dev/null; echo \"ghello=$?\"\nexit 0\n");
+    kellos::persist::machine_id().unwrap();
+    let (_, same) = sh("cmp /etc/machine-id /tmp/mid; echo \"same=$?\"; rm /tmp/mid\nexit 0\n");
+    assert_eq!(st, exited(0), "{}", out);
+    for w in ["33\n1\n", "/lib64=/lib64\n", "/lib/x86_64-linux-gnu=/lib/x86_64-linux-gnu\n", "\n/lib64/ld-linux-x86-64.so.2\n",
+              "/lib/i386-linux-gnu\n", "ghello=0"] {
+        assert!(out.contains(w), "missing {:?} in:\n{}", w, out);
+    }
+    assert!(same.contains("same=0"), "{}", same);
 }

@@ -29,6 +29,33 @@ pub fn init(programs: &[(&str, &'static [u8])]) {
     init_with_applets(programs, &[]);
 }
 
+/// What glibc programs find at Debian's paths but /disk holds: glibc itself
+/// (tools/install-glibc.sh, and install-glibc32.sh for 32-bit programs) and data files
+/// (/usr/share/vulkan/icd.d, ...: tools/install-vulkan.sh).
+const FROM_DISK: &[&str] = &["lib64", "lib/x86_64-linux-gnu", "lib/i386-linux-gnu", "lib/ld-linux.so.2",
+    "usr/lib/x86_64-linux-gnu", "usr/share"];
+
+/// Once /disk is mounted, show what it has of `FROM_DISK` in place. Bind mounts, not
+/// links into /disk: a container that takes this system's /lib (Steam's) follows a
+/// library's real path, which must not lead somewhere it doesn't have.
+pub fn bind_from_disk() {
+    let r = mount::root_path();
+    for path in FROM_DISK {
+        let find = |p: &str| super::namei::lookup_path(&r, &r, p, super::namei::FOLLOW).ok();
+        let Some(src) = find(&alloc::format!("/disk/{}", path)) else { continue };
+        let mut parts: Vec<&str> = path.split('/').collect();
+        let name = parts.pop().unwrap();
+        let dir = parts.iter().fold(r.inode(), |d, c| tmpfs::add_dir(&d, c, 0o755));
+        if dir.ops.lookup(&dir, name).ok().flatten().is_none() {
+            if src.inode().is_dir() { tmpfs::add_dir(&dir, name, 0o755); } else { tmpfs::add_static(&dir, name, 0o755, b""); }
+        }
+        let at = find(&alloc::format!("/{}", path));
+        if at.is_none_or(|at| mount::bind(&src, &at).is_err()) {
+            crate::serial_println!("[rootfs] cannot show /disk/{} at /{}", path, path);
+        }
+    }
+}
+
 /// Like `init`, plus BusyBox: its applets fill /bin (each is the busybox binary
 /// itself; BusyBox picks the applet from argv[0]), and /bin/sh is BusyBox ash.
 /// kellos's own programs are always in /usr/bin, and in /bin where BusyBox has no
@@ -46,14 +73,10 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     let bin = tmpfs::add_dir(&r, "bin", 0o755);
     let usr = tmpfs::add_dir(&r, "usr", 0o755);
     let usr_bin = tmpfs::add_dir(&usr, "bin", 0o755);
-    // Data files of glibc programs (the Vulkan loader's /usr/share/vulkan/icd.d, ...)
-    // live on the data disk, like their libraries (tools/install-vulkan.sh).
-    tmpfs::add_symlink(&usr, "share", "/disk/usr/share");
-    // ... and their other files at Debian's paths (tools/install-firefox.sh). /usr/lib
+    // Files of glibc programs at Debian's paths (tools/install-firefox.sh). /usr/lib
     // itself holds musl libraries from the kernel image (ROOT_FILES below).
     let usr_lib = tmpfs::add_dir(&usr, "lib", 0o755);
     tmpfs::add_symlink(&usr_lib, "firefox-esr", "/disk/usr/lib/firefox-esr");
-    tmpfs::add_symlink(&usr_lib, "x86_64-linux-gnu", "/disk/usr/lib/x86_64-linux-gnu");
     let busybox = programs.iter().find(|(n, _)| *n == "busybox").map(|(_, d)| *d);
     for (name, data) in programs {
         if *name != "busybox" { tmpfs::add_static(&usr_bin, name, 0o755, data); }
@@ -108,6 +131,10 @@ export PATH\n\
 [ -n \"$BASH_VERSION\" ] && [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n\
 cat /etc/motd\n\
 for f in /etc/profile.d/*.sh /disk/etc/profile.d/*.sh; do [ -r \"$f\" ] && . \"$f\"; done; unset f\n");
+    // glibc's linker looks in /lib/x86_64-linux-gnu by itself, but not for 32-bit
+    // libraries. Its cache is made by ldconfig, which kpkg runs.
+    f("ld.so.conf", b"include /etc/ld.so.conf.d/*.conf\n");
+    f("ld.so.conf.d/kellos.conf", b"/lib/x86_64-linux-gnu\n/lib/i386-linux-gnu\n");
     f("ld-musl-x86_64.path", LD_PATH);
     f("ld-kellos-x86_64.path", LD_PATH);
     // Interactive bash: coloured prompt, history kept on the persistent disk, the usual
@@ -155,15 +182,7 @@ https://kellos.org/pkg/\n");
         let dir = parts.iter().fold(r.clone(), |d, c| tmpfs::add_dir(&d, c, 0o755));
         tmpfs::add_symlink(&dir, name, target);
     }
-    // glibc programs, with glibc itself installed on the data disk by
-    // tools/install-glibc.sh: its dynamic linker is /lib64/ld-linux-x86-64.so.2 and its
-    // libraries are in /lib/x86_64-linux-gnu, as on Debian.
-    tmpfs::add_symlink(&r, "lib64", "/disk/lib64");
-    let lib = tmpfs::add_dir(&r, "lib", 0o755);
-    tmpfs::add_symlink(&lib, "x86_64-linux-gnu", "/disk/lib/x86_64-linux-gnu");
-    // The same for 32-bit programs (tools/install-glibc32.sh).
-    tmpfs::add_symlink(&lib, "ld-linux.so.2", "/disk/lib/ld-linux.so.2");
-    tmpfs::add_symlink(&lib, "i386-linux-gnu", "/disk/lib/i386-linux-gnu");
+    tmpfs::add_dir(&r, "lib", 0o755);
     // A fuzzing kernel has Linux's path to kcov (and syzkaller's sandbox binds /sys),
     // and the class directory Linux's mac80211_hwsim module makes, which is what
     // syzkaller looks for before injecting WiFi frames (simulated radios: net/wifi/hwsim.rs).

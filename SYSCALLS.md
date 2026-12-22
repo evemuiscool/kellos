@@ -96,7 +96,7 @@ chroot and device mknod need their capabilities.
 | 188-199 | *xattr | no extended attributes: get → `-ENODATA`, list → empty, set/remove → `-EOPNOTSUPP` |
 | 221 | fadvise64 | accepted (checks the fd), no effect |
 | 137, 138 | statfs, fstatfs | |
-| 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC` per mount, `MS_REMOUNT` (with `MS_BIND`: this mount only), `MS_BIND` (files too) and `MS_REC`, `MS_MOVE`, `MS_PRIVATE`/`MS_SLAVE` (nothing to do: every mount is private), `MS_UNBINDABLE`; `MS_SHARED` → `-EINVAL`; `MNT_DETACH` (the whole tree), `MNT_FORCE`; 2048 mounts per namespace |
+| 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC` per mount, `MS_REMOUNT` (with `MS_BIND`: this mount only), `MS_BIND` (files too) and `MS_REC`, `MS_MOVE`, `MS_PRIVATE`/`MS_SLAVE` (nothing to do: every mount is private), `MS_UNBINDABLE`; `MS_SHARED` → `-EINVAL`; `MNT_DETACH` (the whole tree), `MNT_FORCE`; 2048 mounts per namespace; a device mounted twice is one filesystem (`-EBUSY` read-only beside read-write, `-EROFS` the other way round) |
 | 155 | pivot_root | not in the initial mount namespace (`-EINVAL`) |
 | 436 | close_range | `CLOSE_RANGE_UNSHARE`, `CLOSE_RANGE_CLOEXEC` |
 | 22, 293 | pipe, pipe2 | |

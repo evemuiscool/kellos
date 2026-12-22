@@ -214,7 +214,7 @@ GPT
       # diffutils with gcc, make and pkgconf from repository g, and GNU hello's tarball;
       # 3 GiB of RAM and a 2 GiB stick.
       # pkg_clitools*: vim, nano, htop, tmux, less, tree, zip, unzip, xz, zstd, jq, rsync,
-      # sqlite and openssh from repository t; 2 GiB of RAM and a 1 GiB stick.
+      # sqlite, openssh, coreutils and dbus from repository t; 2 GiB of RAM and a 1 GiB stick.
       # pkg_devtools*: gcc, curl, make, cmake, ninja and pkgconf from repository v; 3 GiB
       # of RAM and a 2 GiB stick.
       # pkg_python*: Python (recipes/python.sh) and ca-certificates from repository
@@ -254,7 +254,7 @@ GPT
                -newer "$pkg_repo/t/index.json" | head -1)" ]; then
             rm -rf "$pkg_repo/t"
             bash "$P/tools/pkg-build.sh" --out "$pkg_repo/t" --key "$pkg_key" \
-              "$P"/recipes/{vim,nano,htop,tmux,less,tree,zip,unzip,xz,zstd,jq,rsync,sqlite,openssh}.sh >/dev/null \
+              "$P"/recipes/{vim,nano,htop,tmux,less,tree,zip,unzip,xz,zstd,jq,rsync,sqlite,openssh,coreutils,dbus}.sh >/dev/null \
               || { echo "runner: building the command-line tool packages failed" >&2; exit 1; }
           fi ;;
         pkg_devtools*)

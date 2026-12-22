@@ -1,5 +1,5 @@
 //! Everyday command-line tools (kpkg's recipes/{vim,nano,htop,tmux,less,tree,zip,unzip,
-//! xz,zstd,jq,rsync,sqlite,openssh}.sh): installed from a signed repository over HTTPS
+//! xz,zstd,jq,rsync,sqlite,openssh,coreutils,dbus}.sh): installed from a signed repository over HTTPS
 //! (tools/runner.sh pkg_clitools*), then each used. The full-screen ones run in tmux
 //! panes: keys go in with send-keys, and the screen is read back with capture-pane.
 #![no_std]
@@ -57,7 +57,7 @@ fn expect(out: &str, wants: &[&str]) {
 }
 
 const PROFILE: &str = "set -e\n. /etc/profile\ncd /root\n";
-const TOOLS: &str = "vim nano htop tmux less tree zip unzip xz zstd jq rsync sqlite openssh";
+const TOOLS: &str = "vim nano htop tmux less tree zip unzip xz zstd jq rsync sqlite openssh coreutils dbus";
 
 /// Shell functions for tmux: `pane CMD` starts CMD in a fresh 100x30 session, `keys ...`
 /// types, `waitfor TEXT` waits up to 20 s for TEXT on the screen, `done_` ends it.
@@ -201,4 +201,33 @@ fn z_shut_down_cleanly() {
     mount::shutdown();
     assert!(!mount::mounts().iter().any(|m| m.sb.fs_type.starts_with("ext")), "still mounted after shutdown");
     serial_println!("[test] unmounted; the runner checks the data partition with e2fsck");
+}
+
+#[test_case]
+fn coreutils() {
+    let (st, out) = run("command -v realpath ls\nrealpath --no-symlinks /usr/local/bin/ls\nrealpath /usr/local/bin/ls\n\
+        ls --version | head -1\nmkdir -p /tmp/cu; cd /tmp/cu; printf '10\\n9\\n1K\\n' | sort -h | paste -sd,\n\
+        cp --reflink=auto -v /etc/hostname h; stat --printf='%s %a\\n' h; date -u -d '2026-12-22 +1 day' +%F; sha256sum --tag /dev/null\n\
+        nproc; df --output=target / | tail -1; timeout 1 sleep 5 || echo \"timeout=$?\"\n");
+    assert_eq!(st, exited(0), "{}", out);
+    expect(&out, &["/usr/local/bin/realpath", "/usr/local/bin/ls", "/opt/coreutils/bin/coreutils", "GNU coreutils", "9,10,1K",
+                   "'/etc/hostname' -> 'h'", "7 644", "2026-12-23", "SHA256 (/dev/null) = e3b0c442", "timeout=124"]);
+}
+
+/// A session bus: names are given out, a message reaches its receiver and is answered,
+/// and an ordinary user gets a bus as root does.
+#[test_case]
+fn dbus() {
+    persist::machine_id().unwrap();
+    let id = "dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.Peer.GetMachineId";
+    let (st, out) = run(&alloc::format!("cat > /tmp/bus.sh <<'E'\nid -u\n{id} | grep -c $(cat /etc/machine-id)\n\
+        dbus-test-tool echo --name=org.kellos.Echo & sleep 1\n\
+        dbus-send --session --print-reply --dest=org.kellos.Echo / org.kellos.Echo.Hi string:x | head -1\n\
+        dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetConnectionUnixUser string:org.kellos.Echo\n\
+        kill %1 2>/dev/null; echo bus-done\nE\n\
+        chmod 755 /tmp/bus.sh; dbus-run-session sh /tmp/bus.sh; echo \"root=$?\"\n\
+        adduser -D joe && id joe; cd /tmp; setuidgid joe dbus-run-session sh /tmp/bus.sh; echo \"user=$?\"\n"));
+    assert_eq!(st, exited(0), "{}", out);
+    expect(&out, &["bus-done\nroot=0", "bus-done\nuser=0", "uint32 0", "uint32 1000", "uid=1000(joe)", "method return"]);
+    assert_eq!(out.lines().filter(|l| *l == "1").count(), 2, "machine id over the bus:\n{}", out);
 }

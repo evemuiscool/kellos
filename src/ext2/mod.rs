@@ -1650,6 +1650,19 @@ pub fn mount_dev(dev: &Arc<BlockDevice>, flags: u64, source: &str) -> Result<(Ar
     Ok((vsb, root))
 }
 
+/// The block device mount(2)'s source names.
+pub fn source_device(source: &str) -> Result<Arc<BlockDevice>> {
+    if source.starts_with('/') {
+        let p = vfs::namei::lookup_path(&vfs::current_root(), &vfs::current_cwd(), source, vfs::namei::FOLLOW)?;
+        let i = p.inode();
+        if i.mode() & vfs::S_IFMT != vfs::S_IFBLK { return Err(ENOTBLK); }
+        let rdev = i.meta.lock().rdev;
+        bdev::device(rdev).ok_or(ENXIO)
+    } else {
+        crate::block::find(source).ok_or(ENOENT)
+    }
+}
+
 /// The "ext2", "ext3" and "ext4" filesystem types for mount(2) (all the same driver,
 /// which takes whichever of the three it finds): the source is a block device path
 /// (/dev/sdb) or name (sdb).
@@ -1657,16 +1670,9 @@ pub struct Ext2Type(&'static str);
 
 impl FileSystemType for Ext2Type {
     fn name(&self) -> &'static str { self.0 }
+    fn device(&self, source: &str) -> Result<Option<u64>> { Ok(Some(bdev::devno_of(&source_device(source)?))) }
     fn mount(&self, source: &str, flags: u64, _data: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
-        let dev = if source.starts_with('/') {
-            let p = vfs::namei::lookup_path(&vfs::current_root(), &vfs::current_cwd(), source, vfs::namei::FOLLOW)?;
-            let i = p.inode();
-            if i.mode() & vfs::S_IFMT != vfs::S_IFBLK { return Err(ENOTBLK); }
-            let rdev = i.meta.lock().rdev;
-            bdev::device(rdev).ok_or(ENXIO)?
-        } else {
-            crate::block::find(source).ok_or(ENOENT)?
-        };
+        let dev = source_device(source)?;
         if !matches!(mount_source(&dev), Some(_)) && !dev.read_only() && !crate::block::under_hypervisor() && dev.role().is_none() && !dev.is_unlocked() {
             return Err(EPERM);
         }
@@ -1940,6 +1946,7 @@ pub fn init() -> core::result::Result<String, &'static str> {
         let target = vfs::namei::lookup_path(&mount::root_path(), &mount::root_path(), "/disk", vfs::namei::FOLLOW)
             .map_err(|_| "no /disk directory")?;
         mount::mount_sb(sb.clone(), root, &target, sb.flags.load(Ordering::Relaxed)).map_err(|_| "cannot mount at /disk")?;
+        vfs::rootfs::bind_from_disk();
     } else {
         // No namespace (some tests): keep it alive here.
         KEEP.lock().replace((sb.clone(), root));
