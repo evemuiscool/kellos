@@ -203,6 +203,7 @@
 233  epoll_ctl                    233
 234  tgkill                       234     iiu
 235  utimes                       235
+247  waitid                       compat
 251  ioprio_set                   251
 252  ioprio_get                   252
 253  inotify_init                 253

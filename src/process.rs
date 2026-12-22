@@ -1154,15 +1154,28 @@ pub fn wait_any_child_event(ms: u64) {
     wq.wait_event_timeout(ready, ms * 1_000_000);
 }
 
-/// wait4(): reap a child. `target`: -1/0 = any child, >0 = that pid, < -1 = that group.
+// Options of wait4 and waitid.
 pub const WNOHANG: u64 = 1;
+/// waitid calls it WSTOPPED.
 pub const WUNTRACED: u64 = 2;
+pub const WEXITED: u64 = 4;
 pub const WCONTINUED: u64 = 8;
+/// Leave the child as it is, for a later wait to report again.
+pub const WNOWAIT: u64 = 0x0100_0000;
 
-/// Returns (pid, wait status, the child's CPU ticks); pid 0 with WNOHANG and nothing ready.
-/// With WUNTRACED / WCONTINUED, stopped (status 0x7f | sig << 8) and continued (0xffff)
-/// children are reported too, once each.
-pub fn wait_child(target: i64, options: u64) -> Result<(Pid, i32, u64), i64> {
+/// The children a wait is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitFor { Any, Pid(Pid), Group(Pid) }
+
+/// What a wait found: `status` as wait4 encodes it, the child's CPU ticks and real uid.
+#[derive(Clone, Copy, Debug)]
+pub struct Waited { pub pid: Pid, pub status: i32, pub ticks: u64, pub uid: u32 }
+
+/// Wait for a child to exit (WEXITED; it is reaped), stop (WUNTRACED, status 0x7f |
+/// sig << 8) or continue (WCONTINUED, 0xffff), each reported once unless WNOWAIT.
+/// `None`: WNOHANG, and nothing to report.
+pub fn wait_child(target: WaitFor, options: u64) -> Result<Option<Waited>, i64> {
+    let keep = options & WNOWAIT != 0;
     let scan = || with_sched(|s| {
         // Children of any thread of ours (they all have our tgid as parent); only
         // their leaders stand for them.
@@ -1171,40 +1184,47 @@ pub fn wait_child(target: i64, options: u64) -> Result<(Pid, i32, u64), i64> {
         let mut zombie = None;
         for p in s.procs.values() {
             let matches = p.pid != 0 && p.ppid == me && p.kind == Kind::User && p.pid == p.tgid
-                && (target <= 0 && target >= -1 || p.pid as i64 == target || (target < -1 && p.pgid as i64 == -target));
+                && match target { WaitFor::Any => true, WaitFor::Pid(t) => p.pid == t, WaitFor::Group(g) => p.pgid == g };
             if !matches { continue; }
-            any = true;
+            let found = |status, ticks| Waited { pid: p.pid, status, ticks, uid: p.cred.uid };
             if let State::Zombie(_) = p.state {
+                // Nothing more will come of it for a wait that isn't for exits.
+                if options & WEXITED == 0 && reapable(s, p).is_some() { continue; }
+                any = true;
                 // Reapable once off its CPU and its other threads are gone:
                 // finish_task_switch wakes us when that changes.
                 if let Some(st) = reapable(s, p) {
                     let ticks = s.procs.values().filter(|t| t.tgid == p.pid).map(|t| t.cpu_ticks).sum();
-                    zombie = Some((p.pid, st, ticks));
+                    zombie = Some(found(st, ticks));
                     break;
                 }
                 continue;
             }
+            any = true;
             let mut g = p.sig.group.lock();
             if options & WUNTRACED != 0 {
-                if let Some(sig) = g.stop_report.take() { return Ok(Some((p.pid, 0x7f | (sig as i32) << 8, 0))); }
+                if let Some(sig) = g.stop_report {
+                    if !keep { g.stop_report = None; }
+                    return Ok(Some(found(0x7f | (sig as i32) << 8, 0)));
+                }
             }
             if options & WCONTINUED != 0 && g.cont_report {
-                g.cont_report = false;
-                return Ok(Some((p.pid, 0xffff, 0)));
+                g.cont_report = keep;
+                return Ok(Some(found(0xffff, 0)));
             }
         }
         match zombie {
-            Some((pid, st, t)) => { s.procs.remove(&pid); Ok(Some((pid, st, t))) }
+            Some(w) => { if !keep { s.procs.remove(&w.pid); } Ok(Some(w)) }
             None if !any => Err(ECHILD),
             None => Ok(None),
         }
     });
-    if options & WNOHANG != 0 { return scan().map(|r| r.unwrap_or((0, 0, 0))); }
+    if options & WNOHANG != 0 { return scan(); }
     let wq = with_current(|p| p.child_wq.clone());
     let mut result = Ok(None);
     let r = wq.wait_event_interruptible(|| { result = scan(); !matches!(result, Ok(None)) });
     match (r, result) {
-        (_, Ok(Some(v))) => Ok(v),
+        (_, Ok(Some(v))) => Ok(Some(v)),
         (_, Err(e)) => Err(e),
         (Err(_), Ok(None)) => Err(ERESTARTSYS),
         (Ok(()), Ok(None)) => unreachable!(),

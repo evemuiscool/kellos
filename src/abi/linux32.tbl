@@ -257,7 +257,7 @@
 281  mq_notify                    244
 282  mq_getsetattr                245
 283  kexec_load                   246
-284  waitid                       247
+284  waitid                       compat
 286  add_key                      248
 287  request_key                  249
 288  keyctl                       250

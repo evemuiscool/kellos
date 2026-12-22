@@ -205,6 +205,19 @@ fn system_v_ipc() {
     assert_eq!((kellos::ipc::sem::proc_sem().iter().filter(|&&b| b == b'\n').count(), kellos::ipc::shm::proc_shm().iter().filter(|&&b| b == b'\n').count()), (1, 1));
 }
 
+/// waitid, and wait4 for process groups (user/c/waitidtest.c, which passes on Linux too),
+/// 64-bit and as a 32-bit Linux program.
+#[test_case]
+fn waitid_and_wait4() {
+    for name in ["waitidtest", "waitidtest32"] {
+        if !programs::PROGRAMS.iter().any(|(n, _)| *n == name) { kellos::serial_println!("(skipped: no {})", name); continue; }
+        let (st, out) = run(&alloc::format!("/usr/bin/{}", name), &[name], "");
+        kellos::serial_println!("{}", out);
+        assert!(out.contains("waitidtest ok") && !out.contains("FAIL"), "{}", out);
+        assert_eq!(st, exited(0));
+    }
+}
+
 /// Handlers run in programs that make no system calls, and give back every register
 /// (user/c/busysig.c), 64-bit and as a 32-bit Linux program.
 #[test_case]

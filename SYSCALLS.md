@@ -30,6 +30,7 @@ reach the same calls: [docs/abi32.md](docs/abi32.md).
 | 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Sets the ABI personality from the program's branding (a Kellos note with an unknown ABI version → `-ENOEXEC`). Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
+| 247 | waitid | `P_ALL P_PID P_PGID` (`P_PIDFD` is `EBADF`: no pidfds); `WEXITED WSTOPPED WCONTINUED WNOHANG WNOWAIT`; siginfo and `rusage` as on Linux |
 | 62 | kill | pid >0, 0, -1, -pgid; `EPERM` unless root or the sender's real/effective uid matches the target's real/saved uid (Linux's rule; `kill(-1)` skips such targets and returns 0) |
 | 13 | rt_sigaction | handlers run on a Linux `rt_sigframe`; `SA_RESTORER` required (libc sets it) |
 | 14 | rt_sigprocmask | per-thread mask; `SIG_BLOCK`/`UNBLOCK`/`SETMASK`; SIGKILL/SIGSTOP can't be blocked |

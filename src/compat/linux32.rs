@@ -409,6 +409,7 @@ pub fn syscall(f: &mut SyscallFrame, n: u64, a: &Args) -> SysResult {
         11 => conv::execve(f, a0, a1, a2),
         7 => wait4(a0, a1, a2, 0),
         114 => wait4(a0, a1, a2, a3),
+        284 => crate::syscall::sys_waitid(w[0], w[1], w[2], w[3], w[4], true, true),
         34 => Ok(0), // nice: accepted, like setpriority
         76 => getrlimit(a0, a1, i32::MAX as u32),
         191 => getrlimit(a0, a1, u32::MAX),

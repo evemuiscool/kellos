@@ -654,7 +654,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::SHMAT => crate::ipc::shm::attach(a0 as i32, a1, a2 as u32, false),
         nr::SHMDT => crate::ipc::shm::sys_shmdt(a0),
         nr::SHMCTL => crate::ipc::shm::sys_shmctl(a0, a1, a2, crate::ipc::Layout::Wide),
-        nr::RSEQ | nr::WAITID | nr::GETDENTS => Err(ENOSYS),
+        nr::RSEQ | nr::GETDENTS => Err(ENOSYS),
         // No extended attributes on any filesystem: reads find none, writes aren't supported.
         n @ nr::SETXATTR..=nr::REMOVEXATTR_LAST => match n {
             191..=193 => Err(ENODATA), // getxattr, lgetxattr, fgetxattr
@@ -806,7 +806,8 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         }
         nr::CLONE3 => sys_clone3(f, a0, a1),
         nr::EXECVE => sys_execve(f, a0, a1, a2),
-        nr::WAIT4 => sys_wait4(a0 as i64, a1, a2, a3),
+        nr::WAIT4 => sys_wait4(a0 as i32 as i64, a1, a2, a3),
+        nr::WAITID => sys_waitid(a0, a1, a2, a3, a4, false, false),
         nr::KILL => sys_kill(a0 as i64, a1),
         nr::UNAME => sys_uname(a0),
         nr::ARCH_PRCTL => sys_arch_prctl(a0, a1),
@@ -983,15 +984,82 @@ fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> SysResul
 }
 
 fn sys_wait4(pid: i64, wstatus: u64, options: u64, rusage: u64) -> SysResult {
-    let (child, st, ticks) = process::wait_child(pid, options)?;
-    if child != 0 && wstatus != 0 { write_user(wstatus, st)?; }
-    if child != 0 && rusage != 0 {
-        // struct rusage: ru_utime, ru_stime, then 14 longs (we only track CPU time)
-        let mut v = [0u64; 18];
-        v[0..2].copy_from_slice(&ticks_to_tv(ticks));
-        write_user(rusage, v)?;
+    let target = match pid {
+        -1 => process::WaitFor::Any,
+        0 => process::WaitFor::Group(process::with_current(|p| p.pgid)),
+        1.. => process::WaitFor::Pid(pid as u64),
+        _ => process::WaitFor::Group(pid.unsigned_abs()),
+    };
+    let Some(w) = process::wait_child(target, options & !process::WNOWAIT | process::WEXITED)? else { return Ok(0) };
+    if wstatus != 0 { write_user(wstatus, w.status)?; }
+    if rusage != 0 { write_rusage(rusage, w.ticks, false)?; }
+    Ok(w.pid)
+}
+
+/// struct rusage: ru_utime, ru_stime, then 14 longs (we only track CPU time). `narrow`:
+/// i386's, with 32-bit longs.
+fn write_rusage(ptr: u64, ticks: u64, narrow: bool) -> Result<(), i64> {
+    let mut v = [0u64; 18];
+    v[0..2].copy_from_slice(&ticks_to_tv(ticks));
+    if narrow { write_user(ptr, v.map(|v| v as u32)) } else { write_user(ptr, v) }
+}
+
+/// waitid. `narrow_info`, `narrow_usage`: siginfo_t and struct rusage are a 32-bit
+/// program's.
+pub fn sys_waitid(which: u64, id: u64, info: u64, options: u64, rusage: u64, narrow_info: bool, narrow_usage: bool) -> SysResult {
+    let r = waitid(which as u32, id as i32, options as u32 as u64);
+    // The siginfo is filled in whatever happened: with zeros if no child was found.
+    let (mut head, mut rest) = ([0u32; 3], [0u32; 3]);
+    if let Ok(Some(w)) = &r {
+        if rusage != 0 { write_rusage(rusage, w.ticks, narrow_usage)?; }
+        let (code, status) = wait_code(w.status);
+        head = [signal::SIGCHLD as u32, 0, code]; // si_signo, si_errno, si_code
+        rest = [w.pid as u32, w.uid, status]; // si_pid, si_uid, si_status
     }
-    Ok(child)
+    if info != 0 {
+        write_user(info, head)?;
+        write_user(info + if narrow_info { 12 } else { 16 }, rest)?;
+    }
+    r.map(|_| 0)
+}
+
+fn waitid(which: u32, id: i32, options: u64) -> Result<Option<process::Waited>, i64> {
+    use process::{WaitFor, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED};
+    const STATES: u64 = WEXITED | WUNTRACED | WCONTINUED;
+    /// __WNOTHREAD, __WALL, __WCLONE: about threads and clone children; no difference here.
+    const LINUX_ONLY: u64 = 0xe000_0000;
+    if options & !(STATES | WNOHANG | WNOWAIT | LINUX_ONLY) != 0 || options & STATES == 0 { return Err(EINVAL); }
+    let target = match which {
+        0 => WaitFor::Any,
+        1 if id > 0 => WaitFor::Pid(id as u64),
+        2 if id == 0 => WaitFor::Group(process::with_current(|p| p.pgid)),
+        2 if id > 0 => WaitFor::Group(id as u64),
+        3 if id >= 0 => return Err(EBADF), // P_PIDFD: there are no pidfds
+        _ => return Err(EINVAL),
+    };
+    process::wait_child(target, options)
+}
+
+/// A wait status as SIGCHLD's si_code and si_status.
+fn wait_code(status: i32) -> (u32, u32) {
+    const EXITED: u32 = 1;
+    const KILLED: u32 = 2;
+    const DUMPED: u32 = 3;
+    const STOPPED: u32 = 5;
+    const CONTINUED: u32 = 6;
+    let (low, high) = (status as u32 & 0xff, status as u32 >> 8 & 0xff);
+    match low {
+        _ if status == 0xffff => (CONTINUED, signal::SIGCONT as u32),
+        0 => (EXITED, high),
+        0x7f => (STOPPED, high),
+        _ => (if low & 0x80 != 0 { DUMPED } else { KILLED }, low & 0x7f),
+    }
+}
+
+#[test_case]
+fn wait_statuses_as_siginfo() {
+    let got = [0x0300, 9, 0x8b, 0x137f, 0xffff].map(wait_code);
+    assert_eq!(got, [(1, 3), (2, 9), (3, 11), (5, 19), (6, 18)]);
 }
 
 fn sys_kill(pid: i64, sig: u64) -> SysResult {
