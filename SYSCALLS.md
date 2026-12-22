@@ -159,7 +159,7 @@ Message queues (68-71) are not implemented. The code is in `src/ipc/`, the test 
 |---|------|-------|
 | 35 | nanosleep | 10 ms resolution (100 Hz PIT) |
 | 228 | clock_gettime | every clock = time since boot (no RTC driver) |
-| 63 | uname | sysname `kellos` |
+| 63 | uname | sysname `kellos`; release `6.12.0-kellos` for Linux programs (old glibc refuses to run below 3.2), Kellos's own (`0.2.0`) for native ones; `/proc/version` and `/proc/sys/kernel/osrelease` say the same |
 | 158 | arch_prctl | `ARCH_SET_FS` / `ARCH_GET_FS` (TLS), `ARCH_SET_GS` / `ARCH_GET_GS` (per thread, kept across switches and fork; reset by execve) |
 | 318 | getrandom | xorshift seeded from TSC: *not* cryptographic |
 

@@ -44,7 +44,7 @@ type SysWrite = fn(&[u8]) -> Result<()>;
 /// /proc/sys files: (directory index, name, contents, what a write does).
 const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
     (1, "ostype", || b"Linux\n".to_vec(), None),
-    (1, "osrelease", || b"0.2.0\n".to_vec(), None),
+    (1, "osrelease", || format!("{}\n", crate::abi::release()).into_bytes(), None),
     (1, "overflowgid", || b"65534\n".to_vec(), None),
     (1, "overflowuid", || b"65534\n".to_vec(), None),
     (1, "pid_max", || b"4194304\n".to_vec(), None),
@@ -582,7 +582,7 @@ fn filesystems() -> Vec<u8> {
     s.into_bytes()
 }
 
-fn version() -> Vec<u8> { b"kellos version 0.2.0 (rustc nightly) #1\n".to_vec() }
+fn version() -> Vec<u8> { format!("kellos version {} (rustc nightly) #1\n", crate::abi::release()).into_bytes() }
 
 fn cpuinfo() -> Vec<u8> {
     use crate::sync::percpu;

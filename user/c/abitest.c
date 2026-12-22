@@ -43,6 +43,14 @@ static void report(const char *who) {
 static int syscalls(void) {
     struct { char f[6][65]; } u;
     if (syscall3(SYS_uname, &u, 0, 0) != 0 || !streq(u.f[0], "kellos")) { print("uname failed\n"); return 1; }
+    /* Linux programs are told a Linux release, and /proc agrees with uname. */
+    char ab[2048], rel[65] = {0};
+    int linux_abi = streq(abi(ab, sizeof ab), "linux");
+    int rfd = open("/proc/sys/kernel/osrelease", O_RDONLY, 0);
+    long rn = rfd < 0 ? -1 : read(rfd, rel, 64);
+    if (rn > 0) rel[rn - 1] = 0;
+    close(rfd);
+    if (!streq(u.f[2], linux_abi ? "6.12.0-kellos" : "0.2.0") || !streq(rel, u.f[2])) { print("release failed\n"); return 1; }
     long pid = getpid();
     if (pid <= 0 || getppid() <= 0) { print("getpid failed\n"); return 1; }
     char *m = mmap(0, 8192, 3, 0x22, -1, 0); /* PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS */

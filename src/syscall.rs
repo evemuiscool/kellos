@@ -1199,7 +1199,7 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
 
 fn sys_uname(buf: u64) -> SysResult {
     let mut out = [0u8; 65 * 6];
-    let fields: [&[u8]; 6] = [b"kellos", b"kellos", crate::abi::KERNEL_RELEASE.as_bytes(), b"#1 kellos", b"x86_64", b"(none)"];
+    let fields: [&[u8]; 6] = [b"kellos", b"kellos", crate::abi::release().as_bytes(), b"#1 kellos", b"x86_64", b"(none)"];
     for (i, f) in fields.iter().enumerate() { out[i * 65..i * 65 + f.len()].copy_from_slice(f); }
     copy_to_user(buf, &out)?;
     Ok(0)

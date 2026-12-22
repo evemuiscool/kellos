@@ -107,8 +107,16 @@ pub mod kellos {
     }
 }
 
-/// The kernel's release, as `uname` reports it.
+/// The kernel's release, as `uname` reports it to Kellos programs.
 pub const KERNEL_RELEASE: &str = "0.2.0";
+/// The release Linux programs are told: they compare it with the Linux version they
+/// need (glibc before 2.37 or so aborts with "kernel too old" below 3.2).
+pub const LINUX_RELEASE: &str = "6.12.0-kellos";
+
+/// The release to report to the calling process.
+pub fn release() -> &'static str {
+    match current() { Abi::Linux => LINUX_RELEASE, Abi::Kellos => KERNEL_RELEASE }
+}
 
 /// `kellos_abi_info(struct kellos_abi_info *buf, size_t len)`, Kellos syscall 1024
 /// (Kellos-only: Linux processes get ENOSYS). What a program needs to know it is on
