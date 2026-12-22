@@ -102,7 +102,7 @@ fn sys_close_range(first: u64, last: u64, flags: u64) -> SysResult {
 }
 
 /// The network-stack id of the socket on `fd`.
-pub fn socket_of(fd: u64) -> Result<u32> { get_file(fd)?.fops.socket_id().ok_or(ENOTSOCK) }
+pub fn socket_of(fd: u64) -> Result<crate::net::SockRef> { get_file(fd)?.fops.socket().cloned().ok_or(ENOTSOCK) }
 
 // ---------------- paths ----------------
 
@@ -928,7 +928,7 @@ fn poll_wait(files: &[FileRef], timeout_ms: Option<u64>, mut ready: impl FnMut()
     let mut shared: Vec<Arc<crate::sync::WaitQueue>> = Vec::new();
     let mut net = false;
     for f in files {
-        if f.fops.socket_id().is_some() { net = true; }
+        if f.fops.socket().is_some() { net = true; }
         for q in f.fops.poll_queues(f) {
             match q { PollWait::Static(s) => statics.push(s), PollWait::Shared(a) => shared.push(a) }
         }
@@ -939,7 +939,7 @@ fn poll_wait(files: &[FileRef], timeout_ms: Option<u64>, mut ready: impl FnMut()
     let intr = if timeout_ms.is_none() { ERESTARTNOHAND } else { EINTR };
     let mut result = Ok(0);
     process::wait_interruptible(&queues, deadline, intr, || {
-        if net { crate::net::poll(); }
+        if net { crate::net::ns::poll(&crate::net::ns::current()); }
         result = ready();
         !matches!(result, Ok(0))
     })?;

@@ -58,7 +58,8 @@
 //!    (Mutex: across a transfer, sleeping on `usb::EVENT_WQ` for its completion)
 //!
 //! Spinlocks, process/softirq context only (`SpinLockNoIrq`), in order:
-//! 11. `net::NET` (the whole network stack)
+//! 11. `net::NET` (the whole network stack; `NetNs::stack` for another network namespace's:
+//!     never two at once)
 //! 12. `vfs::pagecache::LRU` (global page LRU) -> `AddressSpace::pages` (page tree)
 //!     -> `AddressSpace::dirty`; `pagecache::DIRTY_MAPPINGS`
 //! 13. `vfs::dentry::LRU`, `Dentry::inner`: one at a time (never nested, also not one
@@ -111,11 +112,11 @@
 //! Softirqs (timer callbacks, tasklets) run with no spinlock held by the code they
 //! interrupted (they are deferred while `preempt_count` is non-zero), so they are
 //! ordered like process context, minus anything that sleeps. The NET tasklet only
-//! `try_lock`s `net::NET`. Work items run in kworker threads with nothing held, like
+//! `try_lock`s the stacks, unless a veth pair has packets waiting. Work items run in kworker threads with nothing held, like
 //! any task, and may sleep.
 //!
 //! Process-table rule: `SCHED` (16) is held by `with_current`/`with_sched`, so nothing
-//! that holds a dentry, inode, file or mount reference may *drop the last one* inside
+//! that holds a dentry, inode, file, mount or network namespace reference may *drop the last one* inside
 //! those closures (exit, execve, dup2 and close take them out and drop them after).
 //!
 //! Any lock may be held while calling the heap allocator (`ALLOCATOR` and below are leaves

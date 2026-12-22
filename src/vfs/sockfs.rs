@@ -1,11 +1,12 @@
 //! Sockets as files: each socket is an inode on the internal "sockfs" mount (fstat shows
 //! S_IFSOCK; /proc/<pid>/fd shows "socket:[ino]"). The socket itself lives in the
-//! network stack; the file carries its id, and closing the last reference closes it.
+//! network stack; the file has its `SockRef`, and closing the last reference closes it.
 use super::file::{File, FileOps, PollState, PollWait};
 use super::inode::{InodeMeta, InodeOps};
 use super::mount::{self, Mount, Path};
 use super::{Dentry, FileRef, Inode, InodeRef, Result, StatFs, SuperBlock};
 use super::{O_NONBLOCK, O_RDWR, S_IFDIR, S_IFSOCK};
+use crate::net::SockRef;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -13,26 +14,26 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const SOCKFS_MAGIC: u64 = 0x534F_434B;
 
-struct SocketFile { id: u32 }
+struct SocketFile(SockRef);
 
 impl FileOps for SocketFile {
     fn read(&self, f: &File, out: &mut [u8], _pos: &mut u64) -> Result<usize> {
-        crate::net::syscalls::sock_recv(self.id, out, 0, f.flags() & O_NONBLOCK != 0).map(|r| r.n)
+        crate::net::syscalls::sock_recv(&self.0, out, 0, f.flags() & O_NONBLOCK != 0).map(|r| r.n)
     }
     fn write(&self, f: &File, data: &[u8], _pos: &mut u64) -> Result<usize> {
-        crate::net::syscalls::sock_send(self.id, data, None, 0, f.flags() & O_NONBLOCK != 0, None).map(|n| n as usize)
+        crate::net::syscalls::sock_send(&self.0, data, None, 0, f.flags() & O_NONBLOCK != 0, None).map(|n| n as usize)
     }
-    fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> { crate::net::ioctl::ioctl(self.id, cmd, arg) }
-    fn poll(&self, _f: &File) -> PollState { crate::net::socket::poll_state(self.id) }
+    fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> { crate::net::ioctl::ioctl(&self.0, cmd, arg) }
+    fn poll(&self, _f: &File) -> PollState { crate::net::socket::poll_state(&self.0) }
     fn poll_queues(&self, _f: &File) -> Vec<PollWait> { alloc::vec![PollWait::Static(&crate::net::NET_WQ)] }
-    fn release(&self, _f: &File) { crate::net::socket::close(self.id) }
+    fn release(&self, _f: &File) { crate::net::socket::close(&self.0) }
     fn seekable(&self) -> bool { false }
-    fn socket_id(&self) -> Option<u32> { Some(self.id) }
+    fn socket(&self) -> Option<&SockRef> { Some(&self.0) }
 }
 
 struct SockInodeOps;
 impl InodeOps for SockInodeOps {
-    fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> { Arc::new(SocketFile { id: u32::MAX }) }
+    fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> { Arc::new(SocketFile(SockRef { ns: None, id: u32::MAX })) }
     fn as_any(&self) -> &dyn core::any::Any { self }
 }
 
@@ -54,8 +55,8 @@ fn mnt() -> &'static Arc<Mount> {
     })
 }
 
-/// A file for network-stack socket `id` (closed when the file is). `flags`: O_NONBLOCK.
-pub fn socket_file(id: u32, flags: u32) -> FileRef { new_socket_file(Arc::new(SocketFile { id }), flags) }
+/// A file for a network-stack socket (closed when the file is). `flags`: O_NONBLOCK.
+pub fn socket_file(s: SockRef, flags: u32) -> FileRef { new_socket_file(Arc::new(SocketFile(s)), flags) }
 
 /// A socket file with operations `fops` (AF_UNIX sockets bring their own).
 pub fn new_socket_file(fops: Arc<dyn FileOps>, flags: u32) -> FileRef {

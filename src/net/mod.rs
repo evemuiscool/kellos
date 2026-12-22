@@ -27,6 +27,7 @@ pub mod ipv4;
 pub mod ipv6;
 pub mod neigh;
 pub mod netlink;
+pub mod ns;
 pub mod procnet;
 pub mod raw;
 pub mod route;
@@ -35,6 +36,7 @@ pub mod syscalls;
 pub mod tcp;
 pub mod udp;
 pub mod unix;
+pub mod veth;
 pub mod wifi;
 
 use crate::drivers::net::{e1000, igb};
@@ -48,6 +50,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub use addr::{checksum, fmt_addr, fmt_ip, fmt_mac, Addr, Ip, Ip6};
+pub use ns::SockRef;
 pub use socket::{Socket, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM};
 pub use tcp::Tcb;
 
@@ -70,6 +73,17 @@ pub trait NetDevice: Send {
     fn set_mac(&mut self, _mac: [u8; 6]) -> bool { false }
     /// May the interface come up? (A WiFi radio whose kill switch is on: ERFKILL.)
     fn can_up(&self) -> Result<(), i64> { Ok(()) }
+    /// The interface was taken up or down.
+    fn set_up(&mut self, _up: bool) {}
+    /// A made-up interface's kind (IFLA_INFO_KIND); None for a card. It goes when its
+    /// network namespace does; a card goes back to the initial one.
+    fn kind(&self) -> Option<&'static str> { None }
+    /// Can it be moved to another network namespace?
+    fn movable(&self) -> bool { true }
+    /// The interface should be deleted (the other end of the veth pair was).
+    fn gone(&self) -> bool { false }
+    /// The interface at the other end (a veth pair).
+    fn peer_index(&self) -> Option<u32> { None }
 }
 
 /// Counters for /proc/net/snmp.
@@ -113,6 +127,8 @@ pub struct Stats {
 }
 
 pub struct Net {
+    /// The initial namespace's (ns.rs), whose addresses `set_cfg` has.
+    pub initial: bool,
     pub ifaces: Vec<iface::Iface>,
     pub routes: Vec<route::Route>,
     /// Neighbour cache (ARP and NDP), by (interface, address).
@@ -137,7 +153,7 @@ pub struct Net {
 
 pub(crate) static NET: SpinLockNoIrq<Option<Net>> = SpinLockNoIrq::new(None);
 
-/// Run `f` on the stack (ENETUNREACH when there is none).
+/// Run `f` on the initial namespace's stack (ENETUNREACH when there is none).
 pub fn with<R>(f: impl FnOnce(&mut Net) -> Result<R, i64>) -> Result<R, i64> {
     let mut g = NET.lock();
     let net = g.as_mut().ok_or(ENETUNREACH)?;
@@ -196,22 +212,30 @@ pub fn irq_wake() { NET_TASKLET.schedule(); }
 /// Bottom half of the NIC interrupts: run the stack, which wakes the tasks waiting on
 /// sockets. If the stack is busy in a task on another CPU, that task is polling anyway.
 static NET_TASKLET: crate::tasklet::Tasklet = crate::tasklet::Tasklet::new("net-rx", || {
-    let did = match NET.try_lock() { Some(mut g) => g.as_mut().map(|n| n.poll()).unwrap_or(false), None => return };
+    let did = match NET.try_lock() { Some(mut g) => g.as_mut().map(|n| n.poll()).unwrap_or(false), None => false } | ns::poll_moved();
     if did { bump(); } else { NET_WQ.wake_all(); }
 });
 
-/// Run the stack once.
-pub fn poll() {
-    let did = { let mut g = NET.lock(); match g.as_mut() { Some(n) => n.poll(), None => false } };
-    if did { bump(); }
-}
+/// Run every namespace's stack once.
+pub fn poll() { ns::poll_all(); }
 
 impl Net {
+    fn new(initial: bool) -> Net {
+        let seed = crate::random::u64();
+        Net {
+            initial, ifaces: Vec::new(), routes: Vec::new(), neigh: BTreeMap::new(), sockets: BTreeMap::new(),
+            frags: frag::Reassembly::default(), loopback: VecDeque::new(), next_sock: 1,
+            next_port: socket::EPHEMERAL.start() + (seed % 10000) as u16, ip_id: (seed >> 48) as u16, frag6_id: (seed >> 16) as u32,
+            static_dns: Vec::new(), netconsole: None, nc_cursor: 0, nc_sent: 0, stats: Stats::default(),
+        }
+    }
+
     /// Receive, run every timer, deliver loopback traffic. True if anything happened.
     pub fn poll(&mut self) -> bool {
         let mut did = false;
         let devs: Vec<u32> = self.ifaces.iter().filter(|i| i.dev.is_some()).map(|i| i.index).collect();
         for index in devs {
+            if self.iface(index).is_some_and(|i| i.dev.as_ref().unwrap().gone()) { self.remove_iface(index); did = true; continue; }
             let link = self.iface_mut(index).and_then(|i| i.dev.as_mut().unwrap().poll_link());
             if let Some(up) = link { self.link_changed(index, up); did = true; }
             for _ in 0..128 {
@@ -267,7 +291,7 @@ impl Net {
 
 /// Is a protocol timer running that wants polling every 10 ms? (DHCP retries in
 /// seconds: 250 ms is fine.)
-pub fn busy() -> bool { NET.lock().as_ref().is_some_and(|n| n.busy()) }
+pub fn busy() -> bool { ns::busy() }
 
 // ---------------- bringing it up ----------------
 
@@ -300,22 +324,16 @@ pub fn init_with_timeout(dhcp_wait_ms: u64) -> Result<String, &'static str> {
         }
     }
     let seed = crate::random::u64();
-    let mut net = Net {
-        ifaces: Vec::new(), routes: Vec::new(), neigh: BTreeMap::new(), sockets: BTreeMap::new(),
-        frags: frag::Reassembly::default(), loopback: VecDeque::new(), next_sock: 1,
-        next_port: socket::EPHEMERAL.start() + (seed % 10000) as u16, ip_id: seed as u16, frag6_id: (seed >> 16) as u32,
-        static_dns: Vec::new(), netconsole: netconsole_build_config(), nc_cursor: 0, nc_sent: 0, stats: Stats::default(),
-    };
+    let mut net = Net::new(true);
+    net.netconsole = netconsole_build_config();
     // Loopback.
     net.ifaces.push(iface::Iface::new(iface::LO, String::from("lo"), None));
-    let _ = net.add_addr4(iface::LO, [127, 0, 0, 1], 8, None, false);
-    let _ = net.add_addr6(iface::LO, addr::LOOPBACK6, 128, false, true, None, None);
     let _ = net.set_up(iface::LO, true);
     // Cards.
     let mut desc = Vec::new();
     let n_cards = cards.len();
     for (k, card) in cards.into_iter().enumerate() {
-        let index = iface::LO + 1 + k as u32;
+        let index = iface::next_index();
         let name = format!("eth{}", k);
         let d = format!("{}: {} {}, {}", name, card.name(), fmt_mac(card.mac()), card.irq_desc());
         crate::serial_println!("[net] {}", d);

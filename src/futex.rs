@@ -290,7 +290,7 @@ fn wake_op(uaddr: u64, uaddr2: u64, private: bool, n: u32, n2: u32, encoded: u32
 
 /// Is `tid` a live thread (a PI futex's owner must be)?
 fn thread_alive(tid: u32) -> bool {
-    process::with_sched(|s| s.procs.get(&(tid as Pid)).is_some_and(|p| !p.is_dead()))
+    crate::pidns::arg(tid as u64).is_some_and(|t| process::with_sched(|s| s.procs.get(&t).is_some_and(|p| !p.is_dead())))
 }
 
 /// FUTEX_LOCK_PI / LOCK_PI2 / TRYLOCK_PI. The word holds the owner's TID, plus
@@ -303,7 +303,7 @@ fn thread_alive(tid: u32) -> bool {
 fn lock_pi(uaddr: u64, private: bool, deadline: Option<u64>, try_only: bool) -> Result<u64, i64> {
     let k = key(uaddr, private)?;
     crate::syscall::check_user(uaddr, 4, true)?;
-    let me = process::current_pid() as u32;
+    let me = crate::pidns::my_tid() as u32; // what user space knows us as
     loop {
         let w;
         {
@@ -341,7 +341,7 @@ fn lock_pi(uaddr: u64, private: bool, deadline: Option<u64>, try_only: bool) -> 
                     Err(_) => { drop(t); crate::syscall::check_user(uaddr, 4, true)?; continue; }
                 }
             }
-            w = Arc::new(Waiter { pid: me as Pid, bitset: BITSET_MATCH_ANY, woken: AtomicBool::new(false), key: SpinLock::new(k), wq: WaitQueue::new() });
+            w = Arc::new(Waiter { pid: process::current_pid(), bitset: BITSET_MATCH_ANY, woken: AtomicBool::new(false), key: SpinLock::new(k), wq: WaitQueue::new() });
             t.entry(k).or_default().push_back(w.clone());
         }
         // Linux restarts an interrupted LOCK_PI whatever the timeout (it is absolute).
@@ -368,7 +368,7 @@ fn lock_pi(uaddr: u64, private: bool, deadline: Option<u64>, try_only: bool) -> 
 fn unlock_pi(uaddr: u64, private: bool) -> Result<u64, i64> {
     let k = key(uaddr, private)?;
     crate::syscall::check_user(uaddr, 4, true)?;
-    let me = process::current_pid() as u32;
+    let me = crate::pidns::my_tid() as u32; // what user space knows us as
     let mut woken = Vec::new();
     {
         let mut t = loop {

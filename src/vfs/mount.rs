@@ -488,7 +488,8 @@ pub fn do_mount(source: &str, target: &Path, fstype: &str, flags: u64, data: &st
     let t = find_fs(fstype).ok_or(ENODEV)?;
     let user_ns = userns::current();
     // In a user namespace: only what gives access to nothing that exists.
-    if user_ns.is_some() && !matches!(t.name(), "tmpfs" | "ramfs") { return Err(EPERM); }
+    let allowed = match t.name() { "tmpfs" | "ramfs" => true, "proc" => may_mount_proc(&user_ns), _ => false };
+    if user_ns.is_some() && !allowed { return Err(EPERM); }
     // A device has one filesystem, however often it is mounted: a second one would not
     // see what the first has changed and not yet written, and overwrite it.
     if let Some(dev) = t.device(source)? {
@@ -514,6 +515,17 @@ pub fn do_mount(source: &str, target: &Path, fstype: &str, flags: u64, data: &st
     *sb.owner.lock() = user_ns;
     let d = Dentry::new_root(&sb, root);
     attach(sb, d, target, flags)
+}
+
+/// May a process in user namespace `user_ns` mount proc: of a PID namespace of its own,
+/// and only if there is a whole one in sight already, with nothing locked over parts of it
+/// that a new one would show (Linux's mount_too_revealing).
+fn may_mount_proc(user_ns: &userns::Ns) -> bool {
+    let Some(pid_ns) = crate::pidns::current() else { return false };
+    if !userns::same(&pid_ns.owner, user_ns) { return false; }
+    let all = in_ns(current_ino());
+    all.iter().any(|m| m.sb.magic == super::procfs::PROC_MAGIC && m.root.is_root() && !m.has(MS_RDONLY)
+        && !all.iter().any(|c| c.is_on(m) && c.locked.load(Ordering::Relaxed)))
 }
 
 fn source_path(source: &str) -> Result<Path> {
@@ -547,9 +559,10 @@ fn check_target(src: &Path, target: &Path) -> Result<()> {
 }
 
 /// The file or subtree at `src` appears at `target` too; `recursive`: with what is
-/// mounted in it.
+/// mounted in it. A /proc/<pid>/ns file, which is in no mount namespace, can be bound to
+/// keep what it stands for (`ip netns add`).
 fn bind_locked(src: &Path, target: &Path, recursive: bool) -> Result<()> {
-    if !ours(&src.mnt) || src.mnt.unbindable.load(Ordering::Relaxed) { return Err(EINVAL); }
+    if !(ours(&src.mnt) || super::procfs::is_bindable_ns(&src.inode())) || src.mnt.unbindable.load(Ordering::Relaxed) { return Err(EINVAL); }
     check_target(src, target)?;
     // Without what is mounted there, a locked mount would show what it hides.
     let hides = |m: &Arc<Mount>| m.locked.load(Ordering::Relaxed) && m.attached_at().is_some_and(|p| Arc::ptr_eq(&p.mnt, &src.mnt) && super::namei::is_ancestor(&src.dentry, &p.dentry));

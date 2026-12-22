@@ -6,7 +6,7 @@ use super::addr::*;
 use super::iface::*;
 use super::route::{Route, RTPROT_BOOT, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE};
 use super::socket::Kind;
-use super::{with, Net};
+use super::{Net, SockRef};
 use crate::syscall::errno::*;
 use crate::syscall::{copy_to_user, read_user, user_bytes, write_user};
 use alloc::vec::Vec;
@@ -72,10 +72,20 @@ fn ifr_name(r: &[u8; 40]) -> alloc::string::String {
     alloc::string::String::from_utf8_lossy(&r[..end]).into_owned()
 }
 
-pub fn ioctl(id: u32, cmd: u64, arg: u64) -> Result<u64, i64> {
+pub fn ioctl(h: &SockRef, cmd: u64, arg: u64) -> Result<u64, i64> {
+    let id = h.id;
+    let changes = matches!(cmd, SIOCADDRT | SIOCDELRT | SIOCSARP | SIOCDARP | SIOCSIFFLAGS | SIOCSIFADDR | SIOCDIFADDR | SIOCSIFDSTADDR | SIOCSIFBRDADDR
+        | SIOCSIFNETMASK | SIOCSIFMETRIC | SIOCSIFMTU | SIOCSIFHWADDR | SIOCSIFTXQLEN | SIOCSIFMAP | SIOCSIFNAME | SIOCADDMULTI | SIOCDELMULTI);
+    if changes && !super::ns::capable(&h.ns, crate::cred::CAP_NET_ADMIN) { return Err(EPERM); }
+    let r = run(h, id, cmd, arg);
+    if changes { h.poll(); }
+    r
+}
+
+fn run(h: &SockRef, id: u32, cmd: u64, arg: u64) -> Result<u64, i64> {
     match cmd {
         SIOCINQ | SIOCOUTQ => {
-            let v = with(|n| {
+            let v = h.with(|n| {
                 let s = n.sock(id)?;
                 Ok(match &s.kind {
                     Kind::Tcp(t) if s.listening.is_some() => return Err(EINVAL),
@@ -89,25 +99,25 @@ pub fn ioctl(id: u32, cmd: u64, arg: u64) -> Result<u64, i64> {
         }
         SIOCATMARK => { write_user(arg, 0i32)?; Ok(0) }
         SIOCGSTAMP => Err(ENOENT),
-        SIOCGIFCONF => ifconf(arg),
+        SIOCGIFCONF => ifconf(h, arg),
         SIOCADDRT | SIOCDELRT => {
-            let (family, _) = super::socket::family_of(id);
-            if family == AF_INET6 { route6(cmd, arg) } else { route4(cmd, arg) }
+            let (family, _) = super::socket::family_of(h);
+            if family == AF_INET6 { route6(h, cmd, arg) } else { route4(h, cmd, arg) }
         }
-        SIOCSARP | SIOCDARP | SIOCGARP => arp(cmd, arg),
+        SIOCSARP | SIOCDARP | SIOCGARP => arp(h, cmd, arg),
         SIOCETHTOOL | SIOCGMIIPHY => Err(EOPNOTSUPP),
-        SIOCSIFADDR | SIOCDIFADDR if super::socket::family_of(id).0 == AF_INET6 => addr6(cmd, arg),
-        0x8900..=0x89ff => ifreq(cmd, arg),
+        SIOCSIFADDR | SIOCDIFADDR if super::socket::family_of(h).0 == AF_INET6 => addr6(h, cmd, arg),
+        0x8900..=0x89ff => ifreq(h, cmd, arg),
         _ => Err(ENOTTY),
     }
 }
 
 /// SIOCGIFCONF: an ifreq (name + IPv4 address) per IPv4 address of each interface
 /// that is up. A null buffer asks for the size needed.
-fn ifconf(arg: u64) -> Result<u64, i64> {
+fn ifconf(h: &SockRef, arg: u64) -> Result<u64, i64> {
     let [len_word, buf]: [u64; 2] = read_user(arg)?;
     let len = len_word as u32 as i32;
-    let entries: Vec<[u8; 40]> = with(|n| {
+    let entries: Vec<[u8; 40]> = h.with(|n| {
         let mut v = Vec::new();
         for i in n.ifaces.iter().filter(|i| i.up()) {
             for a in &i.v4 {
@@ -129,10 +139,10 @@ fn ifconf(arg: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
-fn ifreq(cmd: u64, arg: u64) -> Result<u64, i64> {
+fn ifreq(h: &SockRef, cmd: u64, arg: u64) -> Result<u64, i64> {
     let mut r: [u8; 40] = read_user(arg)?;
     let name = ifr_name(&r);
-    let ret = with(|n| {
+    let ret = h.with(|n| {
         if cmd == SIOCGIFNAME {
             let index = i32::from_ne_bytes(r[16..20].try_into().unwrap()) as u32;
             let i = n.iface(index).ok_or(ENODEV)?;
@@ -227,17 +237,17 @@ fn ifreq(cmd: u64, arg: u64) -> Result<u64, i64> {
 }
 
 /// SIOCSIFADDR / SIOCDIFADDR on an AF_INET6 socket: struct in6_ifreq.
-fn addr6(cmd: u64, arg: u64) -> Result<u64, i64> {
+fn addr6(h: &SockRef, cmd: u64, arg: u64) -> Result<u64, i64> {
     let b = user_bytes(arg, 24)?;
     let ip: Ip6 = b[..16].try_into().unwrap();
     let plen = u32::from_ne_bytes(b[16..20].try_into().unwrap()).min(128) as u8;
     let index = i32::from_ne_bytes(b[20..24].try_into().unwrap()) as u32;
-    with(|n| if cmd == SIOCSIFADDR { n.add_addr6(index, ip, plen, false, false, None, None) } else { n.del_addr6(index, &ip) })?;
+    h.with(|n| if cmd == SIOCSIFADDR { n.add_addr6(index, ip, plen, false, false, None, None) } else { n.del_addr6(index, &ip) })?;
     Ok(0)
 }
 
 /// SIOCADDRT / SIOCDELRT with struct rtentry (IPv4).
-fn route4(cmd: u64, arg: u64) -> Result<u64, i64> {
+fn route4(h: &SockRef, cmd: u64, arg: u64) -> Result<u64, i64> {
     let b = user_bytes(arg, 120)?;
     let dst = sin_ip(&b[8..24]).ok_or(EAFNOSUPPORT)?;
     let gw = sin_ip(&b[24..40]).unwrap_or([0; 4]);
@@ -248,7 +258,7 @@ fn route4(cmd: u64, arg: u64) -> Result<u64, i64> {
     let dev = if devp != 0 { Some(crate::syscall::read_cstr(devp, 16)?) } else { None };
     let plen = if flags & RTF_HOST != 0 { 32 } else { v4_plen(mask) };
     let gw = (flags & RTF_GATEWAY != 0 && gw != [0; 4]).then(|| mapped(gw));
-    with(|n| {
+    h.with(|n| {
         let index = match &dev {
             Some(d) => Some(n.iface_by_name(d).ok_or(ENODEV)?.index),
             None => None,
@@ -263,7 +273,7 @@ fn route4(cmd: u64, arg: u64) -> Result<u64, i64> {
 }
 
 /// SIOCADDRT / SIOCDELRT on an AF_INET6 socket: struct in6_rtmsg.
-fn route6(cmd: u64, arg: u64) -> Result<u64, i64> {
+fn route6(h: &SockRef, cmd: u64, arg: u64) -> Result<u64, i64> {
     let b = user_bytes(arg, 80)?;
     let dst: Ip6 = b[..16].try_into().unwrap();
     let gw: Ip6 = b[32..48].try_into().unwrap();
@@ -272,7 +282,7 @@ fn route6(cmd: u64, arg: u64) -> Result<u64, i64> {
     let flags = u32::from_ne_bytes(b[72..76].try_into().unwrap());
     let index = i32::from_ne_bytes(b[76..80].try_into().unwrap()) as u32;
     let gw = (flags & RTF_GATEWAY as u32 != 0 && gw != ANY6).then_some(gw);
-    with(|n: &mut Net| {
+    h.with(|n: &mut Net| {
         let index = if index != 0 { Some(index) } else { None };
         if cmd == SIOCDELRT { return n.del_route(&dst, plen, gw, index, None); }
         let index = match index { Some(i) => i, None => n.iface_for_gateway(&gw.ok_or(EINVAL)?).ok_or(ENETUNREACH)? };
@@ -283,12 +293,12 @@ fn route6(cmd: u64, arg: u64) -> Result<u64, i64> {
 }
 
 /// SIOCSARP / SIOCDARP / SIOCGARP with struct arpreq.
-fn arp(cmd: u64, arg: u64) -> Result<u64, i64> {
+fn arp(h: &SockRef, cmd: u64, arg: u64) -> Result<u64, i64> {
     let mut b: [u8; 68] = read_user(arg)?;
     let ip = sin_ip(&b[..16]).ok_or(EAFNOSUPPORT)?;
     let end = b[52..68].iter().position(|&c| c == 0).unwrap_or(16);
     let dev = alloc::string::String::from_utf8_lossy(&b[52..52 + end]).into_owned();
-    let found = with(|n| {
+    let found = h.with(|n| {
         let index = if dev.is_empty() {
             n.iface_for_gateway(&mapped(ip)).ok_or(ENXIO)?
         } else { n.iface_by_name(&dev).ok_or(ENODEV)?.index };

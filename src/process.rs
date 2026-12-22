@@ -298,6 +298,12 @@ pub struct Process {
     /// The mount namespace (None: the initial one). Taken out (never dropped) under
     /// SCHED: dropping the last reference unmounts everything in it.
     pub mnt_ns: Option<Arc<vfs::mount::MntNs>>,
+    /// The network namespace (dropped outside SCHED).
+    pub net_ns: crate::net::ns::Ns,
+    /// The PID namespace (None: the initial one), and the one new children go into, if
+    /// another (unshare, setns).
+    pub pid_ns: crate::pidns::Ns,
+    pub child_pid_ns: Option<crate::pidns::Ns>,
     /// What semop's SEM_UNDO is to undo at exit: shared by threads (CLONE_SYSVSEM), kept
     /// by execve, not inherited by fork.
     pub sem_undo: Option<crate::ipc::sem::UndoRef>,
@@ -323,12 +329,14 @@ impl Process {
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
             caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false, pdeath_sig: 0,
-            cred: crate::cred::Cred::ROOT, mnt_ns: None, sem_undo: None,
+            cred: crate::cred::Cred::ROOT, mnt_ns: None, net_ns: None, pid_ns: None, child_pid_ns: None, sem_undo: None,
             #[cfg(kellos_kcov)]
             kcov: None,
         }
     }
     pub fn is_user(&self) -> bool { self.kind == Kind::User }
+    /// Is it the init of its PID namespace (never true in the initial one)?
+    pub fn is_ns_init(&self) -> bool { self.pid_ns.as_ref().is_some_and(|n| n.is_init(self.tgid)) }
     /// Exited (a zombie, or a dead thread waiting to be freed).
     pub fn is_dead(&self) -> bool { matches!(self.state, State::Zombie(_) | State::Dead) }
 }
@@ -352,6 +360,11 @@ fn state_char(p: &Process) -> char {
 /// The open file on descriptor `fd` of process `pid` (/proc/<pid>/fd/N).
 pub fn fd_file(pid: Pid, fd: usize) -> Option<FileRef> {
     with_sched(|s| s.procs.get(&pid).and_then(|p| p.fds.lock().get(fd).and_then(|f| f.as_ref()).map(|f| f.file.clone())))
+}
+
+/// The same, and whether execve closes it.
+pub fn fd_entry(pid: Pid, fd: usize) -> Option<(FileRef, bool)> {
+    with_sched(|s| s.procs.get(&pid).and_then(|p| p.fds.lock().get(fd).and_then(|f| f.as_ref()).map(|f| (f.file.clone(), f.cloexec))))
 }
 
 /// The open descriptors of process `pid`.
@@ -564,6 +577,18 @@ impl Scheduler {
             self.procs.get_mut(&t).unwrap().sig.zap = true;
             self.signal_wake(t, true);
         }
+    }
+
+    /// If process `tgid` is the init of a PID namespace, nobody can enter it any more and
+    /// everyone else in it is killed.
+    fn kill_pid_ns(&mut self, tgid: Pid) {
+        let Some(ns) = self.procs.values().find(|p| p.tgid == tgid).and_then(|p| p.pid_ns.clone()).filter(|n| n.is_init(tgid)) else { return };
+        ns.set_dead();
+        let ns = Some(ns);
+        let mut rest: Vec<Pid> = self.procs.values()
+            .filter(|p| p.tgid != tgid && !p.is_dead() && crate::pidns::shown_in(&ns, p.pid) != 0).map(|p| p.tgid).collect();
+        rest.dedup();
+        for t in rest { self.zap_group(t, Some(signaled(SIGKILL)), None); }
     }
 
     /// Post `sig` to the process (thread group) that `pid` belongs to, unless it would be
@@ -944,7 +969,7 @@ extern "C" fn ret_from_fork() {
     let addr = with_current(|p| core::mem::take(&mut p.set_child_tid));
     if addr != 0 {
         interrupts::enable(); // writing may fault the page in (and sleep)
-        let tid = current_pid();
+        let tid = crate::pidns::my_tid();
         let _ = syscall::write_user(addr, tid as u32);
     }
 }
@@ -1049,7 +1074,7 @@ pub fn exit_thread(wstatus: i32) -> ! {
     #[cfg(kellos_kcov)]
     crate::kcov::stop_current();
     let (tid, clear_tid, robust, vfork) =
-        with_current(|p| (p.pid, core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list), p.vfork_done.take()));
+        with_current(|p| (crate::pidns::shown_in(&p.pid_ns, p.pid), core::mem::take(&mut p.clear_child_tid), core::mem::take(&mut p.robust_list), p.vfork_done.take()));
     if let Some(v) = vfork { v.complete(); }
     // While the address space is still ours: release robust futexes and tell joiners.
     if robust != 0 { crate::futex::exit_robust_list(robust, tid as u32); }
@@ -1067,7 +1092,8 @@ pub fn exit_thread(wstatus: i32) -> ! {
     // long time (closing /dev/nvidia0 shuts the GPU down), and a sleep once the state
     // below says Zombie/Dead would overwrite it and bring the task back to life.
     // (Linux's do_exit: exit_files before exit_notify.)
-    drop(with_current(|p| (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take(), p.mnt_ns.take())));
+    drop(with_current(|p| (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take(), p.mnt_ns.take(), p.net_ns.take())));
+    end_pid_ns();
     interrupts::disable();
     let (status, tgid, space) = with_sched(|s| {
         let cur = current_pid();
@@ -1077,7 +1103,11 @@ pub fn exit_thread(wstatus: i32) -> ! {
         if last {
             // The process is gone: re-parent its children (finish_task_switch tells its
             // parent).
-            let init = INIT_PID.load(Ordering::Relaxed);
+            // Its PID namespace's init takes them; an init takes the whole namespace along
+            // (`end_pid_ns` has, unless a thread of ours was still about then).
+            let ns = s.procs[&cur].pid_ns.clone();
+            s.kill_pid_ns(tgid);
+            let init = ns.map_or(INIT_PID.load(Ordering::Relaxed), |n| n.init());
             let new_parent = if init != tgid && s.procs.contains_key(&init) { init } else { 0 };
             let orphans: Vec<(Pid, bool, u8)> = s.procs.values().filter(|p| p.ppid == tgid && p.tgid != tgid)
                 .map(|p| (p.pid, p.pid == p.tgid && p.sig.group.lock().stopped, p.pdeath_sig)).collect();
@@ -1110,6 +1140,23 @@ pub fn exit_thread(wstatus: i32) -> ! {
     if let Some(st) = status { serial_println!("[proc] pid {} exited, wstatus {:#x}", tgid, st); }
     schedule(); // the parent is told in finish_task_switch, once we're off the CPU
     unreachable!("an exited task was scheduled");
+}
+
+/// The current thread is exiting: if it is the last of a PID namespace's init, everything
+/// else in the namespace goes first, so that whoever waits for init knows it is gone.
+fn end_pid_ns() {
+    let (ns, tgid, wq) = with_current(|p| (p.pid_ns.clone().filter(|n| n.is_init(p.tgid)), p.tgid, p.child_wq.clone()));
+    if ns.is_none() || with_sched(|s| s.group_threads(tgid).len()) > 1 { return; }
+    with_sched(|s| s.kill_pid_ns(tgid));
+    // Orphans become our children: reap them until nobody is left. Those with a parent
+    // outside (setns) are for it to reap.
+    let gone = || with_sched(|s| {
+        let dead: Vec<Pid> = s.procs.values().filter(|p| p.ppid == tgid && reapable(s, p).is_some()).map(|p| p.pid).collect();
+        for pid in dead { s.procs.remove(&pid); }
+        !s.procs.values().any(|p| p.tgid != tgid && (!p.is_dead() || p.ppid == tgid) && crate::pidns::shown_in(&ns, p.pid) != 0)
+    });
+    // Not every one of them wakes us when it goes: look now and then.
+    while !wq.wait_event_timeout(gone, 10_000_000) {}
 }
 
 /// Can zombie `p` be reaped: off its CPU, and every other thread of its group freed?
@@ -1170,9 +1217,9 @@ pub const WNOWAIT: u64 = 0x0100_0000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitFor { Any, Pid(Pid), Group(Pid) }
 
-/// What a wait found: `status` as wait4 encodes it, the child's CPU ticks and real uid.
+/// What a wait found: the child (and what the caller knows it as), `status` as wait4 encodes it, the child's CPU ticks and real uid.
 #[derive(Clone, Copy, Debug)]
-pub struct Waited { pub pid: Pid, pub status: i32, pub ticks: u64, pub uid: u32 }
+pub struct Waited { pub pid: Pid, pub shown: Pid, pub status: i32, pub ticks: u64, pub uid: u32 }
 
 /// Wait for a child to exit (WEXITED; it is reaped), stop (WUNTRACED, status 0x7f |
 /// sig << 8) or continue (WCONTINUED, 0xffff), each reported once unless WNOWAIT.
@@ -1182,14 +1229,14 @@ pub fn wait_child(target: WaitFor, options: u64) -> Result<Option<Waited>, i64> 
     let scan = || with_sched(|s| {
         // Children of any thread of ours (they all have our tgid as parent); only
         // their leaders stand for them.
-        let me = s.procs[&current_pid()].tgid;
+        let (me, ns) = { let p = &s.procs[&current_pid()]; (p.tgid, p.pid_ns.clone()) };
         let mut any = false;
         let mut zombie = None;
         for p in s.procs.values() {
             let matches = p.pid != 0 && p.ppid == me && p.kind == Kind::User && p.pid == p.tgid
                 && match target { WaitFor::Any => true, WaitFor::Pid(t) => p.pid == t, WaitFor::Group(g) => p.pgid == g };
             if !matches { continue; }
-            let found = |status, ticks| Waited { pid: p.pid, status, ticks, uid: p.cred.uid };
+            let found = |status, ticks| Waited { pid: p.pid, shown: crate::pidns::shown_in(&ns, p.pid), status, ticks, uid: p.cred.uid };
             if let State::Zombie(_) = p.state {
                 // Nothing more will come of it for a wait that isn't for exits.
                 if options & WEXITED == 0 && reapable(s, p).is_some() { continue; }
@@ -1308,8 +1355,10 @@ pub mod clone_flags {
     pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
     pub const CLONE_IO: u64 = 0x8000_0000;
     pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+    pub const CLONE_NEWPID: u64 = 0x2000_0000;
+    pub const CLONE_NEWNET: u64 = 0x4000_0000;
     /// The other namespaces, and cgroups: not supported.
-    pub const UNSUPPORTED: u64 = 0x6e00_0000 | CLONE_PIDFD;
+    pub const UNSUPPORTED: u64 = 0x0e00_0000 | CLONE_PIDFD;
 }
 
 /// What clone / clone3 asked for.
@@ -1336,7 +1385,7 @@ pub fn fork(frame: &SyscallFrame) -> Result<Pid, i64> {
 /// clone(): a new thread of this process (CLONE_THREAD) or a new process, sharing what
 /// the flags say (address space, descriptor table, root/cwd) and copying the rest. The
 /// child starts where the parent is, returning 0 from the syscall, on `args.stack` if
-/// given. Returns the child's pid (thread id).
+/// given. Returns the child's pid (thread id) as the parent sees it.
 pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     use clone_flags::*;
     let f = a.flags;
@@ -1361,13 +1410,24 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
          p.umask, p.strace, p.child_wq.clone(), p.exit_signal)
     });
     let (mut caps, personality, abi, mut cred, mut mnt_ns) = with_current(|p| (p.caps, p.personality, p.abi, p.cred.clone(), p.mnt_ns.clone()));
+    let (my_pid_ns, child_pid_ns, mut net_ns) = with_current(|p| (p.pid_ns.clone(), p.child_pid_ns.clone(), p.net_ns.clone()));
+    // Threads share their PID namespace, so none can start once new children go elsewhere.
+    if thread && (f & CLONE_NEWPID != 0 || child_pid_ns.is_some()) { return Err(EINVAL); }
+    // Neither can an init's child be its sibling: nobody in the namespace could reap it.
+    if f & CLONE_PARENT != 0 && with_current(|p| p.is_ns_init()) { return Err(EINVAL); }
     if f & CLONE_NEWUSER != 0 { (cred, caps) = new_user_ns()?; }
+    let mut pid_ns = child_pid_ns.unwrap_or_else(|| my_pid_ns.clone());
+    if f & CLONE_NEWPID != 0 { pid_ns = Some(new_pid_ns(&pid_ns, &cred, caps[0])?); }
+    if pid_ns.as_ref().is_some_and(|n| n.is_dead()) { return Err(ENOMEM); }
+    if f & CLONE_NEWNET != 0 { net_ns = Some(new_net_ns(&cred, caps[0])?); }
     if f & CLONE_NEWNS != 0 { mnt_ns = Some(new_mnt_ns(&cred, caps[0], fsc.as_ref().expect("clone without a cwd"))?); }
     // On failure the clones above are dropped here, outside the scheduler lock.
     let child_mm = if f & CLONE_VM != 0 { parent_mm.clone() } else { crate::mm::fork_mm(&parent_mm)? };
     drop(parent_mm);
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    if f & CLONE_PARENT_SETTID != 0 { syscall::write_user(a.parent_tid, pid as u32)?; }
+    crate::pidns::enter(&pid_ns, pid);
+    let shown = crate::pidns::shown_in(&my_pid_ns, pid);
+    if f & CLONE_PARENT_SETTID != 0 { syscall::write_user(a.parent_tid, shown as u32)?; }
     let mut fx = Box::new(FxArea([0; 512]));
     fxsave(&mut fx);
     let mut child_frame = *frame;
@@ -1404,7 +1464,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     // parent waits meanwhile).
     if f & (CLONE_VM | CLONE_VFORK) == CLONE_VM { p.sig.alt = crate::signal::AltStack::NONE; }
     p.strace = strace;
-    p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred; p.mnt_ns = mnt_ns;
+    p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred; p.mnt_ns = mnt_ns; p.net_ns = net_ns; p.pid_ns = pid_ns.clone();
     if f & CLONE_SYSVSEM != 0 { p.sem_undo = Some(crate::ipc::sem::current_undo()); }
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
     if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
@@ -1418,10 +1478,13 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
         p.no_new_privs = me.no_new_privs;
         s.procs.insert(pid, Box::new(p));
         s.enqueue(pid);
+        // Its namespace's init may have ended since we looked.
+        if pid_ns.as_ref().is_some_and(|n| n.is_dead()) { s.zap_group(pid, Some(signaled(SIGKILL)), None); }
+        crate::pidns::prune(&pid_ns, || s.procs.values().flat_map(|p| [p.pid, p.tgid, p.pgid, p.sid]).collect());
     });
     // vfork: the child borrows our memory until it execs or exits.
     if let Some(v) = vfork { v.wait(); }
-    Ok(pid)
+    Ok(shown)
 }
 
 // ---------------- namespaces ----------------
@@ -1435,6 +1498,19 @@ fn new_user_ns() -> Result<(crate::cred::Cred, [u64; 3]), i64> {
     if !vfs::current_root().same(&ns_root) { return Err(EPERM); }
     let ns = crate::userns::create(&cred)?;
     Ok((crate::cred::Cred { ns: Some(ns), keepcaps: false, ..cred }, [CAP_FULL, CAP_FULL, 0]))
+}
+
+/// A new PID namespace in `parent` for (the children of) a process with credentials
+/// `cred` and effective capabilities `caps`.
+fn new_pid_ns(parent: &crate::pidns::Ns, cred: &crate::cred::Cred, caps: u64) -> Result<Arc<crate::pidns::PidNs>, i64> {
+    if caps & 1 << crate::cred::CAP_SYS_ADMIN == 0 { return Err(EPERM); }
+    crate::pidns::create(parent, cred.ns.clone())
+}
+
+/// The same for a new network namespace.
+fn new_net_ns(cred: &crate::cred::Cred, caps: u64) -> Result<Arc<crate::net::ns::NetNs>, i64> {
+    if caps & 1 << crate::cred::CAP_SYS_ADMIN == 0 { return Err(EPERM); }
+    Ok(crate::net::ns::create(cred.ns.clone()))
 }
 
 /// A copy of the current mount namespace for a process with credentials `cred` and
@@ -1464,12 +1540,23 @@ pub fn unshare(flags: u64) -> syscall::SysResult {
     use clone_flags::*;
     // Only possible (and then nothing to do) in a process with one thread.
     const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_NEWUSER;
-    if flags & !(ALONE | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM | CLONE_NEWNS) != 0 { return Err(EINVAL); }
+    if flags & !(ALONE | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET) != 0 { return Err(EINVAL); }
     if flags & ALONE != 0 {
         let tgid = with_current(|p| p.tgid);
         if with_sched(|s| s.group_threads(tgid).len()) > 1 { return Err(EINVAL); }
     }
     let new = if flags & CLONE_NEWUSER != 0 { Some(new_user_ns()?) } else { None };
+    // A process keeps its pid for life: only its children go into the new namespace.
+    let pid_ns = if flags & CLONE_NEWPID != 0 {
+        let (own, child, cred, caps) = with_current(|p| (p.pid_ns.clone(), p.child_pid_ns.clone(), p.cred.clone(), p.caps[0]));
+        if child.is_some() { return Err(EINVAL); }
+        let (cred, caps) = match &new { Some((c, caps)) => (c.clone(), caps[0]), None => (cred, caps) };
+        Some(Some(new_pid_ns(&own, &cred, caps)?))
+    } else { None };
+    let net = if flags & CLONE_NEWNET != 0 {
+        let (cred, caps) = match &new { Some((c, caps)) => (c.clone(), caps[0]), None => with_current(|p| (p.cred.clone(), p.caps[0])) };
+        Some(new_net_ns(&cred, caps)?)
+    } else { None };
     // A new context first: the namespace moves it, not the one we share.
     let fs = with_current(|p| p.fs.as_ref().map(|c| Arc::new(SpinLock::new(c.lock().clone())))).ok_or(EINVAL)?;
     let mnt = if flags & CLONE_NEWNS != 0 {
@@ -1480,7 +1567,8 @@ pub fn unshare(flags: u64) -> syscall::SysResult {
     if flags & CLONE_SYSVSEM != 0 { crate::ipc::sem::exit(); }
     let old = with_current(|p| {
         if let Some((cred, caps)) = new { p.cred = cred; p.caps = caps; p.pdeath_sig = 0; }
-        let old_ns = mnt.and_then(|m| p.mnt_ns.replace(m));
+        if pid_ns.is_some() { p.child_pid_ns = pid_ns; }
+        let old_ns = (mnt.and_then(|m| p.mnt_ns.replace(m)), net.and_then(|n| p.net_ns.replace(n)));
         let old_fs = if flags & (CLONE_FS | CLONE_NEWNS | CLONE_NEWUSER) != 0 { p.fs.replace(fs) } else { Some(fs) };
         (old_ns, old_fs)
     });
@@ -1494,7 +1582,7 @@ pub fn setns(fd: u64, kind: u64) -> syscall::SysResult {
     use clone_flags::*;
     let f = vfs::syscalls::get_file(fd)?;
     let ns = ns_of_file(&f).ok_or(EINVAL)?;
-    let is = match &ns { NsRef::User(_) => CLONE_NEWUSER, NsRef::Mnt(_) => CLONE_NEWNS, NsRef::Other => return Err(EINVAL) };
+    let is = match &ns { NsRef::User(_) => CLONE_NEWUSER, NsRef::Mnt(_) => CLONE_NEWNS, NsRef::Pid(_) => CLONE_NEWPID, NsRef::Net(_) => CLONE_NEWNET, NsRef::Other => return Err(EINVAL) };
     if kind != 0 && kind != is { return Err(EINVAL); }
     let (tgid, shared) = with_current(|p| (p.tgid, p.fs.as_ref().is_some_and(|c| Arc::strong_count(c) > 1)));
     let admin = crate::cred::CAP_SYS_ADMIN;
@@ -1503,6 +1591,22 @@ pub fn setns(fd: u64, kind: u64) -> syscall::SysResult {
             if crate::userns::same(&ns, &crate::userns::current()) || shared || with_sched(|s| s.group_threads(tgid).len()) > 1 { return Err(EINVAL); }
             if !crate::userns::current_capable(&ns, admin) { return Err(EPERM); }
             with_current(|p| { p.cred.ns = ns; p.caps = [CAP_FULL, CAP_FULL, 0]; p.cred.keepcaps = false; p.pdeath_sig = 0; });
+            return Ok(0);
+        }
+        // For children from now on, and only downwards.
+        NsRef::Pid(ns) => {
+            let (own, caps) = with_current(|p| (p.pid_ns.clone(), p.caps[0]));
+            let owner = ns.as_ref().and_then(|n| n.owner.clone());
+            if caps & 1 << admin == 0 || !crate::userns::current_capable(&owner, admin) { return Err(EPERM); }
+            if !crate::pidns::is_within(&ns, &own) { return Err(EINVAL); }
+            with_current(|p| p.child_pid_ns = (!crate::pidns::same(&ns, &own)).then_some(ns));
+            return Ok(0);
+        }
+        NsRef::Net(ns) => {
+            let own = with_current(|p| p.caps[0] & (1 << admin) != 0);
+            if !own || !crate::net::ns::capable(&ns, admin) { return Err(EPERM); }
+            let old = with_current(|p| core::mem::replace(&mut p.net_ns, ns));
+            drop(old); // outside the scheduler lock
             return Ok(0);
         }
         NsRef::Mnt(ns) => {
@@ -1538,12 +1642,22 @@ pub fn replace_root(old: &vfs::Path, new: &vfs::Path) {
 /// The user namespace of process `pid`.
 pub fn user_ns(pid: Pid) -> Option<crate::userns::Ns> { with_sched(|s| s.procs.get(&pid).map(|p| p.cred.ns.clone())) }
 
+/// The PID namespace of process `pid`, and that of its new children.
+pub fn pid_ns(pid: Pid) -> Option<(crate::pidns::Ns, crate::pidns::Ns)> {
+    with_sched(|s| s.procs.get(&pid).map(|p| (p.pid_ns.clone(), p.child_pid_ns.clone().unwrap_or_else(|| p.pid_ns.clone()))))
+}
+
+/// The network namespace of process `pid` (None: no such process, or it has ended).
+pub fn net_ns(pid: Pid) -> Option<crate::net::ns::Ns> {
+    with_sched(|s| s.procs.get(&pid).filter(|p| !p.is_dead()).map(|p| p.net_ns.clone()))
+}
+
 /// The mount namespace of process `pid`.
 pub fn mnt_ns(pid: Pid) -> Option<Option<Arc<vfs::mount::MntNs>>> { with_sched(|s| s.procs.get(&pid).map(|p| p.mnt_ns.clone())) }
 
 /// set_tid_address(): where to clear (and futex-wake) the thread id at exit.
 pub fn set_tid_address(addr: u64) -> Pid {
-    with_current(|p| { p.clear_child_tid = addr; p.pid })
+    with_current(|p| { p.clear_child_tid = addr; crate::pidns::shown_in(&p.pid_ns, p.pid) })
 }
 
 /// execve from a multi-threaded process (Linux's de_thread): every other thread is told

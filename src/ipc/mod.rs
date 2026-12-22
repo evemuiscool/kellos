@@ -44,6 +44,8 @@ impl Caller {
     fn capable(&self, cap: u32) -> bool { self.caps & 1 << cap != 0 }
 }
 
+/// A process id kept in an object, as the caller sees it.
+fn shown_pid(pid: i32) -> i32 { crate::pidns::shown(pid as u64) as i32 }
 fn current_tgid() -> i32 { process::try_with_current(|p| p.tgid as i32).unwrap_or(0) }
 
 fn now() -> u64 { crate::time::unix_seconds() }

@@ -56,7 +56,7 @@ impl Segment {
     fn encode(&self, l: Layout) -> Enc {
         let mut e = Enc::new(l);
         e.perm(&self.perm).long(self.size).time(self.atime).time(self.dtime).time(self.ctime)
-            .int(self.cpid as u32).int(self.lpid as u32).long(self.nattch).long(0).long(0);
+            .int(super::shown_pid(self.cpid) as u32).int(super::shown_pid(self.lpid) as u32).long(self.nattch).long(0).long(0);
         e
     }
 }
@@ -271,7 +271,7 @@ pub fn proc_shm() -> Vec<u8> {
         .map(|s| (s.perm.clone(), s.size, s.cpid, s.lpid, s.nattch, s.atime, s.dtime, s.ctime, s.pages.nrpages() as u64 * PAGE)).collect();
     for (p, size, cpid, lpid, n, a, d, c, rss) in rows {
         out += &format!("{:10} {:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:21} {:21}\n",
-            p.key, p.id, p.mode, size, cpid, lpid, n, p.uid, p.gid, p.cuid, p.cgid, a, d, c, rss, 0);
+            p.key, p.id, p.mode, size, super::shown_pid(cpid), super::shown_pid(lpid), n, p.uid, p.gid, p.cuid, p.cgid, a, d, c, rss, 0);
     }
     out.into_bytes()
 }

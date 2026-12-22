@@ -226,3 +226,40 @@ fn zz_static_configuration_and_udhcpc() {
         "udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2", "udhcpc=0",
     ]);
 }
+
+/// Network namespaces (user/c/netnstest.c, which passes on Linux too), and that the
+/// initial one comes out of it as it was.
+#[test_case]
+fn network_namespaces() {
+    let names = || net::with(|n| Ok(n.ifaces.iter().map(|i| i.name.clone()).collect::<Vec<_>>())).unwrap();
+    let before = names();
+    for _ in 0..3 {
+        x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
+        let pid = process::spawn_foreground("/usr/bin/netnstest", &["netnstest"]).expect("spawn netnstest");
+        let st = process::wait_blocking(pid);
+        let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+        let out = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(st, exited(0), "netnstest: {}", out);
+        assert!(out.contains("netnstest: ok"), "{}", out);
+        assert_eq!(names(), before);
+    }
+}
+
+/// A network card moved to a namespace works there, and comes back when it ends.
+#[test_case]
+fn a_card_in_a_namespace() {
+    if !have_busybox() { return; }
+    wait_eth1();
+    let (st, out) = ash("unshare -n sh -c 'echo $$ >/tmp/pid; sleep 2; ip addr add 10.0.3.15/24 dev eth1; ip link set eth1 up; ip link; \
+        ping -c 1 10.0.3.2; echo ping=$?' & sleep 1\nip link set eth1 netns $(cat /tmp/pid); echo move=$?\nip link show eth1; echo gone=$?\nwait\n\
+        ip link show eth1; ping -c 1 10.0.2.2 >/dev/null; echo eth0=$?\n\
+        ip link add a0 type veth; ip link | grep a0; ip link del a0; ip link | grep -c veth\n\
+        touch /tmp/ns; unshare -n sh -c 'ip link set lo up; mount --bind /proc/self/ns/net /tmp/ns'; echo kept=$?\n\
+        nsenter --net=/tmp/ns ip link; nsenter --net=/tmp/ns ping -c 1 127.0.0.1 >/dev/null; echo in=$?\n\
+        umount /tmp/ns; nsenter --net=/tmp/ns true; echo out=$?\nexit 0\n");
+    assert_eq!(st, exited(0), "{}", out);
+    expect(&out, &["move=0", "gone=2", "eth1: <BROADCAST,MULTICAST,UP", "ping=0", "eth1: <BROADCAST,MULTICAST> mtu 1500", "eth0=0", "a0@veth0", "\n0\n", "kept=0", "1: lo: <LOOPBACK,UP,LOWER_UP>", "in=0", "out=1"]);
+    // As it was, for the other tests.
+    let (st, out) = ash("ip link set eth1 up; ip addr add 10.0.3.15/24 dev eth1; ip route add default via 10.0.3.2 dev eth1 src 10.0.3.15 metric 101; exit 0\n");
+    assert_eq!(st, exited(0), "{}", out);
+}

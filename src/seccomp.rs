@@ -244,7 +244,7 @@ fn set_filter(flags: u32, uprog: u64) -> SysResult {
                 None => q.mode == 0,
                 Some(qf) => chain(&prev).any(|f| Arc::ptr_eq(f, qf)),
             };
-            if !ours { return if flags & TSYNC_ESRCH != 0 { Err(ESRCH) } else { Ok(*t) }; }
+            if !ours { return if flags & TSYNC_ESRCH != 0 { Err(ESRCH) } else { Ok(crate::pidns::shown_in(&s.procs[&me].pid_ns, *t)) }; }
         }
         let new = Seccomp { mode: MODE_FILTER, filter: Some(Arc::new(Filter { prog, prev, chain_insns })) };
         for t in &others {

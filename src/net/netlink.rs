@@ -14,7 +14,8 @@ use super::iface::{Dad, Iface, LO};
 use super::neigh::{NUD_FAILED, NUD_INCOMPLETE, NUD_NOARP, NUD_PERMANENT};
 use super::route::{Route, RTPROT_BOOT, RTPROT_KERNEL, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE};
 use super::socket::{Dgram, Kind, SockAddr};
-use super::Net;
+use super::ns::{self, Ns};
+use super::{Net, SockRef};
 use crate::syscall::errno::*;
 use crate::task::timer;
 use alloc::vec::Vec;
@@ -53,14 +54,22 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_QDISC: u16 = 6;
 const IFLA_STATS: u16 = 7;
+const IFLA_LINK: u16 = 5;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKMODE: u16 = 17;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_NET_NS_PID: u16 = 19;
 const IFLA_STATS64: u16 = 23;
 const IFLA_GROUP: u16 = 27;
+const IFLA_NET_NS_FD: u16 = 28;
 const IFLA_PROMISCUITY: u16 = 30;
 const IFLA_CARRIER: u16 = 33;
+const IFLA_LINK_NETNSID: u16 = 37;
 const IFLA_MIN_MTU: u16 = 50;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const VETH_INFO_PEER: u16 = 1;
 const IFLA_MAX_MTU: u16 = 51;
 
 const IFA_ADDRESS: u16 = 1;
@@ -169,7 +178,7 @@ pub fn autobind(n: &mut Net, id: u32) -> Option<u32> {
     let s = n.sockets.get(&id)?;
     let Kind::Netlink { pid, .. } = s.kind else { return None };
     if pid != 0 { return Some(pid); }
-    let p = crate::process::with_current(|pr| pr.tgid) as u32;
+    let p = crate::process::with_current(|pr| crate::pidns::shown_in(&pr.pid_ns, pr.tgid)) as u32;
     let p = if n.sockets.iter().any(|(&o, s)| o != id && matches!(s.kind, Kind::Netlink { pid, .. } if pid == p)) { 0x8000_0000 | id } else { p };
     if let Some(s) = n.sockets.get_mut(&id) { if let Kind::Netlink { pid, .. } = &mut s.kind { *pid = p; } }
     Some(p)
@@ -190,19 +199,89 @@ pub fn messages(data: &[u8]) -> Vec<(u16, u16, u32, &[u8])> {
 }
 
 /// Handle a datagram a netlink socket sent (NETLINK_ROUTE and protocols we don't have;
-/// NETLINK_GENERIC goes to genetlink.rs).
-pub fn request(n: &mut Net, id: u32, data: &[u8]) {
-    let Some(s) = n.sockets.get(&id) else { return };
-    let proto = s.protocol;
-    let Some(pid) = autobind(n, id) else { return };
+/// NETLINK_GENERIC goes to genetlink.rs). Called without the stack's lock: an interface
+/// may go to another namespace.
+pub fn request(s: &SockRef, data: &[u8]) {
+    let Ok((pid, proto, admin)) = s.with(|n| {
+        let k = n.sock(s.id)?;
+        let (proto, admin) = (k.protocol, k.admin);
+        Ok((autobind(n, s.id).ok_or(EBADF)?, proto, admin))
+    }) else { return };
+    let admin = admin && ns::capable(&s.ns, crate::cred::CAP_NET_ADMIN);
     let mut replies: Vec<Vec<u8>> = Vec::new();
     for (ty, flags, seq, m) in messages(data) {
         if flags & NLM_F_REQUEST == 0 || ty == NLMSG_NOOP { continue; }
         let body = &m[16..];
-        let r = if proto != NETLINK_ROUTE { Err(EOPNOTSUPP) } else { n.rtnl(ty, flags, seq, pid, body, &mut replies) };
+        let r = match ty {
+            _ if proto != NETLINK_ROUTE => Err(EOPNOTSUPP),
+            // Of each kind's four (NEW, DEL, GET, SET) only GET is for everyone.
+            _ if ty >= RTM_NEWLINK && ty & 3 != 2 && !admin => Err(EPERM),
+            RTM_NEWLINK | RTM_SETLINK => new_link(&s.ns, flags, body),
+            RTM_DELLINK => s.with(|n| n.del_link(body)),
+            _ => s.with(|n| n.rtnl(ty, flags, seq, pid, body, &mut replies)),
+        };
         if let Err(e) = r { replies.push(ack(m, seq, pid, e)); } else if flags & NLM_F_ACK != 0 { replies.push(ack(m, seq, pid, 0)); }
     }
-    send_replies(n, id, replies);
+    let _ = s.with(|n| { send_replies(n, s.id, replies); Ok(()) });
+}
+
+/// struct ifinfomsg and its attributes: (index, flags, which flags to change, attributes).
+fn link_args(b: &[u8]) -> Result<(u32, u32, u32, Vec<(u16, &[u8])>), i64> {
+    if b.len() < 16 { return Err(EINVAL); }
+    let word = |i: usize| u32::from_ne_bytes(b[i..i + 4].try_into().unwrap());
+    Ok((word(4), word(8), if word(12) == 0 { u32::MAX } else { word(12) }, attrs(&b[16..])))
+}
+
+/// The namespace IFLA_NET_NS_PID or IFLA_NET_NS_FD names, which the current process must
+/// be able to configure. (A process's number is the one it has in the PID namespace of
+/// whoever asks.)
+fn target_ns(a: &[(u16, &[u8])]) -> Result<Option<Ns>, i64> {
+    let to = if let Some(pid) = get_u32(a, IFLA_NET_NS_PID) {
+        crate::pidns::arg(pid as u64).and_then(crate::process::net_ns).ok_or(ESRCH)?
+    } else if let Some(fd) = get_u32(a, IFLA_NET_NS_FD) {
+        let f = crate::vfs::syscalls::get_file(fd as u64)?;
+        match crate::vfs::procfs::ns_of_file(&f) { Some(crate::vfs::procfs::NsRef::Net(n)) => n, _ => return Err(EINVAL) }
+    } else { return Ok(None) };
+    if !ns::capable(&to, crate::cred::CAP_NET_ADMIN) { return Err(EPERM); }
+    Ok(Some(to))
+}
+
+/// RTM_NEWLINK / RTM_SETLINK: make an interface, or change (and move) one of `ns`.
+fn new_link(ns: &Ns, flags: u16, b: &[u8]) -> Result<(), i64> {
+    let (index, fl, change, a) = link_args(b)?;
+    let name = get(&a, IFLA_IFNAME).map(cstr);
+    let to = target_ns(&a)?;
+    let found = ns::with(ns, |n| Ok(match (index, &name) {
+        (0, Some(name)) => n.iface_by_name(name).map(|i| i.index),
+        (0, None) => None,
+        _ => Some(n.iface(index).ok_or(ENODEV)?.index),
+    }))?;
+    let Some(index) = found else {
+        if flags & NLM_F_CREATE == 0 { return Err(ENODEV); }
+        return create_link(ns, to, name.as_deref(), fl, change, &a);
+    };
+    if flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
+    match to {
+        None => ns::with(ns, |n| n.change_link(index, name.as_deref(), fl, change, &a)),
+        Some(to) => {
+            ns::move_iface(ns, index, &to, name.as_deref())?;
+            ns::with(&to, |n| n.change_link(index, None, fl, change, &a))
+        }
+    }
+}
+
+/// `ip link add`: only veth pairs, for now.
+fn create_link(ns: &Ns, to: Option<Ns>, name: Option<&str>, fl: u32, change: u32, a: &[(u16, &[u8])]) -> Result<(), i64> {
+    let info = attrs(get(a, IFLA_LINKINFO).unwrap_or(&[]));
+    if get(&info, IFLA_INFO_KIND).map(cstr).as_deref() != Some("veth") { return Err(EOPNOTSUPP); }
+    let data = attrs(get(&info, IFLA_INFO_DATA).unwrap_or(&[]));
+    let (_, pfl, pchange, pa) = match get(&data, VETH_INFO_PEER) { Some(p) => link_args(p)?, None => (0, 0, 0, Vec::new()) };
+    let pname = get(&pa, IFLA_IFNAME).map(cstr);
+    let ends = [to.unwrap_or_else(|| ns.clone()), target_ns(&pa)?.unwrap_or_else(|| ns.clone())];
+    let (i, p) = super::veth::create(&ends[0], name, &ends[1], pname.as_deref())?;
+    ns::with(&ends[0], |n| n.change_link(i, None, fl, change, a))
+        .and_then(|_| ns::with(&ends[1], |n| n.change_link(p, None, pfl, pchange, &pa)))
+        .inspect_err(|_| { let _ = ns::with(&ends[0], |n| { n.remove_iface(i); Ok(()) }); }) // and the other goes too
 }
 
 /// Queue replies on socket `id`: the messages of a dump (NLM_F_MULTI, and the NLMSG_DONE
@@ -258,47 +337,14 @@ impl Net {
                 let a = if b.len() > 16 { attrs(&b[16..]) } else { Vec::new() };
                 let name = get(&a, IFLA_IFNAME).map(cstr);
                 if dump {
-                    for i in &self.ifaces { out.push(link_msg(i, RTM_NEWLINK, NLM_F_MULTI, seq, pid)); }
+                    for i in &self.ifaces { out.push(self.link_msg(i, RTM_NEWLINK, NLM_F_MULTI, seq, pid)); }
                     out.push(done_msg(seq, pid));
                 } else {
                     let i = self.ifaces.iter().find(|i| (want != 0 && i.index == want) || name.as_deref().is_some_and(|n| n == i.name)).ok_or(ENODEV)?;
-                    out.push(link_msg(i, RTM_NEWLINK, 0, seq, pid));
+                    out.push(self.link_msg(i, RTM_NEWLINK, 0, seq, pid));
                 }
                 Ok(())
             }
-            RTM_NEWLINK | RTM_SETLINK => {
-                if b.len() < 16 { return Err(EINVAL); }
-                let mut index = i32::from_ne_bytes(b[4..8].try_into().unwrap()) as u32;
-                let fl = u32::from_ne_bytes(b[8..12].try_into().unwrap());
-                let change = u32::from_ne_bytes(b[12..16].try_into().unwrap());
-                let a = attrs(&b[16..]);
-                if index == 0 {
-                    let name = get(&a, IFLA_IFNAME).map(cstr).ok_or(ENODEV)?;
-                    index = self.iface_by_name(&name).ok_or(if flags & NLM_F_CREATE != 0 { EOPNOTSUPP } else { ENODEV })?.index;
-                } else if let Some(name) = get(&a, IFLA_IFNAME).map(cstr) {
-                    if self.iface(index).ok_or(ENODEV)?.name != name { self.rename(index, &name)?; }
-                }
-                if let Some(mtu) = get_u32(&a, IFLA_MTU) { self.set_mtu(index, mtu as usize)?; }
-                if let Some(mac) = get(&a, IFLA_ADDRESS) {
-                    self.set_mac(index, mac.try_into().map_err(|_| EINVAL)?)?;
-                }
-                let change = if change == 0 { 0xffff_ffff } else { change };
-                if change & super::iface::IFF_UP != 0 { self.set_up(index, fl & super::iface::IFF_UP != 0)?; }
-                if change & super::iface::IFF_PROMISC != 0 {
-                    let want = fl & super::iface::IFF_PROMISC != 0;
-                    let i = self.iface(index).ok_or(ENODEV)?;
-                    let has = i.flags & super::iface::IFF_PROMISC != 0;
-                    if want != has {
-                        if let Some(i) = self.iface_mut(index) { if want { i.flags |= super::iface::IFF_PROMISC } else { i.flags &= !super::iface::IFF_PROMISC } }
-                        self.set_promisc(index, want);
-                    }
-                }
-                if change & super::iface::IFF_NOARP != 0 {
-                    if let Some(i) = self.iface_mut(index) { if fl & super::iface::IFF_NOARP != 0 { i.flags |= super::iface::IFF_NOARP } else { i.flags &= !super::iface::IFF_NOARP } }
-                }
-                Ok(())
-            }
-            RTM_DELLINK => Err(EOPNOTSUPP),
             RTM_GETADDR => {
                 let fam = b.first().copied().unwrap_or(0) as u16;
                 for i in &self.ifaces {
@@ -420,44 +466,81 @@ impl Net {
     }
 }
 
+impl Net {
+    /// Change interface `index` as a struct ifinfomsg and its attributes say.
+    fn change_link(&mut self, index: u32, name: Option<&str>, fl: u32, change: u32, a: &[(u16, &[u8])]) -> Result<(), i64> {
+        use super::iface::{IFF_NOARP, IFF_PROMISC, IFF_UP};
+        if let Some(name) = name { self.rename_if(index, name)?; }
+        if let Some(mtu) = get_u32(a, IFLA_MTU) { self.set_mtu(index, mtu as usize)?; }
+        if let Some(mac) = get(a, IFLA_ADDRESS) { self.set_mac(index, mac.try_into().map_err(|_| EINVAL)?)?; }
+        if change & IFF_UP != 0 { self.set_up(index, fl & IFF_UP != 0)?; }
+        let i = self.iface_mut(index).ok_or(ENODEV)?;
+        let mask = change & (IFF_NOARP | IFF_PROMISC);
+        let was = i.flags;
+        i.flags = i.flags & !mask | fl & mask;
+        if (was ^ i.flags) & IFF_PROMISC != 0 { self.set_promisc(index, fl & IFF_PROMISC != 0); }
+        Ok(())
+    }
+
+    /// RTM_DELLINK: only what `create_link` makes can be deleted.
+    fn del_link(&mut self, b: &[u8]) -> Result<(), i64> {
+        let (index, _, _, a) = link_args(b)?;
+        let name = get(&a, IFLA_IFNAME).map(cstr);
+        let i = self.ifaces.iter().find(|i| if index != 0 { i.index == index } else { name.as_ref() == Some(&i.name) }).ok_or(ENODEV)?;
+        if i.dev.as_ref().and_then(|d| d.kind()) != Some("veth") { return Err(EOPNOTSUPP); }
+        let index = i.index;
+        self.remove_iface(index);
+        Ok(())
+    }
+
+    fn link_msg(&self, i: &Iface, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+        let mut m = Msg::new(ty, flags, seq, pid);
+        m.put(&[AF_UNSPEC as u8, 0]);
+        m.put(&i.hatype().to_ne_bytes());
+        m.put(&(i.index as i32).to_ne_bytes());
+        m.put(&i.report_flags().to_ne_bytes());
+        m.put(&0xffff_ffffu32.to_ne_bytes());
+        m.attr_str(IFLA_IFNAME, &i.name);
+        m.attr_u32(IFLA_TXQLEN, i.txqlen);
+        let oper = if i.is_loopback() { IF_OPER_UNKNOWN } else if i.running() { IF_OPER_UP } else { IF_OPER_DOWN };
+        m.attr(IFLA_OPERSTATE, &[oper]);
+        m.attr(IFLA_LINKMODE, &[0]);
+        m.attr_u32(IFLA_MTU, i.mtu as u32);
+        m.attr_u32(IFLA_MIN_MTU, 68);
+        m.attr_u32(IFLA_MAX_MTU, if i.is_loopback() { 65536 } else { 1500 });
+        m.attr_u32(IFLA_GROUP, 0);
+        m.attr_u32(IFLA_PROMISCUITY, i.promisc_refs);
+        m.attr(IFLA_CARRIER, &[i.link as u8]);
+        m.attr_str(IFLA_QDISC, if i.is_loopback() { "noqueue" } else { "pfifo_fast" });
+        m.attr(IFLA_ADDRESS, &i.mac);
+        m.attr(IFLA_BROADCAST, if i.is_loopback() { &[0; 6] } else { &[0xff; 6] });
+        if let Some(kind) = i.dev.as_ref().and_then(|d| d.kind()) {
+            if let Some(peer) = i.dev.as_ref().and_then(|d| d.peer_index()) {
+                m.attr_u32(IFLA_LINK, peer);
+                if self.iface(peer).is_none() { m.attr_u32(IFLA_LINK_NETNSID, 0); } // somewhere else
+            }
+            let info = m.nest(IFLA_LINKINFO);
+            m.attr_str(IFLA_INFO_KIND, kind);
+            m.end(info);
+        }
+        let s = &i.stats;
+        let st = [s.rx_packets, s.tx_packets, s.rx_bytes, s.tx_bytes, s.rx_errors, s.tx_errors, s.rx_dropped, s.tx_dropped, s.rx_multicast];
+        let mut v32 = Vec::with_capacity(24 * 4);
+        let mut v64 = Vec::with_capacity(24 * 8);
+        for k in 0..24 {
+            let x = st.get(k).copied().unwrap_or(0);
+            v32.extend_from_slice(&(x as u32).to_ne_bytes());
+            v64.extend_from_slice(&x.to_ne_bytes());
+        }
+        m.attr(IFLA_STATS, &v32);
+        m.attr(IFLA_STATS64, &v64);
+        m.done()
+    }
+}
+
 pub fn cstr(v: &[u8]) -> alloc::string::String {
     let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
     alloc::string::String::from_utf8_lossy(&v[..end]).into_owned()
-}
-
-fn link_msg(i: &Iface, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
-    let mut m = Msg::new(ty, flags, seq, pid);
-    m.put(&[AF_UNSPEC as u8, 0]);
-    m.put(&i.hatype().to_ne_bytes());
-    m.put(&(i.index as i32).to_ne_bytes());
-    m.put(&i.report_flags().to_ne_bytes());
-    m.put(&0xffff_ffffu32.to_ne_bytes());
-    m.attr_str(IFLA_IFNAME, &i.name);
-    m.attr_u32(IFLA_TXQLEN, i.txqlen);
-    let oper = if i.is_loopback() { IF_OPER_UNKNOWN } else if i.running() { IF_OPER_UP } else { IF_OPER_DOWN };
-    m.attr(IFLA_OPERSTATE, &[oper]);
-    m.attr(IFLA_LINKMODE, &[0]);
-    m.attr_u32(IFLA_MTU, i.mtu as u32);
-    m.attr_u32(IFLA_MIN_MTU, 68);
-    m.attr_u32(IFLA_MAX_MTU, if i.is_loopback() { 65536 } else { 1500 });
-    m.attr_u32(IFLA_GROUP, 0);
-    m.attr_u32(IFLA_PROMISCUITY, i.promisc_refs);
-    m.attr(IFLA_CARRIER, &[i.link as u8]);
-    m.attr_str(IFLA_QDISC, if i.is_loopback() { "noqueue" } else { "pfifo_fast" });
-    m.attr(IFLA_ADDRESS, &i.mac);
-    m.attr(IFLA_BROADCAST, if i.is_loopback() { &[0; 6] } else { &[0xff; 6] });
-    let s = &i.stats;
-    let st = [s.rx_packets, s.tx_packets, s.rx_bytes, s.tx_bytes, s.rx_errors, s.tx_errors, s.rx_dropped, s.tx_dropped, s.rx_multicast];
-    let mut v32 = Vec::with_capacity(24 * 4);
-    let mut v64 = Vec::with_capacity(24 * 8);
-    for k in 0..24 {
-        let x = st.get(k).copied().unwrap_or(0);
-        v32.extend_from_slice(&(x as u32).to_ne_bytes());
-        v64.extend_from_slice(&x.to_ne_bytes());
-    }
-    m.attr(IFLA_STATS, &v32);
-    m.attr(IFLA_STATS64, &v64);
-    m.done()
 }
 
 fn addr4_msg(i: &Iface, a: &super::iface::V4Addr, flags: u16, seq: u32, pid: u32) -> Vec<u8> {

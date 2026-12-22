@@ -198,7 +198,7 @@ pub fn set_robust_list(head: u32, len: u32) -> SysResult {
 }
 
 pub fn get_robust_list(tid: u32, head: u32, len: u32) -> SysResult {
-    let tid = if tid == 0 { process::current_pid() } else { tid as u64 };
+    let tid = crate::pidns::arg_or_me(tid as u64).ok_or(ESRCH)?;
     let h = process::with_sched(|s| s.procs.get(&tid).filter(|p| p.is_user()).map(|p| p.robust_list)).ok_or(ESRCH)?;
     write_user(head as u64, h as u32)?;
     write_user(len as u64, 12u32)?;

@@ -131,8 +131,8 @@ pub fn sys_timer_create(clock: u64, event: u64, idp: u64) -> SysResult {
         let me = &s.procs[&process::current_pid()];
         let notify = match kind {
             SIGEV_NONE => Notify::Nobody,
-            SIGEV_THREAD_ID => match s.procs.get(&(tid as Pid)) {
-                Some(t) if t.tgid == me.tgid && !t.is_dead() => Notify::Thread(tid as Pid),
+            SIGEV_THREAD_ID => match crate::pidns::lookup(&me.pid_ns, tid as u64).and_then(|t| s.procs.get(&t)) {
+                Some(t) if t.tgid == me.tgid && !t.is_dead() => Notify::Thread(t.pid),
                 _ => return Err(EINVAL),
             },
             _ => Notify::Process,

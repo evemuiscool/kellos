@@ -260,10 +260,15 @@ pub fn post(p: &mut Process, sig: u8, thread: bool) -> bool {
     }
     let a = g.actions[sig as usize - 1];
     let blocked = p.sig.blocked & bit(sig) != 0;
-    if sig != SIGKILL && !blocked && (a.handler == SIG_IGN || (a.handler == SIG_DFL && default_ignores(sig))) { return false; }
+    if sig != SIGKILL && !blocked && (a.handler == SIG_IGN || (a.handler == SIG_DFL && (default_ignores(sig) || spared(p, sig)))) { return false; }
     if thread { p.sig.pending |= bit(sig); } else { g.pending |= bit(sig); }
     true
 }
+
+/// The init of a PID namespace only gets the signals it handles, or its namespace would
+/// be easy to end by accident; SIGKILL and SIGSTOP work from outside (see `sys_kill`).
+fn spares_init(sig: u8) -> bool { sig != SIGKILL && sig != SIGSTOP }
+fn spared(p: &Process, sig: u8) -> bool { spares_init(sig) && p.is_ns_init() }
 
 /// A signal taken from a pending set: what its siginfo says if a timer sent it, and the
 /// expiry to arm the alarm timer for (`arm_alarm`, with no locks held).
@@ -319,6 +324,7 @@ fn next_signal(take: bool, keep_fatal: bool) -> Next {
         let p = s.procs.get_mut(&cur).unwrap();
         if !p.is_user() { return Next::Nothing; }
         if p.sig.zap { return Next::Zap; }
+        let ns_init = p.is_ns_init();
         let grp = p.sig.group.clone();
         let mut g = grp.lock();
         if g.stopped && !p.sig.parked && (p.sig.pending | g.pending) & bit(SIGKILL) == 0 { return Next::Park; }
@@ -333,7 +339,8 @@ fn next_signal(take: bool, keep_fatal: bool) -> Next {
             let a = g.actions[sig as usize - 1];
             let handled = sig != SIGKILL && a.handler != SIG_DFL && a.handler != SIG_IGN;
             if handled && !take { return Next::Handler(sig, a, None); }
-            let fatal = sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig) && !is_stop(sig));
+            let spared = a.handler == SIG_DFL && ns_init && spares_init(sig);
+            let fatal = sig == SIGKILL || (a.handler == SIG_DFL && !default_ignores(sig) && !is_stop(sig) && !spared);
             if fatal && keep_fatal { return Next::Kill(sig); }
             let t = take_pending(&mut p.sig, &mut g, sig, own);
             rearm = rearm.into_iter().chain(t.rearm).min();
@@ -341,7 +348,7 @@ fn next_signal(take: bool, keep_fatal: bool) -> Next {
                 if a.flags & SA_RESETHAND != 0 { g.actions[sig as usize - 1] = SigAction::default(); }
                 return Next::Handler(sig, a, t.timer);
             }
-            if is_stop(sig) && a.handler == SIG_DFL { return Next::Stop(sig); }
+            if is_stop(sig) && a.handler == SIG_DFL && !spared { return Next::Stop(sig); }
             if fatal { return Next::Kill(sig); }
         }
     });

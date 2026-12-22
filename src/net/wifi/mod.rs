@@ -151,6 +151,8 @@ struct WlanDev { dev: Arc<Dev>, mac: [u8; 6], link: bool }
 
 impl NetDevice for WlanDev {
     fn name(&self) -> String { self.dev.driver.clone() }
+    // Its thread and nl80211 look for it in the initial network namespace.
+    fn movable(&self) -> bool { false }
     fn mac(&self) -> [u8; 6] { self.mac }
     fn link_up(&self) -> bool { self.link }
     fn irq_desc(&self) -> String { String::from("WiFi") }
@@ -244,7 +246,7 @@ fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<
     let dev = net::with(|net| {
         // The lowest free wlanN, as Linux names them.
         let name = (0..1000).map(|k| format!("wlan{k}")).find(|n| net.iface_by_name(n).is_none()).ok_or(ENFILE)?;
-        let index = net.next_index();
+        let index = net::iface::next_index();
         let dev = {
             let mut devs = DEVS.lock();
             let slot = devs.iter().position(|d| d.is_none()).unwrap_or(devs.len());

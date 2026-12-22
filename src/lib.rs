@@ -18,6 +18,7 @@ pub mod boot;
 pub mod bpf;
 pub mod compat;
 pub mod cred;
+pub mod pidns;
 pub mod userns;
 pub mod dma;
 pub mod drivers;

@@ -10,6 +10,8 @@
 //! to the open file / program / directory (even if deleted or unreachable by name);
 //! readlink shows its path.
 //!
+//! /proc/<pid>/fdinfo/N has a descriptor's offset, flags, mount and inode.
+//!
 //! /proc/sys holds a few sysctls programs read (kernel/pid_max, overflowuid, ...) and
 //! vm/drop_caches, which drops clean page cache (1), unused dentries and the inodes they
 //! held (2), or both (3), like Linux's.
@@ -75,7 +77,7 @@ fn drop_caches(buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "gid_map", "maps", "mountinfo", "mounts", "ns", "root", "setgroups", "smaps",
+const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "fdinfo", "gid_map", "maps", "mountinfo", "mounts", "net", "ns", "root", "setgroups", "smaps",
     "stat", "statm", "status", "task", "uid_map"];
 
 #[derive(Clone, Copy)]
@@ -87,15 +89,21 @@ enum Node {
     PidFile(Pid, usize),
     FdDir(Pid),
     Fd(Pid, usize),
+    /// /proc/<pid>/fdinfo and its files: offset and flags of each descriptor.
+    FdInfoDir(Pid),
+    FdInfo(Pid, usize),
     TaskDir(Pid),
     /// /proc/<pid>/task/<tid>: like a pid directory, without "task".
     TidDir(Pid),
     /// /proc/<pid>/ns and its links (index into `NAMESPACES`).
     NsDir(Pid),
     Ns(Pid, usize),
-    /// /proc/net and its files (index into `net::procnet::FILES`).
-    NetDir,
-    NetFile(usize),
+    /// /proc/net: a link to self/net.
+    NetLink,
+    /// /proc/<pid>/net and its files (index into `net::procnet::FILES`): of the
+    /// process's network namespace.
+    NetDir(Pid),
+    NetFile(Pid, usize),
     /// /proc/asound and its files (index into `ASOUND`).
     AsoundDir,
     AsoundFile(usize),
@@ -116,30 +124,40 @@ const ASOUND: &[(&str, Gen)] = &[
 /// /proc/sysvipc.
 const SYSVIPC: &[(&str, Gen)] = &[("sem", crate::ipc::sem::proc_sem), ("shm", crate::ipc::shm::proc_shm)];
 
-/// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). The numbers are
-/// Linux's for the initial namespaces; only "mnt" and "user" have others (`ns_ref`).
-const NAMESPACES: &[(&str, &str, u64)] = &[
-    ("cgroup", "cgroup", 0xEFFF_FFFB), ("ipc", "ipc", 0xEFFF_FFFF), ("mnt", "mnt", mount::INIT_MNT_INO),
-    ("net", "net", 0xF000_0098), ("pid", "pid", 0xEFFF_FFFC), ("pid_for_children", "pid", 0xEFFF_FFFC),
-    ("time", "time", 0xEFFF_FFFA), ("time_for_children", "time", 0xEFFF_FFFA), ("user", "user", crate::userns::INIT_USER_INO),
-    ("uts", "uts", 0xEFFF_FFFE),
+/// /proc/<pid>/ns entries: (name, type shown by readlink). Their inode numbers are
+/// Linux's for the initial namespaces (`ns_ref` has the others). Only types that can be
+/// made: programs (Chromium, Firefox) take a name here to mean that clone can.
+const NAMESPACES: &[(&str, &str)] = &[
+    ("mnt", "mnt"), ("net", "net"), ("pid", "pid"), ("pid_for_children", "pid"), ("user", "user"),
 ];
 
 /// The namespace a /proc/<pid>/ns file stands for.
 #[derive(Clone)]
-pub enum NsRef { User(crate::userns::Ns), Mnt(Option<Arc<mount::MntNs>>), Other }
+pub enum NsRef { User(crate::userns::Ns), Mnt(Option<Arc<mount::MntNs>>), Pid(crate::pidns::Ns), Net(crate::net::ns::Ns), Other }
 
 /// Entry `i` of `NAMESPACES` for process `pid`: the namespace and its inode number.
 fn ns_ref(pid: Pid, i: usize) -> Result<(NsRef, u64)> {
     Ok(match NAMESPACES[i].0 {
         "user" => { let n = process::user_ns(pid).ok_or(ENOENT)?; let ino = crate::userns::ino(&n); (NsRef::User(n), ino) }
         "mnt" => { let n = process::mnt_ns(pid).ok_or(ENOENT)?; let ino = mount::ino_of(&n); (NsRef::Mnt(n), ino) }
-        _ => (NsRef::Other, NAMESPACES[i].2),
+        "net" => { let n = process::net_ns(pid).ok_or(ENOENT)?; let ino = crate::net::ns::ino(&n); (NsRef::Net(n), ino) }
+        name => {
+            let (own, children) = process::pid_ns(pid).ok_or(ENOENT)?;
+            let n = if name == "pid" { own } else { children };
+            let ino = crate::pidns::ino(&n);
+            (NsRef::Pid(n), ino)
+        }
     })
 }
 
 /// The namespace an open file stands for, if it is one from /proc/<pid>/ns.
 pub fn ns_of_file(f: &File) -> Option<NsRef> { f.inode.ops.as_any().downcast_ref::<nsfs::Ops>().map(|o| o.0.clone()) }
+
+/// Is this a namespace file that can be mounted? Not a mount namespace's: one mounted in
+/// itself, or two in each other, would never go away.
+pub fn is_bindable_ns(i: &InodeRef) -> bool {
+    i.ops.as_any().downcast_ref::<nsfs::Ops>().is_some_and(|o| !matches!(o.0, NsRef::Mnt(_) | NsRef::Other))
+}
 
 /// The namespace files /proc/<pid>/ns/* lead to (Linux's nsfs): what stat() sees.
 mod nsfs {
@@ -194,9 +212,12 @@ fn ino_of(n: Node) -> u64 {
         Node::TaskDir(p) => p << 16 | 0x101,
         Node::TidDir(p) => p << 16 | 0x102,
         Node::NsDir(p) => p << 16 | 0x103,
+        Node::FdInfoDir(p) => p << 16 | 0x104,
+        Node::FdInfo(p, fd) => p << 16 | (0x1000 + fd as u64),
         Node::Ns(p, i) => p << 16 | (0x8000 + i as u64),
-        Node::NetDir => 8,
-        Node::NetFile(i) => 0x800 + i as u64,
+        Node::NetLink => 8,
+        Node::NetDir(p) => p << 16 | 0x105,
+        Node::NetFile(p, i) => p << 16 | (0x180 + i as u64),
         Node::AsoundDir => 9,
         Node::AsoundFile(i) => 0x900 + i as u64,
         Node::SysvipcDir => 10,
@@ -208,22 +229,24 @@ fn ino_of(n: Node) -> u64 {
 
 fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
     let mode = match n {
-        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir | Node::AsoundDir | Node::SysvipcDir
+        Node::Root | Node::PidDir(_) | Node::FdDir(_) | Node::TaskDir(_) | Node::TidDir(_) | Node::NetDir(_) | Node::AsoundDir | Node::SysvipcDir
         | Node::SysDir(_) => S_IFDIR | 0o555,
         Node::SysFile(i) => if SYS_FILES[i].3.is_some() { S_IFREG | 0o644 } else { S_IFREG | 0o444 },
         Node::NsDir(_) => S_IFDIR | 0o511,
-        Node::SelfLink | Node::Fd(..) | Node::Ns(..) => S_IFLNK | 0o777,
+        Node::FdInfoDir(_) => S_IFDIR | 0o500,
+        Node::FdInfo(..) => S_IFREG | 0o400,
+        Node::SelfLink | Node::NetLink | Node::Fd(..) | Node::Ns(..) => S_IFLNK | 0o777,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
         Node::PidFile(_, i) if matches!(PID_FILES[i], "comm" | "uid_map" | "gid_map" | "setgroups") => S_IFREG | 0o644,
-        Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) | Node::AsoundFile(_) | Node::SysvipcFile(_) => S_IFREG | 0o444,
+        Node::Static(_) | Node::PidFile(..) | Node::NetFile(..) | Node::AsoundFile(_) | Node::SysvipcFile(_) => S_IFREG | 0o444,
     };
     // A process's files belong to its effective uid and gid (like Linux for a dumpable
     // process), so it can read its own /proc/<pid>/fd.
     let (t, uid, gid) = match n {
         Node::PidDir(p) | Node::PidFile(p, _) | Node::FdDir(p) | Node::Fd(p, _) | Node::TaskDir(p) | Node::TidDir(p)
-        | Node::NsDir(p) | Node::Ns(p, _) => process::proc_info(p)
+        | Node::NsDir(p) | Node::Ns(p, _) | Node::FdInfoDir(p) | Node::FdInfo(p, _) => process::proc_info(p)
             .map(|i| (Timespec::from_secs(crate::time::boot_unix() as i64 + (i.start_tick / 100) as i64), i.ids[1], i.ids[5]))
             .unwrap_or_else(|| (Timespec::now(), 0, 0)),
         _ => (Timespec::from_secs(crate::time::boot_unix() as i64), 0, 0),
@@ -271,7 +294,7 @@ impl FileOps for SysFile {
 struct CommFile(Pid);
 
 impl FileOps for CommFile {
-    fn open(&self, f: &File) -> Result<()> { GenFile(Box::new({ let p = self.0; move || pid_file(p, "comm") })).open(f) }
+    fn open(&self, f: &File) -> Result<()> { GenFile(Box::new({ let p = self.0; move || pid_file(p, "comm", &None) })).open(f) }
     fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { super::file::SnapshotFile(|| Vec::new()).read(f, buf, pos) }
     fn write(&self, _f: &File, buf: &[u8], _pos: &mut u64) -> Result<usize> {
         let n = buf.iter().position(|&b| b == 0 || b == b'\n').unwrap_or(buf.len()).min(15);
@@ -334,36 +357,39 @@ impl InodeOps for ProcOps {
         let n = match self.0 {
             Node::Root => {
                 if name == "self" { Some(Node::SelfLink) }
-                else if name == "net" { Some(Node::NetDir) }
+                else if name == "net" { Some(Node::NetLink) }
                 else if name == "asound" { Some(Node::AsoundDir) }
                 else if name == "sysvipc" { Some(Node::SysvipcDir) }
                 else if name == "sys" { Some(Node::SysDir(0)) }
                 else if let Some(i) = STATIC.iter().position(|(n, _)| *n == name) { Some(Node::Static(i)) }
-                else { name.parse::<Pid>().ok().filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
+                else { name.parse::<Pid>().ok().and_then(|n| crate::pidns::lookup(&pid_ns_of(sb), n)).filter(|&p| p != 0 && alive(p)).map(Node::PidDir) }
             }
             Node::PidDir(p) | Node::TidDir(p) => {
                 if !alive(p) { return Err(ENOENT); }
                 let tid_dir = matches!(self.0, Node::TidDir(_));
                 PID_FILES.iter().position(|f| *f == name && !(tid_dir && *f == "task")).map(|i| match PID_FILES[i] {
                     "fd" => Node::FdDir(p),
+                    "fdinfo" => Node::FdInfoDir(p),
+                    "net" => Node::NetDir(p),
                     "ns" => Node::NsDir(p),
                     "task" => Node::TaskDir(p),
                     _ => Node::PidFile(p, i),
                 })
             }
-            Node::TaskDir(p) => name.parse::<Pid>().ok()
+            Node::TaskDir(p) => name.parse::<Pid>().ok().and_then(|n| crate::pidns::lookup(&pid_ns_of(sb), n))
                 .filter(|&t| process::proc_info(t).is_some_and(|i| i.tgid == p && i.state != 'Z'))
                 .map(Node::TidDir),
             Node::NsDir(p) => {
                 if !alive(p) { return Err(ENOENT); }
                 NAMESPACES.iter().position(|n| n.0 == name).map(|i| Node::Ns(p, i))
             }
-            Node::NetDir => crate::net::procnet::FILES.iter().position(|f| *f == name).map(Node::NetFile),
+            Node::NetDir(p) => crate::net::procnet::FILES.iter().position(|f| *f == name).map(|i| Node::NetFile(p, i)),
             Node::AsoundDir => ASOUND.iter().position(|f| f.0 == name).map(Node::AsoundFile),
             Node::SysvipcDir => SYSVIPC.iter().position(|f| f.0 == name).map(Node::SysvipcFile),
             Node::SysDir(d) => SYS_DIRS.iter().enumerate().position(|(i, &(p, n))| i != 0 && p == d && n == name).map(Node::SysDir)
                 .or_else(|| SYS_FILES.iter().position(|&(p, n, ..)| p == d && n == name).map(Node::SysFile)),
-            Node::FdDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some()).map(|fd| Node::Fd(p, fd)),
+            Node::FdDir(p) | Node::FdInfoDir(p) => name.parse::<usize>().ok().filter(|&fd| process::fd_file(p, fd).is_some())
+                .map(|fd| if let Node::FdDir(_) = self.0 { Node::Fd(p, fd) } else { Node::FdInfo(p, fd) }),
             _ => return Err(ENOTDIR),
         };
         Ok(n.map(|n| make(sb, n)))
@@ -377,27 +403,29 @@ impl InodeOps for ProcOps {
         match self.0 {
             Node::Root => {
                 entries.push((2, String::from("self"), ino_of(Node::SelfLink), 10));
-                entries.push((900, String::from("net"), ino_of(Node::NetDir), 4));
+                entries.push((900, String::from("net"), ino_of(Node::NetLink), 10));
                 entries.push((901, String::from("asound"), ino_of(Node::AsoundDir), 4));
                 entries.push((903, String::from("sysvipc"), ino_of(Node::SysvipcDir), 4));
                 entries.push((902, String::from("sys"), ino_of(Node::SysDir(0)), 4));
                 for (i, (n, _)) in STATIC.iter().enumerate() { entries.push((3 + i as u64, String::from(*n), ino_of(Node::Static(i)), 8)); }
+                let ns = pid_ns_of(&dir.sb);
                 for p in process::procs_info() {
-                    if p.pid != 0 && p.pid == p.tgid && (p.state != 'Z' || p.threads > 0) {
-                        entries.push((1000 + p.pid, format!("{}", p.pid), ino_of(Node::PidDir(p.pid)), 4));
+                    let nr = crate::pidns::shown_in(&ns, p.pid);
+                    if nr != 0 && p.pid == p.tgid && (p.state != 'Z' || p.threads > 0) {
+                        entries.push((1000 + nr, format!("{}", nr), ino_of(Node::PidDir(p.pid)), 4));
                     }
                 }
             }
             Node::PidDir(p) | Node::TidDir(p) => {
                 for (i, n) in PID_FILES.iter().enumerate() {
                     if *n == "task" && matches!(self.0, Node::TidDir(_)) { continue; }
-                    let t = match *n { "fd" | "task" | "ns" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
-                    let node = match *n { "fd" => Node::FdDir(p), "task" => Node::TaskDir(p), "ns" => Node::NsDir(p), _ => Node::PidFile(p, i) };
+                    let t = match *n { "fd" | "fdinfo" | "task" | "net" | "ns" => 4, "cwd" | "exe" | "root" => 10, _ => 8 };
+                    let node = match *n { "fd" => Node::FdDir(p), "fdinfo" => Node::FdInfoDir(p), "task" => Node::TaskDir(p), "net" => Node::NetDir(p), "ns" => Node::NsDir(p), _ => Node::PidFile(p, i) };
                     entries.push((2 + i as u64, String::from(*n), ino_of(node), t));
                 }
             }
-            Node::NetDir => {
-                for (i, n) in crate::net::procnet::FILES.iter().enumerate() { entries.push((2 + i as u64, String::from(*n), ino_of(Node::NetFile(i)), 8)); }
+            Node::NetDir(p) => {
+                for (i, n) in crate::net::procnet::FILES.iter().enumerate() { entries.push((2 + i as u64, String::from(*n), ino_of(Node::NetFile(p, i)), 8)); }
             }
             Node::SysDir(d) => {
                 for (i, &(p, n)) in SYS_DIRS.iter().enumerate() {
@@ -419,9 +447,14 @@ impl InodeOps for ProcOps {
             Node::FdDir(p) => {
                 for fd in process::fd_list(p) { entries.push((1000 + fd as u64, format!("{}", fd), ino_of(Node::Fd(p, fd)), 10)); }
             }
+            Node::FdInfoDir(p) => {
+                for fd in process::fd_list(p) { entries.push((1000 + fd as u64, format!("{}", fd), ino_of(Node::FdInfo(p, fd)), 8)); }
+            }
             Node::TaskDir(p) => {
+                let ns = pid_ns_of(&dir.sb);
                 for t in process::procs_info() {
-                    if t.tgid == p && t.state != 'Z' { entries.push((1000 + t.pid, format!("{}", t.pid), ino_of(Node::TidDir(t.pid)), 4)); }
+                    let nr = crate::pidns::shown_in(&ns, t.pid);
+                    if t.tgid == p && t.state != 'Z' { entries.push((1000 + nr, format!("{}", nr), ino_of(Node::TidDir(t.pid)), 4)); }
                 }
             }
             _ => return Err(ENOTDIR),
@@ -433,9 +466,14 @@ impl InodeOps for ProcOps {
         Ok(())
     }
 
-    fn get_link(&self, _inode: &InodeRef) -> Result<Link> {
+    fn get_link(&self, inode: &InodeRef) -> Result<Link> {
         match self.0 {
-            Node::SelfLink => Ok(Link::Path(format!("{}", process::with_current(|p| p.tgid)))),
+            // Nobody from outside this proc's namespace has a name in it.
+            Node::SelfLink => match crate::pidns::shown_in(&pid_ns_of(&inode.sb), process::with_current(|p| p.tgid)) {
+                0 => Err(ENOENT),
+                nr => Ok(Link::Path(format!("{}", nr))),
+            },
+            Node::NetLink => Ok(Link::Path(String::from("self/net"))),
             Node::Fd(p, fd) => Ok(Link::Jump(process::fd_file(p, fd).ok_or(ENOENT)?.path.clone())),
             Node::Ns(p, i) => { let (ns, ino) = ns_ref(p, i)?; Ok(Link::Jump(nsfs::path(ns, ino, NAMESPACES[i].1))) }
             Node::PidFile(p, i) => match PID_FILES[i] {
@@ -456,13 +494,17 @@ impl InodeOps for ProcOps {
         }
     }
 
-    fn file_ops(&self, _inode: &InodeRef) -> Arc<dyn FileOps> {
+    fn file_ops(&self, inode: &InodeRef) -> Arc<dyn FileOps> {
         match self.0 {
             Node::Static(i) => { let g = STATIC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::SysvipcFile(i) => { let g = SYSVIPC[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::AsoundFile(i) => { let g = ASOUND[i].1; Arc::new(GenFile(Box::new(move || Ok(g())))) }
             Node::SysFile(i) => Arc::new(SysFile(i)),
-            Node::NetFile(i) => Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(crate::net::procnet::FILES[i]))))),
+            Node::FdInfo(p, fd) => Arc::new(GenFile(Box::new(move || fd_info(p, fd)))),
+            Node::NetFile(p, i) => {
+                let ns = process::net_ns(p); // as it is now, wherever the process goes
+                Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(ns.as_ref().ok_or(EINVAL)?, crate::net::procnet::FILES[i])))))
+            }
             Node::PidFile(p, i) if PID_FILES[i] == "comm" => Arc::new(CommFile(p)),
             Node::PidFile(p, i) if matches!(PID_FILES[i], "uid_map" | "gid_map" | "setgroups") => {
                 let opener = process::with_current(|c| (c.cred.clone(), c.caps[0]));
@@ -470,7 +512,8 @@ impl InodeOps for ProcOps {
             }
             Node::PidFile(p, i) => {
                 let name = PID_FILES[i];
-                Arc::new(GenFile(Box::new(move || pid_file(p, name))))
+                let ns = pid_ns_of(&inode.sb);
+                Arc::new(GenFile(Box::new(move || pid_file(p, name, &ns))))
             }
             _ => Arc::new(DirFile),
         }
@@ -487,8 +530,17 @@ fn shown_ids(ids: &[u32; 8]) -> [u32; 8] {
     core::array::from_fn(|i| crate::userns::shown(&ns, if i < 4 { Which::User } else { Which::Group }, ids[i]))
 }
 
-fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
+fn fd_info(pid: Pid, fd: usize) -> Result<Vec<u8>> {
+    let (f, cloexec) = process::fd_entry(pid, fd).ok_or(ENOENT)?;
+    let flags = f.flags() | if cloexec { super::O_CLOEXEC } else { 0 };
+    let pos = *f.pos.lock();
+    Ok(format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n", pos, flags, f.path.mnt.id, f.inode.ino).into_bytes())
+}
+
+/// `ns`: the PID namespace whose numbers it shows.
+fn pid_file(pid: Pid, name: &str, ns: &crate::pidns::Ns) -> Result<Vec<u8>> {
     let p = process::proc_info(pid).ok_or(ENOENT)?;
+    let nr = |pid| crate::pidns::shown_in(ns, pid);
     Ok(match name {
         "cmdline" => p.cmdline,
         "comm" => format!("{}\n", p.name).into_bytes(),
@@ -503,21 +555,23 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
         // Linux reports times in USER_HZ (100) units; our tick is ~100 Hz too.
         "stat" => format!(
             "{} ({}) {} {} {} {} 0 {} {} 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0\n",
-            p.pid, p.name, p.state, p.ppid, p.pgid, p.pgid, crate::tty::foreground(),
+            nr(p.pid), p.name, p.state, nr(p.ppid), nr(p.pgid), nr(p.pgid), nr(crate::tty::foreground()),
             if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
             p.cpu_ticks, p.threads.max(1), p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
         ).into_bytes(),
         "status" => { let ids = shown_ids(&p.ids); format!(
             "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nKthread:\t{}\nAbi:\t{}\n",
             p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
-            p.tgid, p.pid, p.ppid, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
+            nr(p.tgid), nr(p.pid), nr(p.ppid), ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
             p.vm_kb, p.mem_kb, p.threads.max(1), p.no_new_privs as u8, p.seccomp.0, p.seccomp.1, p.kernel_thread as u8, p.abi.name(),
         ).into_bytes() }
         _ => return Err(ENOENT),
     })
 }
 
-struct ProcSb;
+/// The PID namespace of whoever mounted it: whose processes it shows, by its numbers.
+struct ProcSb(crate::pidns::Ns);
+fn pid_ns_of(sb: &SuperBlock) -> crate::pidns::Ns { sb.fs.as_any().downcast_ref::<ProcSb>().and_then(|p| p.0.clone()) }
 impl FileSystem for ProcSb {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs> { Ok(StatFs { fs_type: PROC_MAGIC, bsize: 4096, namelen: 255, ..Default::default() }) }
     fn as_any(&self) -> &dyn core::any::Any { self }
@@ -527,7 +581,7 @@ pub struct ProcType;
 impl FileSystemType for ProcType {
     fn name(&self) -> &'static str { "proc" }
     fn mount(&self, _source: &str, flags: u64, _data: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
-        let sb = SuperBlock::new(mount::anon_dev(), "proc", PROC_MAGIC, 4096, flags, "proc", Box::new(ProcSb));
+        let sb = SuperBlock::new(mount::anon_dev(), "proc", PROC_MAGIC, 4096, flags, "proc", Box::new(ProcSb(crate::pidns::current())));
         let root = make(&sb, Node::Root);
         Ok((sb, root))
     }
@@ -641,7 +695,10 @@ fn partitions() -> Vec<u8> {
 
 fn ps() -> Vec<u8> {
     let mut s = String::from("  PID  PPID  PGID S NAME\n");
+    let ns = crate::pidns::current();
     for (pid, ppid, pgid, state, name) in process::ps() {
+        let [pid, ppid, pgid] = [pid, ppid, pgid].map(|p| crate::pidns::shown_in(&ns, p));
+        if pid == 0 && ns.is_some() { continue; }
         s += &format!("{:>5} {:>5} {:>5} {} {}\n", pid, ppid, pgid, state, name);
     }
     s.into_bytes()

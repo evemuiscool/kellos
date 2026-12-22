@@ -92,8 +92,8 @@ fn dhcp_lease_renews() {
 fn netconsole_sends_log_lines_as_udp() {
     // Collector: a UDP socket on our own address (loopback), port 6666.
     use net::socket::{self as so, SockAddr};
-    let id = so::socket(net::addr::AF_INET, net::SOCK_DGRAM, 0).unwrap();
-    so::bind(id, SockAddr::Inet { addr: net::addr::ANY4, port: 6666, scope: 0, v6: false }).unwrap();
+    let id = so::socket(&None, net::addr::AF_INET, net::SOCK_DGRAM, 0).unwrap();
+    so::bind(&id, SockAddr::Inet { addr: net::addr::ANY4, port: 6666, scope: 0, v6: false }).unwrap();
     net::set_netconsole(Some((net::our_ip(), 6666)));
     serial_println!("netconsole marker 4711");
     let end = kellos::time::tsc_deadline_ms(5000);
@@ -103,7 +103,7 @@ fn netconsole_sends_log_lines_as_udp() {
         net::poll();
         loop {
             let mut buf = [0u8; 1500];
-            match so::recv(id, &mut buf, 0) {
+            match so::recv(&id, &mut buf, 0) {
                 Ok(Some(r)) => {
                     let want = SockAddr::Inet { addr: net::addr::mapped(net::our_ip()), port: net::NETCONSOLE_SRC_PORT, scope: 0, v6: false };
                     assert!(r.from == want, "datagram from the wrong address");
@@ -117,7 +117,7 @@ fn netconsole_sends_log_lines_as_udp() {
         x86_64::instructions::hlt();
     }
     net::set_netconsole(None);
-    so::close(id);
+    so::close(&id);
     assert_eq!(seen.len(), 1, "marker line never arrived");
     assert!(seen[0].starts_with('[') && seen[0].ends_with("netconsole marker 4711\n"), "{:?}", seen[0]);
     assert!(boot_lines >= 1, "the boot log (DHCP line) is sent too");

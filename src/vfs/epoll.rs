@@ -271,7 +271,7 @@ impl Ep {
             ev: SpinLockNoIrq::new((ev | EPOLLERR | EPOLLHUP, data)),
             queued: AtomicBool::new(false),
             removed: AtomicBool::new(false),
-            socket: tf.fops.socket_id().is_some(),
+            socket: tf.fops.socket().is_some(),
             token: crate::sync::waitqueue::next_token(),
             queues: tf.fops.poll_queues(tf),
             core: self.core.clone(),
@@ -379,7 +379,7 @@ pub fn sys_epoll_pwait(epfd: u64, events: u64, maxevents: u64, deadline: Option<
     let mut out = Vec::new();
     let mut dead = false;
     let r = process::wait_interruptible(&[&ep.core.wq], deadline, EINTR, || {
-        if net { crate::net::poll(); }
+        if net { crate::net::ns::poll(&crate::net::ns::current()); }
         out = ep.scan(max as usize, &mut dead);
         !out.is_empty()
     });

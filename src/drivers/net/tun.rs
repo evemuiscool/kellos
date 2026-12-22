@@ -6,7 +6,7 @@
 //! syzkaller injects packets this way (its `syz_tun`). IFF_TUN (IP packets without an
 //! Ethernet header), IFF_VNET_HDR and multiqueue are refused (EINVAL); IFF_NAPI is taken
 //! and changes nothing.
-use crate::net::{self, iface::Iface, NetDevice};
+use crate::net::{self, iface::Iface, ns::Ns, NetDevice};
 use crate::sync::{wait_on, SpinLockNoIrq, WaitError, WaitOpts, WaitQueue};
 use crate::syscall::errno::*;
 use crate::syscall::{read_user, write_user};
@@ -72,6 +72,7 @@ struct TapDev {
 
 impl NetDevice for TapDev {
     fn name(&self) -> String { String::from("tun") }
+    fn kind(&self) -> Option<&'static str> { Some("tun") }
     fn mac(&self) -> [u8; 6] { self.mac }
     fn link_up(&self) -> bool { true }
     fn irq_desc(&self) -> String { String::from("no IRQ (TAP)") }
@@ -98,6 +99,8 @@ struct Attached {
 
 /// One open /dev/net/tun: nothing until TUNSETIFF.
 struct TunFile {
+    /// Where the interface is made: the network namespace the file was opened in.
+    ns: Ns,
     dev: SpinLockNoIrq<Option<Attached>>,
 }
 
@@ -111,16 +114,10 @@ pub fn init() {
 
 fn open(minor: u32) -> Result<Arc<dyn FileOps>> {
     match minor {
-        TUN_MINOR => Ok(Arc::new(TunFile { dev: SpinLockNoIrq::new(None) })),
+        TUN_MINOR => Ok(Arc::new(TunFile { ns: net::ns::current(), dev: SpinLockNoIrq::new(None) })),
         crate::net::wifi::rfkill::MINOR => crate::net::wifi::rfkill::open(),
         _ => Err(ENODEV),
     }
-}
-
-/// Linux's dev_valid_name.
-fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 15 && s != "." && s != ".."
-        && !s.bytes().any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
 }
 
 /// Make the interface: `want` is a name, a template with one "%d", or empty ("tap%d").
@@ -135,11 +132,9 @@ fn create(n: &mut net::Net, want: &str, shared: &Arc<Shared>) -> core::result::R
             .find(|c| n.iface_by_name(c).is_none()).ok_or(ENFILE)?,
         _ => return Err(EINVAL),
     };
-    if !valid_name(&name) { return Err(EINVAL); }
-    let index = n.next_index();
-    // A random locally administered unicast address, as Linux gives a TAP.
-    let r = crate::random::u64().to_le_bytes();
-    let mac = [(r[0] & 0xfe) | 0x02, r[1], r[2], r[3], r[4], r[5]];
+    if !net::iface::valid_name(&name) { return Err(EINVAL); }
+    let index = net::iface::next_index();
+    let mac = net::iface::random_mac(); // as Linux gives a TAP
     let dev = TapDev { shared: shared.clone(), mac };
     // Down until someone brings it up, and configured by hand (no DHCP client).
     n.ifaces.push(Iface::new(index, name.clone(), Some(Box::new(dev))));
@@ -159,6 +154,7 @@ impl TunFile {
         if flags & !FEATURES != 0 || flags & (IFF_TUN | IFF_TAP) != IFF_TAP { return Err(EINVAL); }
         let end = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
         let want = core::str::from_utf8(&ifr[..end]).map_err(|_| EINVAL)?;
+        if !net::ns::capable(&self.ns, crate::cred::CAP_NET_ADMIN) { return Err(EPERM); }
         let name = {
             let mut dev = self.dev.lock();
             if dev.is_some() { return Err(EINVAL); }
@@ -166,7 +162,7 @@ impl TunFile {
                 wire: SpinLockNoIrq::new(Wire { rx: VecDeque::new(), tx: VecDeque::new() }),
                 wq: WaitQueue::new_arc(),
             });
-            let (index, name) = net::with(|n| create(n, want, &shared))?;
+            let (index, name) = net::ns::with(&self.ns, |n| create(n, want, &shared))?;
             *dev = Some(Attached { index, name: name.clone(), flags, shared });
             name
         };
@@ -180,7 +176,7 @@ impl TunFile {
     fn get_iff(&self, arg: u64) -> Result<u64> {
         let (index, flags) = self.dev.lock().as_ref().map(|a| (a.index, a.flags)).ok_or(EBADFD)?;
         // Its name now (it may have been renamed).
-        let name = net::with(|n| Ok(n.iface(index).map(|i| i.name.clone()))).ok().flatten().unwrap_or_default();
+        let name = net::ns::each(|n| n.iface(index).map(|i| i.name.clone())).unwrap_or_default();
         let mut ifr: IfReq = [0; 40];
         ifr[..name.len()].copy_from_slice(name.as_bytes());
         ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
@@ -255,7 +251,7 @@ impl FileOps for TunFile {
 
     fn release(&self, _f: &File) {
         let Some(a) = self.dev.lock().take() else { return };
-        let _ = net::with(|n| { n.remove_iface(a.index); Ok(()) });
+        net::ns::each(|n| -> Option<()> { n.remove_iface(a.index); None }); // wherever it was moved to
         crate::serial_println!("[net] {}: TAP device closed", a.name);
         a.shared.wq.wake_all();
     }

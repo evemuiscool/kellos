@@ -4,7 +4,8 @@
 use super::addr::*;
 use super::iface::{Dad, LO};
 use super::socket::Kind;
-use super::{with, Net, NET};
+use super::ns::{self, Ns};
+use super::{with, Net};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,16 +13,14 @@ use core::fmt::Write;
 
 pub const FILES: &[&str] = &["arp", "dev", "if_inet6", "ipv6_route", "netstat", "packet", "raw", "raw6", "route", "snmp", "sockstat", "stack", "tcp", "tcp6", "udp", "udp6", "unix"];
 
-pub fn generate(name: &str) -> Vec<u8> {
-    if name == "unix" { return super::unix::proc_net_unix(); }
-    let g = NET.lock();
-    let Some(n) = g.as_ref() else {
-        return match name {
-            "stack" => String::from("no network interface\n"),
-            _ => String::new(),
-        }.into_bytes();
-    };
-    let s = match name {
+/// File `name` for network namespace `ns`.
+pub fn generate(ns: &Ns, name: &str) -> Vec<u8> {
+    if name == "unix" { return super::unix::proc_net_unix(ns::ino(ns)); }
+    ns::with(ns, |n| Ok(file(n, name))).unwrap_or_else(|_| String::from(if name == "stack" { "no network interface\n" } else { "" })).into_bytes()
+}
+
+fn file(n: &Net, name: &str) -> String {
+    match name {
         "dev" => dev(n),
         "route" => route(n),
         "ipv6_route" => ipv6_route(n),
@@ -39,8 +38,7 @@ pub fn generate(name: &str) -> Vec<u8> {
         "sockstat" => sockstat(n),
         "stack" => describe(n),
         _ => String::new(),
-    };
-    s.into_bytes()
+    }
 }
 
 /// IPv4 address as /proc/net/route and /proc/net/tcp show it: the in_addr as a

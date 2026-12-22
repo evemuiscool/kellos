@@ -401,17 +401,18 @@ impl Pty {
                 if changed { self.deliver(&[signal::SIGWINCH]); }
                 Ok(0)
             }
-            TIOCGPGRP => { let fg = self.st.lock().fg; write_user(arg, fg as u32)?; Ok(0) }
+            TIOCGPGRP => { let fg = self.st.lock().fg; write_user(arg, crate::pidns::shown(fg) as u32)?; Ok(0) }
             TIOCSPGRP => {
                 let pg: i32 = read_user(arg)?;
                 if pg <= 0 { return Err(EINVAL); }
-                self.st.lock().fg = pg as Pid;
+                let pg = crate::pidns::arg(pg as u64).ok_or(ESRCH)?;
+                self.st.lock().fg = pg;
                 Ok(0)
             }
             TIOCGSID => {
                 let s = self.st.lock().session;
                 if s == 0 { return Err(ENOTTY); }
-                write_user(arg, s as u32)?;
+                write_user(arg, crate::pidns::shown(s) as u32)?;
                 Ok(0)
             }
             TIOCSCTTY => self.make_controlling(),

@@ -68,7 +68,7 @@ pub trait FileOps: Send + Sync + 'static {
     /// Has an offset (lseek works, reads and writes move it).
     fn seekable(&self) -> bool { true }
     /// A socket: its id in the network stack.
-    fn socket_id(&self) -> Option<u32> { None }
+    fn socket(&self) -> Option<&crate::net::SockRef> { None }
     fn is_tty(&self) -> bool { false }
     /// For callers that need the concrete type behind a `File` (the C driver API's
     /// fget() finds the C file of a character device this way).

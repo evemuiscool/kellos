@@ -224,9 +224,9 @@ impl FileOps for TtyDev {
             TCFLSH => { if arg != 1 { tty::set_termios(tty::termios(), true); } Ok(0) }
             FIONREAD => { write_user(arg, tty::available() as u32)?; Ok(0) }
             TIOCSWINSZ | TIOCSCTTY | TIOCNOTTY | TCXONC | TCSBRK => Ok(0),
-            TIOCGSID => { write_user(arg, process::INIT_PID.load(Ordering::Relaxed) as u32)?; Ok(0) }
-            TIOCGPGRP => { write_user(arg, tty::foreground() as u32)?; Ok(0) }
-            TIOCSPGRP => { let pg: u32 = read_user(arg)?; tty::set_foreground(pg as u64); Ok(0) }
+            TIOCGSID => { write_user(arg, crate::pidns::shown(process::INIT_PID.load(Ordering::Relaxed)) as u32)?; Ok(0) }
+            TIOCGPGRP => { write_user(arg, crate::pidns::shown(tty::foreground()) as u32)?; Ok(0) }
+            TIOCSPGRP => { let pg: u32 = read_user(arg)?; tty::set_foreground(crate::pidns::arg(pg as u64).ok_or(ESRCH)?); Ok(0) }
             KDSETMODE => match arg {
                 KD_TEXT | KD_GRAPHICS => { crate::fbcon::set_graphics(arg == KD_GRAPHICS); Ok(0) }
                 _ => Err(EINVAL),

@@ -64,6 +64,7 @@ impl Net {
             let mtu = self.iface(LO).map(|l| l.mtu).unwrap_or(65536);
             return Ok(Dest { ifindex: LO, next_hop: *dst, src, mtu, multi: false });
         }
+        if is_loopback(dst) { return Err(ENETUNREACH); } // `lo` is down
         // Broadcast and multicast: out of `oif`, or the first running Ethernet interface.
         let bcast = v4dst.is_some_and(|ip| self.is_bcast4(ip));
         if bcast || is_multicast(dst) || (is_link_local6(dst) && v4dst.is_none()) {

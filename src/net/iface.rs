@@ -179,6 +179,26 @@ impl Iface {
     pub fn joined4(&self, g: Ip) -> bool { g == [224, 0, 0, 1] || self.groups4.iter().any(|x| x.0 == g) }
 }
 
+/// The index for a new interface, in whatever namespace: it can keep it when it moves.
+/// Indexes aren't reused, so a socket still holding a closed TAP's index can't end up on
+/// another interface.
+pub fn next_index() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(LO + 1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A random locally administered unicast address.
+pub fn random_mac() -> [u8; 6] {
+    let r = crate::random::u64().to_le_bytes();
+    [(r[0] & 0xfe) | 0x02, r[1], r[2], r[3], r[4], r[5]]
+}
+
+/// Linux's dev_valid_name.
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 15 && s != "." && s != ".."
+        && !s.bytes().any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
+}
+
 impl Net {
     pub fn iface(&self, index: u32) -> Option<&Iface> { self.ifaces.iter().find(|i| i.index == index) }
     pub fn iface_mut(&mut self, index: u32) -> Option<&mut Iface> { self.ifaces.iter_mut().find(|i| i.index == index) }
@@ -188,28 +208,21 @@ impl Net {
         let mut cards = self.ifaces.iter().filter(|i| !i.is_loopback());
         cards.clone().find(|i| !i.v4.is_empty()).or_else(|| cards.next())
     }
-    /// The index for a new interface. Indexes aren't reused, so a socket still holding a
-    /// closed TAP's index can't end up on another interface.
-    pub fn next_index(&self) -> u32 {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let index = (self.ifaces.iter().map(|i| i.index).max().unwrap_or(0) + 1).max(NEXT.load(Ordering::Relaxed));
-        NEXT.store(index + 1, Ordering::Relaxed);
-        index
-    }
-
-    /// Which interface owns local address `a` (any interface: the weak host model).
+    /// Which interface owns local address `a` (any interface: the weak host model). `lo`
+    /// has its addresses only while it is up.
     pub fn local_iface(&self, a: &Addr) -> Option<u32> {
         match v4(a) {
             Some(ip) => {
-                if ip[0] == 127 { return Some(LO); }
+                if ip[0] == 127 { return self.lo_up().then_some(LO); }
                 self.ifaces.iter().find(|i| i.has_v4(ip)).map(|i| i.index)
             }
             None => {
-                if *a == LOOPBACK6 { return Some(LO); }
+                if *a == LOOPBACK6 { return self.lo_up().then_some(LO); }
                 self.ifaces.iter().find(|i| i.v6.iter().any(|x| x.ip == *a && x.dad != Dad::Failed)).map(|i| i.index)
             }
         }
     }
+    pub fn lo_up(&self) -> bool { self.iface(LO).is_some_and(|i| i.up()) }
     pub fn is_local(&self, a: &Addr) -> bool { self.local_iface(a).is_some() }
     /// Is `ip` a broadcast address (of any interface)? Our own addresses never are, even
     /// if one was also set as a broadcast address (SIOCSIFBRDADDR).
@@ -310,16 +323,21 @@ impl Net {
     // ---------------- up / down ----------------
 
     pub fn set_up(&mut self, index: u32, up: bool) -> Result<(), i64> {
-        // A fuzzed program must not cut the VM off from syzkaller: without network
-        // namespaces it has the real eth0.
+        // A fuzzed program must not cut the VM off from syzkaller.
         #[cfg(kellos_kcov)]
-        if !up && index != LO && self.primary().is_some_and(|i| i.index == index) { return Err(EPERM); }
+        if !up && self.initial && index != LO && self.primary().is_some_and(|i| i.index == index) { return Err(EPERM); }
         let ifc = self.iface_mut(index).ok_or(ENODEV)?;
         if ifc.up() == up { return Ok(()); }
         if up { if let Some(d) = &ifc.dev { d.can_up()?; } }
         if up { ifc.flags |= IFF_UP; } else { ifc.flags &= !IFF_UP; }
+        if let Some(d) = ifc.dev.as_mut() { d.set_up(up); }
         crate::serial_println!("[net] {} {}", ifc.name, if up { "up" } else { "down" });
         if up {
+            if index == LO {
+                if ifc.v4.is_empty() { self.add_addr4(LO, [127, 0, 0, 1], 8, None, false)?; }
+                self.add_addr6(LO, LOOPBACK6, 128, false, true, None, None)?; // (or has it)
+            }
+            let ifc = self.iface(index).ok_or(ENODEV)?;
             let addrs: Vec<(Ip, u8)> = ifc.v4.iter().map(|a| (a.ip, a.plen)).collect();
             for (ip, plen) in addrs { self.add_connected4(index, ip, plen); }
             if index == LO {
@@ -441,8 +459,30 @@ impl Net {
         self.changed();
     }
 
+    /// Take an interface out to move it to another namespace: down, and without what it
+    /// was configured with here.
+    pub fn detach(&mut self, index: u32) -> Option<Iface> {
+        let _ = self.set_up(index, false);
+        let pos = self.ifaces.iter().position(|i| i.index == index)?;
+        let mut old = self.ifaces.remove(pos);
+        if old.promisc_refs > 0 { if let Some(d) = old.dev.as_mut() { d.set_promisc(false); } }
+        self.changed();
+        let mut i = Iface::new(index, old.name, old.dev);
+        i.mac = old.mac;
+        i.link = old.link;
+        i.txqlen = old.txqlen;
+        (i.mtu, i.mtu6) = (old.mtu, old.mtu);
+        i.stats = old.stats;
+        Some(i)
+    }
+
+    /// Rename it unless that is its name already.
+    pub fn rename_if(&mut self, index: u32, name: &str) -> Result<(), i64> {
+        if self.iface(index).ok_or(ENODEV)?.name == name { Ok(()) } else { self.rename(index, name) }
+    }
+
     pub fn rename(&mut self, index: u32, name: &str) -> Result<(), i64> {
-        if name.is_empty() || name.len() > 15 { return Err(EINVAL); }
+        if !valid_name(name) { return Err(EINVAL); }
         if self.ifaces.iter().any(|i| i.name == name && i.index != index) { return Err(EEXIST); }
         let ifc = self.iface_mut(index).ok_or(ENODEV)?;
         if ifc.up() { return Err(EBUSY); }
@@ -452,13 +492,14 @@ impl Net {
 
     /// Something about addresses or routes changed: refresh the lock-free copies.
     pub fn changed(&mut self) {
+        super::bump();
+        if !self.initial { return; }
         let p = self.primary();
         let a = p.and_then(|i| i.v4.first()).cloned();
         let gw = self.routes.iter().filter(|r| r.plen == 96 && is_v4(&r.dst) && r.gw.is_some())
             .min_by_key(|r| r.metric).and_then(|r| r.gw.and_then(|g| v4(&g)));
         let dns = self.dns_servers().into_iter().find_map(|d| v4(&d));
         super::set_cfg(a.as_ref().map(|a| a.ip).unwrap_or([0; 4]), a.as_ref().map(|a| v4_mask(a.plen)).unwrap_or([0; 4]), gw.unwrap_or([0; 4]), dns.unwrap_or([0; 4]));
-        super::bump();
     }
 
     /// All DNS servers: IPv4 ones first (interface order), then IPv6.

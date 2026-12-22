@@ -70,7 +70,6 @@ const SEND_SHUTDOWN: u8 = 2;
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Cred { pub pid: u32, pub uid: u32, pub gid: u32 }
 
-/// SO_PEERCRED / SCM_CREDENTIALS: the pid and effective ids.
 /// May the current process send `c` as its credentials (Linux's scm_check_creds)? Its own
 /// pid and ids, or any with the capability to become them.
 fn may_claim(c: &Cred) -> bool {
@@ -83,6 +82,8 @@ fn may_claim(c: &Cred) -> bool {
     })
 }
 
+/// SO_PEERCRED / SCM_CREDENTIALS: the pid and effective ids (the kernel's; translated for
+/// whoever reads them).
 fn current_cred() -> Cred {
     let (pid, uid, gid) = process::with_current(|p| (p.tgid, p.cred.euid, p.cred.egid));
     Cred { pid: pid as u32, uid, gid }
@@ -94,7 +95,11 @@ type Name = Vec<u8>;
 
 /// Where bound sockets are found.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Key { Abstract(Vec<u8>), Inode(u64, u64) }
+enum Key {
+    /// In the network namespace with this inode number.
+    Abstract(u64, Vec<u8>),
+    Inode(u64, u64),
+}
 
 static NAMES: SpinLockNoIrq<BTreeMap<Key, Weak<UnixSock>>> = SpinLockNoIrq::new(BTreeMap::new());
 
@@ -136,15 +141,18 @@ pub struct UnixSock {
     kind: u32,
     /// Who made it (SO_PEERCRED of the other end for a listener's connections).
     owner: Cred,
+    /// Inode number of its network namespace: where abstract names are looked up.
+    net: u64,
     st: SpinLockNoIrq<State>,
     wq: Arc<WaitQueue>,
 }
 
 impl UnixSock {
-    fn new(kind: u32, owner: Cred) -> Arc<UnixSock> {
+    fn new(kind: u32, owner: Cred, net: u64) -> Arc<UnixSock> {
         Arc::new(UnixSock {
             kind,
             owner,
+            net,
             st: SpinLockNoIrq::new(State {
                 conn: Conn::Unconnected, name: Vec::new(), binding: None, peer: Weak::new(), peer_name: Vec::new(), has_peer: false,
                 rx: VecDeque::new(), rx_bytes: 0, shut: 0, backlog: 0, accept_q: VecDeque::new(), err: 0,
@@ -205,10 +213,13 @@ fn path_str(name: &[u8]) -> Result<alloc::string::String, i64> {
     core::str::from_utf8(name).map(alloc::string::String::from).map_err(|_| EINVAL)
 }
 
-/// The socket bound to `name`.
-fn find(name: &[u8]) -> Result<Arc<UnixSock>, i64> {
+fn current_net() -> u64 { super::ns::ino(&super::ns::current()) }
+
+/// The socket bound to `name`, for one in network namespace `net` (paths are the same in
+/// all).
+fn find(net: u64, name: &[u8]) -> Result<Arc<UnixSock>, i64> {
     let key = if name[0] == 0 {
-        Key::Abstract(name.to_vec())
+        Key::Abstract(net, name.to_vec())
     } else {
         let p = namei::lookup_path(&crate::vfs::current_root(), &crate::vfs::current_cwd(), &path_str(name)?, namei::FOLLOW)?;
         let inode = p.inode();
@@ -228,10 +239,10 @@ fn bind(s: &Arc<UnixSock>, name: Option<Name>) -> Result<(), i64> {
         None => loop {
             let n = AUTOBIND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xfffff;
             let name: Name = alloc::format!("\0{:05x}", n).into_bytes();
-            let key = Key::Abstract(name.clone());
+            let key = Key::Abstract(s.net, name.clone());
             if !NAMES.lock().get(&key).is_some_and(|w| w.strong_count() > 0) { break (key, None, name); }
         },
-        Some(name) if name[0] == 0 => (Key::Abstract(name.clone()), None, name),
+        Some(name) if name[0] == 0 => (Key::Abstract(s.net, name.clone()), None, name),
         Some(name) => {
             let (root, cwd, p) = (crate::vfs::current_root(), crate::vfs::current_cwd(), path_str(&name)?);
             namei::mknod(&root, &cwd, &p, crate::vfs::S_IFSOCK | 0o777, 0).map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
@@ -287,7 +298,7 @@ fn connect(s: &Arc<UnixSock>, addr: u64, len: u64, nonblock: bool) -> Result<(),
             return Ok(());
         }
         let name = name.ok_or(EINVAL)?;
-        let t = find(&name)?;
+        let t = find(s.net, &name)?;
         if t.kind != s.kind { return Err(EPROTOTYPE); }
         let tname = t.st.lock().name.clone();
         let mut st = s.st.lock();
@@ -302,13 +313,13 @@ fn connect(s: &Arc<UnixSock>, addr: u64, len: u64, nonblock: bool) -> Result<(),
         Conn::Listening => return Err(EINVAL),
         Conn::Unconnected => {}
     }
-    let t = find(&name)?;
+    let t = find(s.net, &name)?;
     if t.kind != s.kind { return Err(EPROTOTYPE); }
     // Its own name: it wasn't listening a moment ago (and below, t's lock and then s's
     // would be the same lock).
     if Arc::ptr_eq(&t, s) { return Err(ECONNREFUSED); }
     let me = current_cred();
-    let embryo = UnixSock::new(s.kind, t.owner);
+    let embryo = UnixSock::new(s.kind, t.owner, t.net);
     let my_name = s.st.lock().name.clone();
     let t_name = t.st.lock().name.clone();
     {
@@ -366,8 +377,8 @@ fn accept(s: &Arc<UnixSock>, nonblock: bool) -> Result<Arc<UnixSock>, i64> {
 
 /// A new connected pair (socketpair).
 fn pair(kind: u32) -> (Arc<UnixSock>, Arc<UnixSock>) {
-    let c = current_cred();
-    let (a, b) = (UnixSock::new(kind, c), UnixSock::new(kind, c));
+    let (c, net) = (current_cred(), current_net());
+    let (a, b) = (UnixSock::new(kind, c, net), UnixSock::new(kind, c, net));
     for (x, y) in [(&a, &b), (&b, &a)] {
         let mut st = x.st.lock();
         st.peer = Arc::downgrade(y);
@@ -447,7 +458,7 @@ fn send(s: &Arc<UnixSock>, data: &[u8], to: Option<Name>, fds: Vec<FileRef>, cre
     };
     let target = match &to {
         Some(name) => {
-            let t = find(name)?;
+            let t = find(s.net, name)?;
             if t.kind != s.kind { return Err(EPROTOTYPE); }
             // A datagram socket connected elsewhere takes nothing from us.
             if let Some(p) = t.st.lock().peer.upgrade() { if !Arc::ptr_eq(&p, s) { return Err(EPERM); } }
@@ -631,7 +642,7 @@ impl FileOps for UnixFile {
         // Interface and routing requests work on any socket (musl's if_nametoindex
         // asks an AF_UNIX one).
         if (0x8900..=0x89ff).contains(&cmd) && cmd != 0x8905 && cmd != 0x8906 {
-            return crate::net::ioctl::ioctl(u32::MAX, cmd, arg);
+            return crate::net::ioctl::ioctl(&super::SockRef { ns: super::ns::current(), id: u32::MAX }, cmd, arg);
         }
         const SIOCOUTQ: u64 = 0x5411;
         const SIOCINQ: u64 = 0x541B;
@@ -686,7 +697,7 @@ fn kind_of(ty: u64, proto: u64) -> Result<u32, i64> {
 
 pub fn sys_socket(ty: u64, proto: u64) -> SysResult {
     let kind = kind_of(ty, proto)?;
-    install(new_file(UnixSock::new(kind, current_cred()), ty), ty)
+    install(new_file(UnixSock::new(kind, current_cred(), current_net()), ty), ty)
 }
 
 pub fn sys_socketpair(ty: u64, proto: u64, sv: u64) -> SysResult {
@@ -832,7 +843,7 @@ pub fn sys_sendmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysR
                 SCM_CREDENTIALS => {
                     if data.len() < 12 { return Err(EINVAL); }
                     let w = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
-                    cred = Cred { pid: w(0), uid: userns::arg(Which::User, w(4))?, gid: userns::arg(Which::Group, w(8))? };
+                    cred = Cred { pid: crate::pidns::arg(w(0) as u64).ok_or(ESRCH)? as u32, uid: userns::arg(Which::User, w(4))?, gid: userns::arg(Which::Group, w(8))? };
                     if !may_claim(&cred) { return Err(EPERM); }
                 }
                 _ => return Err(EINVAL),
@@ -877,7 +888,7 @@ pub fn sys_recvmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysR
     if s.st.lock().passcred {
         let c = r.cred.unwrap_or(Cred { pid: 0, uid: u32::MAX, gid: u32::MAX });
         let mut d = [0u8; 12];
-        d[0..4].copy_from_slice(&c.pid.to_le_bytes());
+        d[0..4].copy_from_slice(&(crate::pidns::shown(c.pid as u64) as u32).to_le_bytes());
         d[4..8].copy_from_slice(&userns::shown_uid(c.uid).to_le_bytes());
         d[8..12].copy_from_slice(&userns::shown_gid(c.gid).to_le_bytes());
         if !put(&mut used, SOL_SOCKET as i32, SCM_CREDENTIALS, &d)? { mflags |= MSG_CTRUNC; }
@@ -955,7 +966,7 @@ pub fn sys_getsockopt(s: &Arc<UnixSock>, level: u64, opt: u64, val: u64, lenp: u
             SO_DOMAIN => int(&mut b, AF_UNIX as i32),
             SO_PEERCRED => {
                 let c = st.peercred.unwrap_or(Cred { pid: 0, uid: u32::MAX, gid: u32::MAX });
-                b.extend_from_slice(&c.pid.to_le_bytes());
+                b.extend_from_slice(&(crate::pidns::shown(c.pid as u64) as u32).to_le_bytes());
                 b.extend_from_slice(&userns::shown_uid(c.uid).to_le_bytes());
                 b.extend_from_slice(&userns::shown_gid(c.gid).to_le_bytes());
             }
@@ -976,11 +987,11 @@ pub fn sys_getsockopt(s: &Arc<UnixSock>, level: u64, opt: u64, val: u64, lenp: u
 }
 
 /// /proc/net/unix: the bound sockets (unnamed ones are not tracked).
-pub fn proc_net_unix() -> Vec<u8> {
+pub fn proc_net_unix(net: u64) -> Vec<u8> {
     use core::fmt::Write;
     let mut s = alloc::string::String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
     let socks: Vec<Arc<UnixSock>> = NAMES.lock().values().filter_map(|w| w.upgrade()).collect();
-    for u in socks {
+    for u in socks.iter().filter(|u| u.net == net) {
         let st = u.st.lock();
         let (flags, state) = match st.conn { Conn::Listening => (0x10000, 1), Conn::Connected => (0, 3), Conn::Unconnected => (0, 1) };
         let name = if st.name.first() == Some(&0) {

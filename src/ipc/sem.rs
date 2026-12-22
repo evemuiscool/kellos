@@ -310,7 +310,7 @@ pub fn sys_semctl(id: u64, num: u64, cmd: u64, arg: u64, l: Layout) -> SysResult
             s.perm.check(&c, 0o444)?;
             let n = index(s)?;
             Ok(match cmd {
-                GETPID => s.sems[n].pid as u64,
+                GETPID => super::shown_pid(s.sems[n].pid) as u64,
                 GETVAL => s.sems[n].val as u64,
                 _ => s.waiting(n as u16, cmd == GETZCNT),
             })

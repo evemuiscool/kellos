@@ -26,7 +26,7 @@ reach the same calls: [docs/abi32.md](docs/abi32.md).
 | # | Name | Notes |
 |---|------|-------|
 | 57, 58 | fork, vfork | fork: copy-on-write (writable pages are shared read-only until either side writes, `Shared:` in /proc/meminfo); vfork: the child runs in the parent's memory and the parent sleeps until it execs or exits |
-| 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. `CLONE_NEWUSER` and `CLONE_NEWNS` (see Namespaces); the other namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
+| 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. `CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID` and `CLONE_NEWNET` (see Namespaces); the other namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
 | 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Sets the ABI personality from the program's branding (a Kellos note with an unknown ABI version → `-ENOEXEC`). Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
@@ -132,16 +132,26 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 ## Namespaces
 | # | Name | Notes |
 |---|------|-------|
-| 272 | unshare | `CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SYSVSEM`; `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_VM` only in a process with one thread |
-| 308 | setns | `/proc/<pid>/ns/{user,mnt}`; pidfds don't exist |
+| 272 | unshare | `CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID` (for new children), `CLONE_NEWNET`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SYSVSEM`; `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_VM` only in a process with one thread |
+| 308 | setns | `/proc/<pid>/ns/{user,mnt,pid,net}`; pidfds don't exist |
 
-User and mount namespaces, enough for bubblewrap and Steam's container runtime, for any
-user. In a user namespace a process has every capability over what that namespace owns
+User, mount, PID and network namespaces, enough for bubblewrap, Steam's container runtime and
+Chromium's sandbox, for any user. In a user namespace a process has every capability over what that namespace owns
 (its mounts, files whose owner and group it maps) and none elsewhere; it can mount tmpfs
 and bind mounts. Mounts copied into a less privileged namespace are locked, as on Linux.
-Missing: the other namespaces (pid, net, ipc, uts, cgroup, time), shared mounts, `devpts`
+A PID namespace numbers its processes from 1; they see no others, and all end with its
+first one. proc can be mounted in one, and shows only its processes.
+A network namespace has interfaces, addresses, routes, ports, abstract AF_UNIX names and
+`/proc/net` of its own; a socket stays in the one it was made in. A new one has only `lo`,
+down. rtnetlink makes veth pairs (`ip link add type veth`) and moves interfaces
+(`IFLA_NET_NS_PID`, `IFLA_NET_NS_FD`), network cards too, but not WiFi ones. There is no
+packet forwarding, bridge or NAT, so a namespace reaches the outside only through a card
+moved into it. Generic netlink there has no nl80211.
+A `/proc/<pid>/ns` file can be bind-mounted to keep a namespace (not a mount namespace's).
+Missing: the other namespaces (ipc, uts, cgroup, time; `/proc/<pid>/ns` doesn't list
+them, so programs can tell), shared mounts, `devpts`
 (so `bwrap --dev` fails; `--dev-bind /dev /dev` works), and the new mount API (`mount_setattr`, `fsopen`, ...).
-The code is in `src/userns.rs` and `src/vfs/mount.rs`, the test `user/c/nstest.c`.
+The code is in `src/userns.rs`, `src/pidns.rs` and `src/vfs/mount.rs`, the test `user/c/nstest.c`.
 
 ## System V IPC
 | # | Name | Notes |
@@ -181,6 +191,11 @@ In-memory (lost on reboot): `/bin` (embedded programs), `/etc/motd`, `/tmp`, `/h
 and `/proc/{ps,uptime,meminfo}` generated on open.
 
 ## Sockets (AF_INET, AF_INET6, AF_PACKET, AF_NETLINK; src/net/)
+As on Linux, raw and packet sockets need `CAP_NET_RAW` (`-EPERM`), binding a TCP or UDP port
+below 1024 `CAP_NET_BIND_SERVICE` (`-EACCES`), and changing the network (interface and
+routing ioctls, rtnetlink, TAP devices) `CAP_NET_ADMIN`, each in the user namespace that
+owns the network namespace.
+
 
 | nr | name | notes |
 |----|------|-------|
@@ -280,7 +295,7 @@ equivalent). Without a BusyBox build everything still works with kellos's own sh
 
 Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console,kmsg}`
 and `/dev/sd*` (devfs, nodes open through a character-device registry by major/minor),
-`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,task/,ns/}` (`ns/*`: Linux's initial inode numbers; only `user` and `mnt` can be others), `/proc/<pid>/{mounts,mountinfo,uid_map,gid_map,setgroups}`, `/proc/self`,
+`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,fdinfo/,task/,ns/}` (`ns/{user,mnt,net,pid,pid_for_children}`: Linux's inode numbers for the initial ones), `/proc/<pid>/{mounts,mountinfo,uid_map,gid_map,setgroups}`, `/proc/self`,
 `/proc/{stat,loadavg,mounts,devices,filesystems,meminfo,...}`,
 `/etc/{passwd,group,hostname,shells,profile}`.
 

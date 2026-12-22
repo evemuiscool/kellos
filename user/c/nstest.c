@@ -1,4 +1,4 @@
-/* User and mount namespaces, pivot_root and close_range, as an unprivileged user (root
+/* User, mount and PID namespaces, pivot_root and close_range, as an unprivileged user (root
  * becomes uid and gid 1000 first): id maps and who may write them, what capabilities in a
  * user namespace do and don't allow, private mount trees, bind mounts of files and
  * trees, flags and mounts a less privileged namespace can't undo, and the steps bwrap
@@ -27,8 +27,8 @@
 #define SYS_unshare 272
 #define SYS_setns 308
 #define SYS_close_range 436
-enum { EPERM = 1, EBADF = 9, EACCES = 13, EBUSY = 16, EINVAL = 22, EROFS = 30, ELOOP = 40, SIGCHLD = 17 };
-enum { NEWNS = 0x20000, NEWUSER = 0x10000000, FS = 0x200, THREAD = 0x10000, SIGHAND = 0x800, VM = 0x100 };
+enum { EPERM = 1, ESRCH = 3, ECHILD = 10, EBADF = 9, EACCES = 13, EBUSY = 16, EINVAL = 22, EROFS = 30, ELOOP = 40, SIGCHLD = 17 };
+enum { NEWNS = 0x20000, NEWUSER = 0x10000000, NEWPID = 0x20000000, NEWNET = 0x40000000, FS = 0x200, THREAD = 0x10000, SIGHAND = 0x800, VM = 0x100 };
 enum { RDONLY = 1, NOSUID = 2, NODEV = 4, NOEXEC = 8, REMOUNT = 32, BIND = 4096, MOVE = 8192, REC = 16384, SILENT = 32768,
        UNBINDABLE = 1 << 17, PRIVATE = 1 << 18, SLAVE = 1 << 19, DETACH = 2 };
 #define B "/tmp/nstest"
@@ -320,6 +320,163 @@ static void sandbox(void) {
     close(mntns); close(userns);
 }
 
+#define SYS_getpgid 121
+#define SYS_setsid 112
+#define SYS_getsid 124
+#define SYS_gettid 186
+#define SYS_tgkill 234
+#define SYS_capset 126
+static long me(long nr) { return syscall3(nr, 0, 0, 0); }
+static void nap(int ms) { long t[2] = { ms / 1000, ms % 1000 * 1000000L }; syscall3(35, t, 0, 0); }
+static char *number(char *p, long v) { char n[24]; int k = 0; do n[k++] = '0' + v % 10; while (v /= 10); while (k) *p++ = n[--k]; *p = 0; return p; }
+
+/* Processes numbered from 1, that see nobody outside. */
+static void pid_ns(void) {
+    int a[2], b[2], st; char c, l0[64], l[64], p[64]; long me0 = getpid(), n;
+    readlink("/proc/self/ns/pid", l0);
+    check("NEWPID alone", clone(NEWPID), -EPERM);
+    check("unshare NEWPID alone", unshare(NEWPID), -EPERM);
+    check("NEWPID with THREAD", clone(NEWUSER | NEWPID | THREAD | SIGHAND | VM), -EINVAL);
+    pipe(a); pipe(b);
+    long pid = clone(NEWUSER | NEWPID | NEWNS);
+    if (pid == 0) {
+        fails = 0;
+        close(b[0]); close(a[1]);
+        become_root();
+        check("pid 1", getpid(), 1);
+        check("tid 1", me(SYS_gettid), 1);
+        check("no parent", me(SYS_getppid), 0);
+        check("group from outside", syscall3(SYS_getpgid, 0, 0, 0), 0);
+        check("outside pid", kill(me0, 0), -ESRCH);
+        check("SIGKILL to init from inside", kill(1, 9), 0);
+        check("SIGTERM to init from inside", kill(1, 15), 0);
+        check("tgkill init", syscall3(SYS_tgkill, 1, 1, 9), 0);
+        check("setsid", me(SYS_setsid), 1);
+        check("getsid", syscall3(SYS_getsid, 0, 0, 0), 1);
+        n = fork();
+        if (n == 0) exit(getpid() == 2 && me(SYS_getppid) == 1 && syscall3(SYS_getpgid, 0, 0, 0) == 1 ? 7 : 8);
+        check("child is 2", n, 2);
+        check("wait by number", wait4(2, &st, 0, 0), 2);
+        check("its status", st, 7 << 8);
+        check("no such child", wait4(me0, &st, 0, 0), -ECHILD);
+        /* Orphans are init's: 3 starts 4 and goes. */
+        n = fork();
+        if (n == 0) { if (fork() == 0) { nap(50); exit(me(SYS_getppid) == 1 ? 5 : 6); } exit(0); }
+        check("3 ends", wait4(3, &st, 0, 0), 3);
+        check("its orphan", wait4(-1, &st, 0, 0), 4);
+        check("adopted", st, 5 << 8);
+        /* The old proc has the outside's numbers, a new one ours. */
+        check("outside's proc", getpid() == 1 && !is("/proc/self/comm", ""), 1);
+        readlink("/proc/self/ns/pid", l);
+        check("another namespace", strcmp(l, l0) != 0, 1);
+        check("mount proc", mount("proc", "/proc", "proc", NOSUID | NODEV | NOEXEC, 0), 0);
+        readlink("/proc/self", l);
+        check("self is 1", strcmp(l, "1"), 0);
+        check("status", has(get("/proc/1/status"), "\nPid:\t1\n") && has(buf, "\nPPid:\t0\n"), 1);
+        number(strcpy(p, "/proc/") + 6, me0);
+        check("nobody else in it", me0 < 10 || !exists(p), 1);
+        /* One namespace in another: its init is 5 here. */
+        n = clone(NEWPID);
+        if (n == 0) { int r = getpid() == 1 && me(SYS_getppid) == 0; exit(r && fork() >= 0 ? 3 : 4); }
+        check("nested", n, 5);
+        check("nested ends", wait4(5, &st, 0, 0), 5);
+        check("nested status", st & 0xff00, 3 << 8);
+        /* kill(-1) spares us and reaches everyone else. */
+        n = fork();
+        if (n == 0) for (;;) nap(1000);
+        check("kill all", kill(-1, 9), 0);
+        check("it went", wait4(n, &st, 0, 0), n);
+        check("killed", st, 9);
+        /* Left running when we go: they must go too. */
+        for (int i = 0; i < 3; i++) if (fork() == 0) { if (i == 1) me(SYS_setsid); for (;;) nap(1000); }
+        write(b[1], fails ? "f" : "x", 1); read(a[0], &c, 1);
+        exit(fails ? 1 : 0);
+    }
+    check("its number here", pid > 1, 1);
+    close(b[1]); close(a[0]);
+    read(b[0], &c, 1);
+    check("inside", c, 'x');
+    check("alive", kill(pid, 0), 0);
+    check("SIGTERM from outside", kill(pid, 15), 0);
+    nap(20);
+    check("still alive", kill(pid, 0), 0);
+    close(a[1]);
+    check("ends", reap(pid), 0);
+    check("the pipe's other holders are gone", read(b[0], &c, 1), 0);
+    close(b[0]);
+    /* SIGKILL works from outside. */
+    pid = clone(NEWUSER | NEWPID);
+    if (pid == 0) for (;;) nap(1000);
+    check("kill init", kill(pid, 9), 0);
+    check("killed", reap(pid), 9);
+    /* unshare: only children move, and none can start once their init has ended. */
+    IN_CHILD("unshare NEWPID", {
+        long self = getpid();
+        check("unshare", unshare(NEWUSER | NEWPID), 0);
+        check("same pid", getpid(), self);
+        check("not twice", unshare(NEWPID), -EINVAL);
+        long k = fork();
+        if (k == 0) exit(getpid() == 1 && me(SYS_getppid) == 0 ? 0 : 1);
+        check("child is 1", reap(k), 0);
+        check("too late", fork(), -12);
+    });
+    /* Join one: through /proc/<pid>/ns/pid, again for children only. */
+    pipe(a); pipe(b);
+    pid = clone(NEWUSER | NEWPID);
+    if (pid == 0) { close(a[1]); write(b[1], "x", 1); read(a[0], &c, 1); while (wait4(-1, 0, 0, 0) > 0); exit(0); }
+    read(b[0], &c, 1);
+    IN_CHILD("join pid", {
+        char *e = number(strcpy(p, "/proc/") + 6, pid);
+        strcpy(e, "/ns/user"); int u = open(p, O_RDONLY, 0);
+        strcpy(e, "/ns/pid"); int f = open(p, O_RDONLY, 0);
+        int own = open("/proc/self/ns/pid", O_RDONLY, 0);
+        check("pid first", syscall3(SYS_setns, f, NEWPID, 0), -EPERM);
+        check("user", syscall3(SYS_setns, u, NEWUSER, 0), 0);
+        check("pid", syscall3(SYS_setns, f, NEWPID, 0), 0);
+        check("upwards", syscall3(SYS_setns, own, NEWPID, 0), -EPERM);
+        long k = fork();
+        if (k == 0) exit(getpid() == 2 ? 0 : 1);
+        check("child is 2", reap(k), 0);
+    });
+    close(a[0]); close(a[1]); check("joined one ends", reap(pid), 0); close(b[0]); close(b[1]);
+}
+
+/* What Chromium does for its sandbox: see whether a user namespace can be made without
+ * capabilities, even inside a container, then a process that is pid 1 of a namespace. */
+static void chromium(void) {
+    IN_CHILD("in a container", {
+        enter(NEWNS);
+        check("base", mount("tmpfs", B "/a", "tmpfs", 0, 0), 0);
+        mkdir(B "/a/old", 0755); mkdir(B "/a/proc", 0755);
+        check("proc", mount("/proc", B "/a/proc", 0, BIND | REC, 0), 0);
+        check("pivot", pivot(B "/a", B "/a/old"), 0);
+        chdir("/"); check("old away", umount("/old", DETACH), 0);
+        IN_CHILD("probe", {
+            check("userns", unshare(NEWUSER), 0);
+            check("deny", put("/proc/self/setgroups", "deny", 0), 0);
+            check("gid", put("/proc/self/gid_map", "0 0 1\n", 0), 0);
+            check("uid", put("/proc/self/uid_map", "0 0 1\n", 0), 0);
+            unsigned h[2] = { 0x20080522, 0 }, d[6] = {0};
+            check("drop capabilities", syscall3(SYS_capset, h, d, 0), 0);
+            check("and again", unshare(NEWUSER), 0);
+        });
+        long pid = clone(NEWUSER | NEWPID | NEWNET);
+        if (pid == 0) {
+            fails = 0;
+            check("pid 1", getpid(), 1);
+            put("/proc/self/setgroups", "deny", 0); put("/proc/self/gid_map", "0 0 1\n", 0);
+            check("map", put("/proc/self/uid_map", "0 0 1\n", 0), 0);
+            /* A child sharing our root moves it to a directory that goes with it. */
+            long k = clone(FS);
+            if (k == 0) exit(syscall3(161, "/proc/self/fdinfo/", 0, 0) == 0 && chdir("/") == 0 ? 0 : 1);
+            check("chroot by a child", reap(k), 0);
+            check("nothing left", opens("/proc", O_RDONLY) < 0, 1);
+            exit(fails ? 1 : 0);
+        }
+        check("zygote", reap(pid), 0);
+    });
+}
+
 /* Join another process's namespaces. */
 static void join(void) {
     int a[2], b[2]; char c, p[64] = "/proc/", n[24]; int k = 0;
@@ -344,6 +501,16 @@ static void join(void) {
     });
     write(a[1], "x", 1); reap(pid);
     close(a[0]); close(a[1]); close(b[0]); close(b[1]);
+}
+
+static void fdinfo(void) {
+    int fd = open(B "/lib/file", O_RDONLY | 0x80000, 0); char c;
+    read(fd, &c, 1); dup2(fd, 77);
+    check("fdinfo of a copy", has(get("/proc/self/fdinfo/77"), "pos:\t1\nflags:\t0") && has(buf, "\nmnt_id:\t") && !has(buf, "flags:\t02"), 1);
+    char p[64]; number(strcpy(p, "/proc/self/fdinfo/") + 18, fd);
+    check("close-on-exec", has(get(p), "flags:\t02"), 1);
+    close(77); close(fd);
+    check("closed", exists("/proc/self/fdinfo/77"), 0);
 }
 
 static void close_range(void) {
@@ -380,8 +547,11 @@ int main(int argc, char **argv) {
     IN_CHILD("mounts", mounts());
     remove_elsewhere();
     sandbox();
+    IN_CHILD("pid_ns", pid_ns());
+    chromium();
     join();
     close_range();
+    fdinfo();
     unlink(B "/lib/file"); unlink(B "/mine"); rmdir(B "/lib"); rmdir(B "/a");
     check("clean up", rmdir(B), 0);
     if (!fails) print("nstest: ok\n");

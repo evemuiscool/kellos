@@ -4,7 +4,7 @@
 //! control messages, and socket options.
 use super::addr::*;
 use super::socket::{self as so, Recv, SockAddr, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, MSG_CTRUNC};
-use super::tcp;
+use super::{ns, tcp, SockRef};
 use crate::process;
 use crate::syscall::errno::*;
 use crate::syscall::{check_user, copy_to_user, read_user, user_bytes, write_user, SysResult};
@@ -129,12 +129,12 @@ fn nonblock(fd: u64, flags: u32) -> bool {
 /// Block until `f` produces a value, `timeout_ms` passes (EAGAIN), or a signal with a
 /// handler arrives (restarted under SA_RESTART unless there is a timeout, like Linux).
 /// Sleeps on the network wait queue, running the stack before each check.
-pub fn wait<T>(timeout_ms: u64, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
+pub fn wait<T>(h: &SockRef, timeout_ms: u64, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
     let deadline = (timeout_ms != 0).then(|| crate::time::monotonic_ns().saturating_add(timeout_ms.saturating_mul(1_000_000)));
     let intr = if timeout_ms == 0 { ERESTARTSYS } else { EINTR };
     let mut out = None;
     let done = process::wait_interruptible(&[&super::NET_WQ], deadline, intr, || {
-        super::poll();
+        h.poll();
         match f() {
             Ok(None) => false,
             r => { out = Some(r); true }
@@ -146,21 +146,21 @@ pub fn wait<T>(timeout_ms: u64, mut f: impl FnMut() -> Result<Option<T>, i64>) -
     }
 }
 
-fn once_or_wait<T>(nb: bool, timeout: u64, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
+fn once_or_wait<T>(h: &SockRef, nb: bool, timeout: u64, mut f: impl FnMut() -> Result<Option<T>, i64>) -> Result<T, i64> {
     if nb {
-        super::poll();
+        h.poll();
         return f()?.ok_or(EAGAIN);
     }
-    wait(timeout, f)
+    wait(h, timeout, f)
 }
 
 /// Send all of `data` (stream sockets may take it in pieces), raising SIGPIPE on a
 /// broken connection unless MSG_NOSIGNAL.
-pub fn sock_send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, nb: bool, src: Option<(Addr, u32)>) -> SysResult {
-    let (_, sndtimeo) = so::timeouts(id);
+pub fn sock_send(h: &SockRef, data: &[u8], to: Option<SockAddr>, flags: u32, nb: bool, src: Option<(Addr, u32)>) -> SysResult {
+    let (_, sndtimeo) = so::timeouts(h);
     let mut sent = 0;
     loop {
-        let r = once_or_wait(nb, sndtimeo, || so::send(id, &data[sent..], to, flags, src));
+        let r = once_or_wait(h, nb, sndtimeo, || so::send(h, &data[sent..], to, flags, src));
         match r {
             Ok(n) => {
                 sent += n;
@@ -178,13 +178,13 @@ pub fn sock_send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, nb: boo
 }
 
 /// Receive (MSG_WAITALL on streams waits for the whole buffer).
-pub fn sock_recv(id: u32, out: &mut [u8], flags: u32, nb: bool) -> Result<Recv, i64> {
-    let (rcvtimeo, _) = so::timeouts(id);
-    let (_, ty) = so::family_of(id);
-    let mut r = once_or_wait(nb, rcvtimeo, || so::recv(id, out, flags))?;
+pub fn sock_recv(h: &SockRef, out: &mut [u8], flags: u32, nb: bool) -> Result<Recv, i64> {
+    let (rcvtimeo, _) = so::timeouts(h);
+    let (_, ty) = so::family_of(h);
+    let mut r = once_or_wait(h, nb, rcvtimeo, || so::recv(h, out, flags))?;
     if flags & MSG_WAITALL != 0 && ty == so::SOCK_STREAM && flags & MSG_PEEK == 0 {
         while r.n > 0 && r.n < out.len() {
-            match once_or_wait(nb, rcvtimeo, || so::recv(id, &mut out[r.n..], flags)) {
+            match once_or_wait(h, nb, rcvtimeo, || so::recv(h, &mut out[r.n..], flags)) {
                 Ok(m) if m.n > 0 => { r.n += m.n; r.full = r.n; }
                 _ => break,
             }
@@ -196,20 +196,20 @@ pub fn sock_recv(id: u32, out: &mut [u8], flags: u32, nb: bool) -> Result<Recv, 
 // ---------------- the calls ----------------
 
 pub fn sys_socket(domain: u64, ty: u64, proto: u64) -> SysResult {
-    let id = so::socket(domain as u16, (ty & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32, proto as u32)?;
-    let f = socket_file(id, (ty & SOCK_NONBLOCK) as u32);
-    so::set_ino(id, f.inode.ino);
+    let h = so::socket(&ns::current(), domain as u16, (ty & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32, proto as u32)?;
+    let f = socket_file(h.clone(), (ty & SOCK_NONBLOCK) as u32);
+    so::set_ino(&h, f.inode.ino);
     install_fd(f, ty & SOCK_CLOEXEC != 0, 0)
 }
 
 pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     let a = read_addr(addr, len)?;
-    if so::connect(id, a)? { return Ok(0); }
+    if so::connect(&h, a)? { return Ok(0); }
     if nonblock(fd, 0) { return Err(EINPROGRESS); }
     // TCP: wait for the handshake (timeouts come from the retransmission limit).
-    let (_, sndtimeo) = so::timeouts(id);
-    wait(sndtimeo, || so::connect_result(id)).map(|_| 0).map_err(|e| match e {
+    let (_, sndtimeo) = so::timeouts(&h);
+    wait(&h, sndtimeo, || so::connect_result(&h)).map(|_| 0).map_err(|e| match e {
         ERESTARTSYS => EINTR, // connect() is never restarted (the attempt continues)
         EAGAIN if sndtimeo != 0 => EINPROGRESS,
         e => e,
@@ -217,39 +217,39 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
 }
 
 pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
-    let id = socket_of(fd)?;
-    so::bind(id, read_addr(addr, len)?).map(|_| 0)
+    let h = socket_of(fd)?;
+    so::bind(&h, read_addr(addr, len)?).map(|_| 0)
 }
 
 pub fn sys_listen(fd: u64, backlog: u64) -> SysResult {
-    so::listen(socket_of(fd)?, backlog as i32 as i64).map(|_| 0)
+    so::listen(&socket_of(fd)?, backlog as i32 as i64).map(|_| 0)
 }
 
 pub fn sys_accept4(fd: u64, addr: u64, lenp: u64, flags: u64) -> SysResult {
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 { return Err(EINVAL); }
-    let id = socket_of(fd)?;
-    let (rcvtimeo, _) = so::timeouts(id);
-    let cid = once_or_wait(nonblock(fd, 0), rcvtimeo, || so::accept(id))?;
-    let file = socket_file(cid, (flags & SOCK_NONBLOCK) as u32); // dropping it on error closes the connection
-    so::set_ino(cid, file.inode.ino);
-    if addr != 0 { write_addr(addr, lenp, &so::getname(cid, true).unwrap_or(SockAddr::Unspec))?; }
+    let h = socket_of(fd)?;
+    let (rcvtimeo, _) = so::timeouts(&h);
+    let c = once_or_wait(&h, nonblock(fd, 0), rcvtimeo, || so::accept(&h))?;
+    let file = socket_file(c.clone(), (flags & SOCK_NONBLOCK) as u32); // dropping it on error closes the connection
+    so::set_ino(&c, file.inode.ino);
+    if addr != 0 { write_addr(addr, lenp, &so::getname(&c, true).unwrap_or(SockAddr::Unspec))?; }
     install_fd(file, flags & SOCK_CLOEXEC != 0, 0)
 }
 
 pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, alen: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     let to = if addr != 0 { Some(read_addr(addr, alen)?) } else { None };
     let nb = nonblock(fd, flags as u32);
     if len > 64 << 20 { return Err(EMSGSIZE); }
     let data = user_bytes(buf, len)?;
-    sock_send(id, &data, to, flags as u32, nb, None)
+    sock_send(&h, &data, to, flags as u32, nb, None)
 }
 
 pub fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, alen: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     check_user(buf, len, true)?;
     let mut out = alloc::vec![0u8; len.min(1 << 20) as usize];
-    let r = sock_recv(id, &mut out, flags as u32, nonblock(fd, flags as u32))?;
+    let r = sock_recv(&h, &mut out, flags as u32, nonblock(fd, flags as u32))?;
     copy_to_user(buf, &out[..r.n])?;
     if addr != 0 && r.from != SockAddr::Unspec { write_addr(addr, alen, &r.from)?; } else if alen != 0 && addr != 0 { write_user(alen, 0u32)?; }
     Ok(if flags as u32 & MSG_TRUNC != 0 { r.full } else { r.n } as u64)
@@ -269,7 +269,7 @@ fn read_msghdr(msg: u64) -> Result<(u64, u64, Vec<(u64, u64)>, u64, u64), i64> {
 }
 
 pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     let (name, namelen, iov, ctl, ctllen) = read_msghdr(msg)?;
     let to = if name != 0 && namelen > 0 { Some(read_addr(name, namelen)?) } else { None };
     if iov.iter().fold(0u64, |a, v| a.saturating_add(v.1)) > 64 << 20 { return Err(EMSGSIZE); }
@@ -302,15 +302,15 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
             off += len.next_multiple_of(8); // len <= c.len() - off: no overflow
         }
     }
-    sock_send(id, &data, to, flags as u32, nonblock(fd, flags as u32), src)
+    sock_send(&h, &data, to, flags as u32, nonblock(fd, flags as u32), src)
 }
 
 pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     let (name, _, iov, ctl, ctllen) = read_msghdr(msg)?;
     let total: u64 = iov.iter().fold(0u64, |a, v| a.saturating_add(v.1));
     let mut buf = alloc::vec![0u8; total.min(1 << 20) as usize];
-    let r = sock_recv(id, &mut buf, flags as u32, nonblock(fd, flags as u32))?;
+    let r = sock_recv(&h, &mut buf, flags as u32, nonblock(fd, flags as u32))?;
     let mut off = 0;
     for (base, len) in iov {
         if off >= r.n { break; }
@@ -324,7 +324,7 @@ pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     let mut mflags = 0u32;
     if r.full > r.n { mflags |= MSG_TRUNC; }
     // Control messages the socket asked for.
-    let cmsgs = control(id, &r);
+    let cmsgs = control(&h, &r);
     let mut used = 0usize;
     for (level, ty, data) in cmsgs {
         let len = 16 + data.len();
@@ -346,8 +346,8 @@ pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
 }
 
 /// The ancillary data recvmsg() returns, per the socket's options.
-fn control(id: u32, r: &Recv) -> Vec<(i32, i32, Vec<u8>)> {
-    let opts = super::with(|n| Ok(n.sock(id)?.opts.clone())).ok();
+fn control(h: &SockRef, r: &Recv) -> Vec<(i32, i32, Vec<u8>)> {
+    let opts = h.with(|n| Ok(n.sock(h.id)?.opts.clone())).ok();
     let Some(o) = opts else { return Vec::new() };
     let mut v = Vec::new();
     if o.timestamp {
@@ -391,11 +391,11 @@ fn control(id: u32, r: &Recv) -> Vec<(i32, i32, Vec<u8>)> {
 }
 
 pub fn sys_getname(fd: u64, addr: u64, lenp: u64, peer: bool) -> SysResult {
-    let a = so::getname(socket_of(fd)?, peer)?;
+    let a = so::getname(&socket_of(fd)?, peer)?;
     write_addr(addr, lenp, &a).map(|_| 0)
 }
 
-pub fn sys_shutdown(fd: u64, how: u64) -> SysResult { so::shutdown(socket_of(fd)?, how).map(|_| 0) }
+pub fn sys_shutdown(fd: u64, how: u64) -> SysResult { so::shutdown(&socket_of(fd)?, how).map(|_| 0) }
 
 // ---------------- options ----------------
 
@@ -417,10 +417,11 @@ fn timeval_ms(v: &[u8]) -> Result<u64, i64> {
 }
 
 pub fn sys_setsockopt(fd: u64, level: u64, opt: u64, val: u64, len: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     let v = user_bytes(val, len.min(256))?;
     let int = || opt_int(&v);
-    super::with(|n| {
+    let id = h.id;
+    h.with(|n| {
         let s = n.sock(id)?;
         let fam = s.family;
         let is_tcp = s.is_tcp();
@@ -429,6 +430,7 @@ pub fn sys_setsockopt(fd: u64, level: u64, opt: u64, val: u64, len: u64) -> SysR
             (SOL_SOCKET, 2) => o.reuseaddr = int()? != 0,
             (SOL_SOCKET, 15) => o.reuseport = int()? != 0,
             (SOL_SOCKET, 6) => o.broadcast = int()? != 0,
+            (SOL_SOCKET, 32 | 33) if !ns::capable(&h.ns, crate::cred::CAP_NET_ADMIN) => return Err(EPERM),
             (SOL_SOCKET, 7) | (SOL_SOCKET, 32) => o.sndbuf = (int()?.max(0) as usize * 2).clamp(4608, tcp::MAX_BUF),
             (SOL_SOCKET, 8) | (SOL_SOCKET, 33) => o.rcvbuf = (int()?.max(0) as usize * 2).clamp(2304, tcp::MAX_BUF),
             (SOL_SOCKET, 9) => o.ka.on = int()? != 0,
@@ -593,10 +595,11 @@ fn apply_tcp(n: &mut super::Net, id: u32) -> Result<(), i64> {
 }
 
 pub fn sys_getsockopt(fd: u64, level: u64, opt: u64, val: u64, lenp: u64) -> SysResult {
-    let id = socket_of(fd)?;
+    let h = socket_of(fd)?;
     let avail: i32 = read_user(lenp)?;
     if avail < 0 { return Err(EINVAL); }
-    let out: Vec<u8> = super::with(|n| {
+    let id = h.id;
+    let out: Vec<u8> = h.with(|n| {
         let s = n.sock(id)?;
         let o = &s.opts;
         let i = |x: i64| (x as i32).to_ne_bytes().to_vec();

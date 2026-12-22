@@ -12,7 +12,7 @@ use crate::net::syscalls as net;
 use crate::process::{self, USER_END, USER_START};
 use crate::seccomp::{self, Verdict};
 use crate::task::timer;
-use crate::{gdt, memory, serial_println, signal};
+use crate::{gdt, memory, pidns, serial_println, signal};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -679,7 +679,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::CAPSET => sys_capset(a0, a1),
         nr::PERSONALITY => Ok(process::with_current(|p| if a0 as u32 == 0xffff_ffff { p.personality } else { core::mem::replace(&mut p.personality, a0 as u32) }) as u64),
         nr::UMASK => Ok(process::with_current(|p| core::mem::replace(&mut p.umask, a0 as u32 & 0o777)) as u64),
-        nr::SETSID => process::with_sched(|s| {
+        nr::SETSID => pidns::shown_ok(process::with_sched(|s| {
             let tgid = s.procs[&process::current_pid()].tgid;
             // A process group leader can't (its group would straddle two sessions).
             if s.procs.values().any(|p| p.pgid == tgid && p.tgid != tgid) { return Err(EPERM); }
@@ -690,12 +690,11 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
                 p.ctty = None;
             }
             Ok(tgid)
-        }),
-        nr::GETSID => process::with_sched(|s| {
-            let pid = if a0 == 0 { process::current_pid() } else { a0 };
+        })),
+        nr::GETSID => pidns::shown_ok(pidns::arg_or_me(a0).ok_or(ESRCH).and_then(|pid| process::with_sched(|s| {
             let p = s.procs.get(&pid).filter(|p| p.pid != 0 && !p.is_dead()).ok_or(ESRCH)?;
             Ok(if p.sid == 0 { process::INIT_PID.load(Ordering::Relaxed) } else { p.sid })
-        }),
+        }))),
         nr::GETRLIMIT => sys_prlimit(0, a0, 0, a1),
         nr::PRLIMIT64 => sys_prlimit(a0, a1, a2, a3),
         nr::GETRUSAGE => sys_getrusage(a0, a1),
@@ -784,11 +783,11 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::TGKILL => sys_tgkill(Some(a0), a1, a2),
         nr::SCHED_YIELD => { process::schedule(); Ok(0) }
         nr::NANOSLEEP => sys_nanosleep(a0),
-        nr::GETPID => Ok(process::with_current(|p| p.tgid)),
-        nr::GETTID => Ok(process::current_pid()),
+        nr::GETPID => Ok(process::with_current(|p| pidns::shown_in(&p.pid_ns, p.tgid))),
+        nr::GETTID => Ok(pidns::my_tid()),
         nr::SET_TID_ADDRESS => Ok(process::set_tid_address(a0)),
-        nr::GETPPID => Ok(process::with_current(|p| p.ppid)),
-        nr::GETPGRP => Ok(process::with_current(|p| p.pgid)),
+        nr::GETPPID => Ok(process::with_current(|p| pidns::shown_in(&p.pid_ns, p.ppid))),
+        nr::GETPGRP => Ok(process::with_current(|p| pidns::shown_in(&p.pid_ns, p.pgid))),
         nr::GETPGID => sys_getpgid(a0),
         nr::SETPGID => sys_setpgid(a0, a1),
         nr::GETUID => Ok(crate::userns::shown_uid(process::with_current(|p| p.cred.uid)) as u64),
@@ -993,13 +992,14 @@ fn sys_wait4(pid: i64, wstatus: u64, options: u64, rusage: u64) -> SysResult {
     let target = match pid {
         -1 => process::WaitFor::Any,
         0 => process::WaitFor::Group(process::with_current(|p| p.pgid)),
-        1.. => process::WaitFor::Pid(pid as u64),
-        _ => process::WaitFor::Group(pid.unsigned_abs()),
+        // A number nobody has: no such child.
+        1.. => process::WaitFor::Pid(pidns::arg(pid as u64).unwrap_or(process::Pid::MAX)),
+        _ => process::WaitFor::Group(pidns::arg(pid.unsigned_abs()).unwrap_or(process::Pid::MAX)),
     };
     let Some(w) = process::wait_child(target, options & !process::WNOWAIT | process::WEXITED)? else { return Ok(0) };
     if wstatus != 0 { write_user(wstatus, w.status)?; }
     if rusage != 0 { write_rusage(rusage, w.ticks, false)?; }
-    Ok(w.pid)
+    Ok(w.shown)
 }
 
 /// struct rusage: ru_utime, ru_stime, then 14 longs (we only track CPU time). `narrow`:
@@ -1020,7 +1020,7 @@ pub fn sys_waitid(which: u64, id: u64, info: u64, options: u64, rusage: u64, nar
         if rusage != 0 { write_rusage(rusage, w.ticks, narrow_usage)?; }
         let (code, status) = wait_code(w.status);
         head = [signal::SIGCHLD as u32, 0, code]; // si_signo, si_errno, si_code
-        rest = [w.pid as u32, crate::userns::shown_uid(w.uid), status]; // si_pid, si_uid, si_status
+        rest = [w.shown as u32, crate::userns::shown_uid(w.uid), status]; // si_pid, si_uid, si_status
     }
     if info != 0 {
         write_user(info, head)?;
@@ -1037,9 +1037,9 @@ fn waitid(which: u32, id: i32, options: u64) -> Result<Option<process::Waited>, 
     if options & !(STATES | WNOHANG | WNOWAIT | LINUX_ONLY) != 0 || options & STATES == 0 { return Err(EINVAL); }
     let target = match which {
         0 => WaitFor::Any,
-        1 if id > 0 => WaitFor::Pid(id as u64),
+        1 if id > 0 => WaitFor::Pid(pidns::arg(id as u64).unwrap_or(process::Pid::MAX)),
         2 if id == 0 => WaitFor::Group(process::with_current(|p| p.pgid)),
-        2 if id > 0 => WaitFor::Group(id as u64),
+        2 if id > 0 => WaitFor::Group(pidns::arg(id as u64).unwrap_or(process::Pid::MAX)),
         3 if id >= 0 => return Err(EBADF), // P_PIDFD: there are no pidfds
         _ => return Err(EINVAL),
     };
@@ -1074,7 +1074,8 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
     // Init is the kernel (pid 0 runs it), but programs know it as pid 1: BusyBox
     // poweroff/reboot/halt ask it to shut down with SIGUSR2/SIGTERM/SIGUSR1, like
     // BusyBox init. Only when no user process actually has pid 1.
-    if pid == 1 && !process::with_sched(|s| s.procs.get(&1).is_some_and(|p| p.is_user() && !p.is_dead())) {
+    let ns = pidns::current();
+    if pid == 1 && ns.is_none() && !process::with_sched(|s| s.procs.get(&1).is_some_and(|p| p.is_user() && !p.is_dead())) {
         use crate::power::{request, Action};
         match sig {
             15 => request(Action::Restart),
@@ -1084,6 +1085,8 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
         }
         return Ok(0); // other signals: ignored, as init ignores them
     }
+    let kernel_id = |nr: i64| pidns::lookup(&ns, nr as u64).map(|p| p as i64).ok_or(ESRCH);
+    let pid = match pid { 1.. => kernel_id(pid)?, 0 | -1 => pid, _ => -kernel_id(pid.checked_neg().ok_or(ESRCH)?)? };
     let (me, my_pgid, my_sid, cred) = process::with_current(|p| (p.tgid, p.pgid, p.sid, p.cred.clone()));
     // Unprivileged senders only reach processes of their own uid (SIGCONT: their session).
     let ok = |x: &process::Process| (sig == SIGCONT_NR && x.sid == my_sid) || cred::may_signal(&cred, &x.cred);
@@ -1091,11 +1094,14 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
         p if p > 0 => x.pid == p as u64 || x.tgid == p as u64,
         0 => x.pgid == my_pgid,
         // Everyone but init and the caller.
-        -1 => x.tgid != process::INIT_PID.load(Ordering::Relaxed) && x.tgid != me,
+        -1 => x.tgid != process::INIT_PID.load(Ordering::Relaxed) && x.tgid != me && pidns::shown_in(&ns, x.pid) != 0
+            && !ns.as_ref().is_some_and(|n| n.is_init(x.tgid)),
         p => x.pgid == (-p) as u64,
     };
-    let (allowed, _) = process::signal_where(sig, |x| target(x) && ok(x));
-    if allowed > 0 { return Ok(0); }
+    // Not even SIGKILL reaches a namespace's init from inside (but that is no error).
+    let spared = |x: &process::Process| matches!(sig, process::SIGKILL | signal::SIGSTOP) && ns.as_ref().is_some_and(|n| n.is_init(x.tgid));
+    let (allowed, _) = process::signal_where(sig, |x| target(x) && ok(x) && !spared(x));
+    if allowed > 0 || process::with_sched(|s| s.procs.values().any(|x| !x.is_dead() && spared(x) && target(x) && ok(x))) { return Ok(0); }
     // Nothing allowed: EPERM if something matched (but 0 for -1, like Linux), else ESRCH.
     let matched = process::with_sched(|s| s.procs.values().any(|x| x.pid != 0 && x.kind != process::Kind::Idle && !x.is_dead() && target(x)));
     match (matched, pid) { (false, _) => Err(ESRCH), (true, -1) => Ok(0), (true, _) => Err(EPERM) }
@@ -1106,11 +1112,15 @@ const SIGCONT_NR: u8 = 18;
 /// tgkill(tgid, tid, sig) / tkill(tid, sig): a signal for one thread.
 fn sys_tgkill(tgid: Option<u64>, tid: u64, sig: u64) -> SysResult {
     if sig > 64 || tid as i64 <= 0 || tgid.is_some_and(|t| t as i64 <= 0) { return Err(EINVAL); }
+    let ns = pidns::current();
+    let tid = pidns::lookup(&ns, tid).ok_or(ESRCH)?;
+    let tgid = match tgid { Some(t) => Some(pidns::lookup(&ns, t).ok_or(ESRCH)?), None => None };
     process::with_sched(|s| {
         let p = s.procs.get(&tid).filter(|p| p.is_user() && !p.is_dead() && tgid.is_none_or(|g| p.tgid == g)).ok_or(ESRCH)?;
         let me = s.procs.get(&process::current_pid()).expect("current task missing");
         if !(cred::may_signal(&me.cred, &p.cred) || (sig == SIGCONT_NR as u64 && me.sid == p.sid)) { return Err(EPERM); }
-        if sig != 0 { s.send_thread_signal(tid, sig as u8); }
+        let spared = matches!(sig as u8, process::SIGKILL | signal::SIGSTOP) && ns.as_ref().is_some_and(|n| n.is_init(p.tgid));
+        if sig != 0 && !spared { s.send_thread_signal(tid, sig as u8); }
         Ok(0)
     })
 }
@@ -1137,7 +1147,7 @@ pub fn read_clone3(args: u64, size: u64) -> Result<process::CloneArgs, i64> {
 
 /// get_robust_list(tid, head_ptr, len_ptr).
 fn sys_get_robust_list(tid: u64, head: u64, len: u64) -> SysResult {
-    let tid = if tid == 0 { process::current_pid() } else { tid };
+    let tid = pidns::arg_or_me(tid).ok_or(ESRCH)?;
     let h = process::with_sched(|s| s.procs.get(&tid).filter(|p| p.is_user()).map(|p| p.robust_list)).ok_or(ESRCH)?;
     write_user(head, h)?;
     write_user(len, 24u64)?;
@@ -1145,17 +1155,15 @@ fn sys_get_robust_list(tid: u64, head: u64, len: u64) -> SysResult {
 }
 
 fn sys_getpgid(pid: u64) -> SysResult {
-    process::with_sched(|s| {
-        let pid = if pid == 0 { process::current_pid() } else { pid };
-        s.procs.get(&pid).filter(|p| p.pid != 0).map(|p| p.pgid).ok_or(ESRCH)
-    })
+    let pid = pidns::arg_or_me(pid).ok_or(ESRCH)?;
+    pidns::shown_ok(process::with_sched(|s| s.procs.get(&pid).filter(|p| p.pid != 0).map(|p| p.pgid).ok_or(ESRCH)))
 }
 
 fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
+    let pid = pidns::arg_or_me(pid).ok_or(ESRCH)?;
+    let pgid = if pgid == 0 { pid } else { pidns::arg(pgid).ok_or(EPERM)? };
     process::with_sched(|s| {
         let me = process::current_pid();
-        let pid = if pid == 0 { me } else { pid };
-        let pgid = if pgid == 0 { pid } else { pgid };
         let my_tgid = s.procs[&me].tgid;
         let p = s.procs.get(&pid).ok_or(ESRCH)?;
         if p.tgid != my_tgid && p.ppid != my_tgid { return Err(ESRCH); }
@@ -1295,7 +1303,7 @@ fn sys_getitimer(which: u64, cur: u64) -> SysResult {
 
 
 fn sys_prlimit(pid: u64, resource: u64, new: u64, old: u64) -> SysResult {
-    if pid != 0 && pid != process::current_pid() { return Err(ESRCH); }
+    if pidns::arg_or_me(pid) != Some(process::current_pid()) { return Err(ESRCH); }
     let _ = new; // limits aren't enforced
     if old != 0 {
         const INF: u64 = u64::MAX;
@@ -1399,7 +1407,7 @@ fn sys_capget(hdrp: u64, datap: u64) -> SysResult {
     };
     if pid < 0 { return Err(EINVAL); }
     let caps = if pid == 0 { process::with_current(|p| p.caps) }
-               else { process::with_sched(|s| s.procs.get(&(pid as process::Pid)).map(|p| p.caps)).ok_or(ESRCH)? };
+               else { pidns::arg(pid as u64).and_then(|pid| process::with_sched(|s| s.procs.get(&pid).map(|p| p.caps))).ok_or(ESRCH)? };
     if datap == 0 { return Ok(0); }
     for i in 0..n {
         let w = |c: u64| (c >> (32 * i)) as u32;
@@ -1412,7 +1420,7 @@ fn sys_capget(hdrp: u64, datap: u64) -> SysResult {
 /// inheritable must stay within it.
 fn sys_capset(hdrp: u64, datap: u64) -> SysResult {
     let (n, pid) = cap_header(hdrp)?;
-    if pid != 0 && pid as process::Pid != process::current_pid() { return Err(EPERM); }
+    if pid < 0 || pidns::arg_or_me(pid as u64) != Some(process::current_pid()) { return Err(EPERM); }
     let mut new = [0u64; 3];
     for i in 0..n {
         let d: [u32; 3] = read_user(datap + 12 * i as u64)?;

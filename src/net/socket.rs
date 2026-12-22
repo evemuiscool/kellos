@@ -2,16 +2,16 @@
 //! and netlink. AF_INET and AF_INET6 sockets share one table; an AF_INET6 socket also
 //! talks IPv4 through mapped addresses unless IPV6_V6ONLY is set.
 //!
-//! Every function here takes the stack lock (via `with`); the syscall layer
+//! Every function here takes the lock of the socket's stack (`SockRef::with`); the syscall layer
 //! (syscalls.rs) does the blocking, waking on `NET_WQ`.
 use super::addr::*;
 use super::iface::LO;
-use super::route::Dest;
 use super::tcp::{self, Tcb};
-use super::{with, Net};
+use super::ns::{self, Ns, SockRef};
+use super::Net;
+use crate::cred::{CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW};
 use crate::syscall::errno::*;
 use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const SOCK_STREAM: u32 = 1;
@@ -159,6 +159,9 @@ pub struct Socket {
     /// bind() gave a specific local address (connect doesn't choose one then, and
     /// dissolving an association keeps it).
     pub addr_bound: bool,
+    /// Its maker had CAP_NET_ADMIN: without, whoever it was handed to can't change
+    /// anything through it (netlink).
+    pub admin: bool,
 }
 
 impl Socket {
@@ -169,7 +172,7 @@ impl Socket {
             family, ty, protocol, kind,
             local: if family == AF_INET6 { ANY6 } else { ANY4 }, local_port: 0, remote: None, scope: 0,
             rxq: VecDeque::new(), rxq_bytes: 0, opts, err: None, orphan: false, listening: None, parent: None,
-            shut_rd: false, shut_wr: false, groups: Vec::new(), ino: 0, addr_bound: false,
+            shut_rd: false, shut_wr: false, groups: Vec::new(), ino: 0, addr_bound: false, admin: false,
         }
     }
 
@@ -472,7 +475,7 @@ pub fn parse_ip(p: &[u8]) -> Option<(Addr, Addr, u8, &[u8])> {
 
 // ---------------- the calls (used by syscalls.rs) ----------------
 
-pub fn socket(family: u16, ty: u32, protocol: u32) -> Result<u32, i64> {
+pub fn socket(ns: &Ns, family: u16, ty: u32, protocol: u32) -> Result<SockRef, i64> {
     let proto = protocol as u16;
     let kind = match family {
         AF_INET | AF_INET6 => {
@@ -499,10 +502,13 @@ pub fn socket(family: u16, ty: u32, protocol: u32) -> Result<u32, i64> {
     };
     // AF_PACKET's protocol is an Ethernet type in network byte order.
     let protocol = if family == AF_PACKET { u16::from_be(proto) } else { proto };
-    with(|n| {
+    if matches!(kind, Kind::Raw | Kind::Packet { .. }) && !ns::capable(ns, CAP_NET_RAW) { return Err(EPERM); }
+    let admin = matches!(kind, Kind::Netlink { .. }) && ns::capable(ns, CAP_NET_ADMIN);
+    let id = ns::with(ns, |n| {
         let id = n.next_sock;
         n.next_sock += 1;
         let mut s = Socket::new(family, ty, protocol, kind);
+        s.admin = admin;
         if s.is_tcp() {
             s.opts.rcvbuf = tcp::DEFAULT_BUF;
             s.opts.sndbuf = tcp::DEFAULT_BUF;
@@ -511,13 +517,15 @@ pub fn socket(family: u16, ty: u32, protocol: u32) -> Result<u32, i64> {
         if matches!(s.kind, Kind::Raw) && family == AF_INET6 && protocol == PROTO_ICMPV6 as u16 { s.opts.csum_off = Some(2); }
         n.sockets.insert(id, s);
         Ok(id)
-    })
+    })?;
+    Ok(SockRef { ns: ns.clone(), id })
 }
 
-pub fn set_ino(id: u32, ino: u64) { let _ = with(|n| { if let Ok(s) = n.sock(id) { s.ino = ino; } Ok(()) }); }
+pub fn set_ino(h: &SockRef, ino: u64) { let _ = h.with(|n| { if let Ok(s) = n.sock(h.id) { s.ino = ino; } Ok(()) }); }
 
-pub fn close(id: u32) {
-    let _ = with(|n| {
+pub fn close(h: &SockRef) {
+    let id = h.id;
+    let _ = h.with(|n| {
         let Some(s) = n.sockets.get_mut(&id) else { return Ok(()) };
         let linger0 = s.opts.linger == Some(0);
         let groups = core::mem::take(&mut s.groups);
@@ -547,12 +555,13 @@ pub fn close(id: u32) {
         super::bump();
         Ok(())
     });
-    super::genetlink::closed(id);
-    super::poll();
+    if h.ns.is_none() { super::genetlink::closed(id); }
+    h.poll();
 }
 
-pub fn bind(id: u32, a: SockAddr) -> Result<(), i64> {
-    with(|n| {
+pub fn bind(h: &SockRef, a: SockAddr) -> Result<(), i64> {
+    let id = h.id;
+    h.with(|n| {
         let s = n.sock(id)?;
         match (&mut s.kind, a) {
             (Kind::Packet { ifindex, .. }, SockAddr::Packet { proto, ifindex: i, .. }) => {
@@ -561,7 +570,7 @@ pub fn bind(id: u32, a: SockAddr) -> Result<(), i64> {
                 return Ok(());
             }
             (Kind::Netlink { groups, .. }, SockAddr::Netlink { pid: p, groups: g }) => {
-                let want = if p != 0 { p } else { crate::process::with_current(|pr| pr.tgid) as u32 };
+                let want = if p != 0 { p } else { crate::process::with_current(|pr| crate::pidns::shown_in(&pr.pid_ns, pr.tgid)) as u32 };
                 *groups = g;
                 let _ = want;
                 let taken = |n: &Net, x: u32| n.sockets.iter().any(|(&o, s)| o != id && matches!(s.kind, Kind::Netlink { pid, .. } if pid == x));
@@ -580,13 +589,17 @@ pub fn bind(id: u32, a: SockAddr) -> Result<(), i64> {
         if s.family == AF_INET && !is_v4(&addr) { return Err(EAFNOSUPPORT); }
         if s.family == AF_INET6 && is_v4(&addr) && s.opts.v6only { return Err(EINVAL); }
         if s.local_port != 0 && !matches!(s.kind, Kind::Raw) || s.listening.is_some() { return Err(EINVAL); }
+        let low = (1..1024).contains(&port) && matches!(s.port_class(), 1 | 2);
         let addr = if s.family == AF_INET6 && addr == ANY4 { ANY4 } else { addr };
         let (class, reuse, reuseport) = (s.port_class(), s.opts.reuseaddr, s.opts.reuseport);
         let bcast_or_mcast = v4(&addr).is_some_and(|ip| ip == [255; 4]) || is_multicast(&addr);
-        if !is_any(&addr) && !bcast_or_mcast && !n.is_local(&addr) {
+        // (On Linux, too, a namespace whose `lo` was never up lets 127.0.0.1 be bound.)
+        let fresh = is_loopback(&addr) && is_v4(&addr) && n.iface(LO).is_some_and(|l| l.v4.is_empty());
+        if !is_any(&addr) && !bcast_or_mcast && !fresh && !n.is_local(&addr) {
             // Linux would need IP_FREEBIND; a just-added IPv6 address still doing DAD counts.
             return Err(EADDRNOTAVAIL);
         }
+        if low && !ns::capable(&h.ns, CAP_NET_BIND_SERVICE) { return Err(EACCES); }
         let port = if port == 0 && class != 0 {
             n.alloc_port(class, &addr)?
         } else { port };
@@ -612,8 +625,9 @@ pub fn bind(id: u32, a: SockAddr) -> Result<(), i64> {
 
 /// Start connecting. TCP: sends the SYN; Ok(false) = in progress (wait with
 /// `connect_result`). Datagram sockets just record the peer.
-pub fn connect(id: u32, a: SockAddr) -> Result<bool, i64> {
-    let r = with(|n| {
+pub fn connect(h: &SockRef, a: SockAddr) -> Result<bool, i64> {
+    let id = h.id;
+    let r = h.with(|n| {
         let s = n.sock(id)?;
         let (addr, port, scope) = match a {
             SockAddr::Inet { addr, port, scope, .. } => (addr, port, scope),
@@ -675,12 +689,13 @@ pub fn connect(id: u32, a: SockAddr) -> Result<bool, i64> {
         }
         Ok(true)
     });
-    super::poll();
+    h.poll();
     r
 }
 
-pub fn connect_result(id: u32) -> Result<Option<()>, i64> {
-    with(|n| {
+pub fn connect_result(h: &SockRef) -> Result<Option<()>, i64> {
+    let id = h.id;
+    h.with(|n| {
         let s = n.sock(id)?;
         match &mut s.kind {
             Kind::Tcp(t) => {
@@ -693,8 +708,9 @@ pub fn connect_result(id: u32) -> Result<Option<()>, i64> {
     })
 }
 
-pub fn listen(id: u32, backlog: i64) -> Result<(), i64> {
-    with(|n| {
+pub fn listen(h: &SockRef, backlog: i64) -> Result<(), i64> {
+    let id = h.id;
+    h.with(|n| {
         let s = n.sock(id)?;
         let Kind::Tcp(t) = &s.kind else { return Err(EOPNOTSUPP) };
         if s.remote.is_some() || t.state != tcp::State::Closed { return Err(EINVAL); }
@@ -708,20 +724,23 @@ pub fn listen(id: u32, backlog: i64) -> Result<(), i64> {
 }
 
 /// Take the oldest established connection off a listener's queue. Ok(None) = none yet.
-pub fn accept(id: u32) -> Result<Option<u32>, i64> {
-    with(|n| {
+pub fn accept(h: &SockRef) -> Result<Option<SockRef>, i64> {
+    let id = h.id;
+    h.with(|n| {
         let s = n.sock(id)?;
         if s.listening.is_none() { return Err(EINVAL); }
         let ready = n.sockets.iter_mut().find(|(_, s)| {
             s.parent == Some(id) && matches!(&s.kind, Kind::Tcp(t) if t.state != tcp::State::SynReceived && t.state != tcp::State::Closed)
         });
-        Ok(ready.map(|(&cid, s)| { s.parent = None; s.orphan = false; cid }))
+        Ok(ready.map(|(&cid, s)| { s.parent = None; s.orphan = false; SockRef { ns: h.ns.clone(), id: cid } }))
     })
 }
 
 /// Send. Ok(None) means "would block" (TCP send buffer full).
-pub fn send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, src: Option<(Addr, u32)>) -> Result<Option<usize>, i64> {
-    let r = with(|n| {
+pub fn send(h: &SockRef, data: &[u8], to: Option<SockAddr>, flags: u32, src: Option<(Addr, u32)>) -> Result<Option<usize>, i64> {
+    let id = h.id;
+    let mut netlink = None;
+    let r = h.with(|n| {
         let s = n.sock(id)?;
         if let Some(e) = s.err.take() { return Err(e); }
         if s.shut_wr { return Err(EPIPE); }
@@ -732,12 +751,9 @@ pub fn send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, src: Option<
                 if matches!(r, Ok(Some(_))) { n.tcp_push(id); }
                 r
             }
-            // Generic netlink families may sleep: answered below, without the lock.
-            Kind::Netlink { .. } if s.protocol == super::netlink::NETLINK_GENERIC => Ok(Some(data.len())),
-            Kind::Netlink { .. } => {
-                super::netlink::request(n, id, data);
-                Ok(Some(data.len()))
-            }
+            // Answered below, without the lock: generic netlink families may sleep,
+            // rtnetlink may change another namespace.
+            Kind::Netlink { .. } => { netlink = Some(s.protocol); Ok(Some(data.len())) }
             Kind::Packet { ifindex, .. } => {
                 let bound = *ifindex;
                 let (ty, proto) = (s.ty, s.protocol);
@@ -753,17 +769,20 @@ pub fn send(id: u32, data: &[u8], to: Option<SockAddr>, flags: u32, src: Option<
             _ => n.dgram_send(id, data, to, flags, src).map(Some),
         }
     });
-    if r.is_ok() && with(|n| Ok(n.sock(id)?.protocol == super::netlink::NETLINK_GENERIC && matches!(n.sock(id)?.kind, Kind::Netlink { .. }))).unwrap_or(false) {
-        super::genetlink::request(id, data);
+    match netlink {
+        Some(super::netlink::NETLINK_GENERIC) => super::genetlink::request(h, data),
+        Some(_) => super::netlink::request(h, data),
+        None => {}
     }
-    super::poll();
+    h.poll();
     r
 }
 
 /// Receive. Ok(None) means "would block"; Ok(Some) with n = 0 on a stream is EOF.
-pub fn recv(id: u32, out: &mut [u8], flags: u32) -> Result<Option<Recv>, i64> {
+pub fn recv(h: &SockRef, out: &mut [u8], flags: u32) -> Result<Option<Recv>, i64> {
+    let id = h.id;
     let peek = flags & MSG_PEEK != 0;
-    let r = with(|n| {
+    let r = h.with(|n| {
         let s = n.sock(id)?;
         let remote = s.remote;
         let family = s.family;
@@ -795,14 +814,15 @@ pub fn recv(id: u32, out: &mut [u8], flags: u32) -> Result<Option<Recv>, i64> {
     });
     if matches!(r, Ok(Some(_))) && !peek {
         // Reading may have opened the TCP window.
-        let _ = with(|n| { n.tcp_push(id); Ok(()) });
+        let _ = h.with(|n| { n.tcp_push(id); Ok(()) });
     }
     r
 }
 
-pub fn shutdown(id: u32, how: u64) -> Result<(), i64> {
+pub fn shutdown(h: &SockRef, how: u64) -> Result<(), i64> {
+    let id = h.id;
     if how > 2 { return Err(EINVAL); }
-    let r = with(|n| {
+    let r = h.with(|n| {
         let s = n.sock(id)?;
         let (rd, wr) = (how == 0 || how == 2, how == 1 || how == 2);
         match &mut s.kind {
@@ -826,13 +846,14 @@ pub fn shutdown(id: u32, how: u64) -> Result<(), i64> {
         super::bump();
         Ok(())
     });
-    let _ = with(|n| { n.tcp_push(id); Ok(()) });
-    super::poll();
+    let _ = h.with(|n| { n.tcp_push(id); Ok(()) });
+    h.poll();
     r
 }
 
-pub fn getname(id: u32, peer: bool) -> Result<SockAddr, i64> {
-    with(|n| {
+pub fn getname(h: &SockRef, peer: bool) -> Result<SockAddr, i64> {
+    let id = h.id;
+    h.with(|n| {
         let s = n.sock(id)?;
         if !peer {
             // A packet socket's name carries its interface's hardware address (arping
@@ -853,8 +874,9 @@ pub fn getname(id: u32, peer: bool) -> Result<SockAddr, i64> {
 }
 
 /// For poll(): (readable, writable, hung up).
-pub fn poll_state(id: u32) -> (bool, bool, bool) {
-    with(|n| {
+pub fn poll_state(h: &SockRef) -> (bool, bool, bool) {
+    let id = h.id;
+    h.with(|n| {
         let Some(s) = n.sockets.get(&id) else { return Ok((true, true, true)) };
         if s.listening.is_some() {
             let pending = n.sockets.values().any(|c| c.parent == Some(id)
@@ -872,12 +894,14 @@ pub fn poll_state(id: u32) -> (bool, bool, bool) {
     }).unwrap_or((true, true, true))
 }
 
-pub fn timeouts(id: u32) -> (u64, u64) {
-    with(|n| Ok(n.sockets.get(&id).map(|s| (s.opts.rcvtimeo_ms, s.opts.sndtimeo_ms)).unwrap_or((0, 0)))).unwrap_or((0, 0))
+pub fn timeouts(h: &SockRef) -> (u64, u64) {
+    let id = h.id;
+    h.with(|n| Ok(n.sockets.get(&id).map(|s| (s.opts.rcvtimeo_ms, s.opts.sndtimeo_ms)).unwrap_or((0, 0)))).unwrap_or((0, 0))
 }
 
-pub fn family_of(id: u32) -> (u16, u32) {
-    with(|n| Ok(n.sockets.get(&id).map(|s| (s.family, s.ty)).unwrap_or((0, 0)))).unwrap_or((0, 0))
+pub fn family_of(h: &SockRef) -> (u16, u32) {
+    let id = h.id;
+    h.with(|n| Ok(n.sockets.get(&id).map(|s| (s.family, s.ty)).unwrap_or((0, 0)))).unwrap_or((0, 0))
 }
 
 // ---------------- datagram sending ----------------
@@ -991,8 +1015,3 @@ impl Net {
         self.ifaces.iter().find(|i| !i.is_loopback() && i.running()).or(self.primary()).map(|i| i.index).unwrap_or(LO)
     }
 }
-
-/// Route lookups for userspace-visible helpers.
-pub fn route_to(dst: &Addr) -> Result<Dest, i64> { with(|n| n.route(dst, None)) }
-
-pub fn ifname(index: u32) -> Option<String> { with(|n| Ok(n.iface(index).map(|i| i.name.clone()))).ok().flatten() }
