@@ -123,7 +123,7 @@ fn scatter_gather_of_user_buffer() {
     vfs::rootfs::init(kellos::programs::PROGRAMS);
     let root = vfs::mount::root_path();
     let f = vfs::namei::open(&root, &root, "/usr/bin/hello", vfs::O_RDONLY, 0).expect("open hello");
-    let l = mm::exec::load(&f, "/bin/hello", &[String::from("hello")], &[]).unwrap();
+    let l = mm::exec::load(&f, "/bin/hello", &[String::from("hello")], &[], &Default::default()).unwrap();
     let (mm, l4, entry) = (l.mm.clone(), l.mm.l4, l.entry);
     mm::map_anon(&mm, 0x20_0000_0000, 64 * 1024, VM_READ | VM_WRITE).unwrap();
     fault::populate(&mm, 0x20_0000_0000, 0x20_0000_0000 + 64 * 1024, true);
