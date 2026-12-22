@@ -818,7 +818,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::UNAME => sys_uname(a0),
         nr::ARCH_PRCTL => sys_arch_prctl(a0, a1),
         nr::CLOCK_GETTIME => sys_clock_gettime(a0, a1),
-        nr::GETRANDOM => sys_getrandom(a0, a1),
+        nr::GETRANDOM => crate::random::sys_getrandom(a0, a1, a2),
         nr::EXIT => process::exit_thread(process::exited(a0)),
         nr::EXIT_GROUP => process::exit_current(process::exited(a0)),
         other => {
@@ -1259,27 +1259,6 @@ pub fn timeval_us([sec, usec]: [u64; 2]) -> Result<u64, i64> {
 fn sys_nanosleep(req: u64) -> SysResult {
     let ns = timespec_ns(read_user(req)?)?;
     process::sleep_until_ns(crate::time::monotonic_ns().saturating_add(ns)).map(|_| 0)
-}
-
-static RNG_STATE: AtomicU64 = AtomicU64::new(0);
-
-/// xorshift64* seeded from the timestamp counter. Not cryptographic.
-pub fn rand_u64() -> u64 {
-    let mut x = RNG_STATE.load(Ordering::Relaxed);
-    if x == 0 { x = unsafe { core::arch::x86_64::_rdtsc() } | 1; }
-    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-    RNG_STATE.store(x, Ordering::Relaxed);
-    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-}
-
-fn sys_getrandom(buf: u64, len: u64) -> SysResult {
-    let mut out = alloc::vec![0u8; len.min(1 << 20) as usize];
-    for chunk in out.chunks_mut(8) {
-        let r = rand_u64().to_le_bytes();
-        chunk.copy_from_slice(&r[..chunk.len()]);
-    }
-    copy_to_user(buf, &out)?;
-    Ok(out.len() as u64)
 }
 
 // ---------------- timers ----------------

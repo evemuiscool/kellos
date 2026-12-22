@@ -74,10 +74,12 @@ exit 5
 #[test_case]
 fn run_a_program_stored_on_disk() {
     // rust-hello is ~13 KiB: more than 12 direct blocks, so it needs an indirect block.
-    let (st, out) = sh("cp /bin/rust-hello /disk/rh\n/disk/rh\nrm /disk/rh\nexit\n");
+    let (st, out) = sh("cp /bin/rust-hello /disk/rh\n/disk/rh\nrm /disk/rh\ncp /disk/README.txt /tmp/plain\n/tmp/plain\nrm /tmp/plain\nexit\n");
     assert_eq!(st, exited(0), "{}", out);
     assert!(out.contains("Hello from Rust in ring 3"), "{}", out);
     assert!(out.contains("[exit 42]"), "{}", out);
+    // cp keeps the mode: a copied program runs, a copied text file doesn't.
+    assert!(out.contains("[exit 126]") || out.contains("[exit 127]"), "{}", out);
 }
 
 #[test_case]

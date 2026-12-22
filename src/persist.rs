@@ -203,7 +203,7 @@ pub fn machine_id() -> Result<(), &'static str> {
     const FILE: &str = "/etc/machine-id";
     if read(FILE).is_some_and(|b| b.trim_ascii().len() == 32) { return Ok(()); }
     let mut id = [0u8; 16];
-    crate::net::wifi::random(&mut id);
+    crate::random::fill(&mut id);
     // As systemd makes them: a version 4 UUID.
     id[6] = id[6] & 0x0f | 0x40;
     id[8] = id[8] & 0x3f | 0x80;

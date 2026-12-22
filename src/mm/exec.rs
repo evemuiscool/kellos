@@ -250,7 +250,7 @@ fn build_stack(mm: &Mm, main: &Image, interp: Option<&Image>, path: &str, argv: 
     for v in envp { envp_ptrs.push(push_str(v, &mut push)?); }
     let platform = push_str(if is32 { "i686" } else { "x86_64" }, &mut push)?;
     let mut rnd = [0u8; 16];
-    for c in rnd.chunks_mut(8) { c.copy_from_slice(&crate::syscall::rand_u64().to_le_bytes()); }
+    crate::random::fill(&mut rnd);
     let random = push(&rnd)?;
 
     let e = &main.elf;

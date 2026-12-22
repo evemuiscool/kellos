@@ -82,16 +82,14 @@ enum Mem { Null, Zero, Full, Random, Phys }
 struct MemDev(Mem);
 
 impl FileOps for MemDev {
-    fn read(&self, _f: &File, out: &mut [u8], pos: &mut u64) -> Result<usize> {
+    fn read(&self, f: &File, out: &mut [u8], pos: &mut u64) -> Result<usize> {
         match self.0 {
             Mem::Phys => { let n = phys_read(*pos, out)?; *pos += n as u64; Ok(n) }
             Mem::Null => Ok(0),
             Mem::Zero | Mem::Full => { out.fill(0); Ok(out.len()) }
             Mem::Random => {
-                for chunk in out.chunks_mut(8) {
-                    let r = crate::syscall::rand_u64().to_le_bytes();
-                    chunk.copy_from_slice(&r[..chunk.len()]);
-                }
+                crate::random::wait_ready(f.nonblock())?;
+                crate::random::fill(out);
                 Ok(out.len())
             }
         }
@@ -99,9 +97,16 @@ impl FileOps for MemDev {
     fn write(&self, _f: &File, data: &[u8], _pos: &mut u64) -> Result<usize> {
         match self.0 {
             Mem::Full => Err(ENOSPC),
+            Mem::Random => { crate::random::mix(data); Ok(data.len()) } // a saved seed, say
             Mem::Phys => Err(EPERM), // poking physical memory: not even in a VM
             _ => Ok(data.len()),
         }
+    }
+    fn ioctl(&self, _f: &File, cmd: u64, arg: u64) -> Result<u64> {
+        const RNDGETENTCNT: u64 = 0x8004_5200;
+        if self.0 != Mem::Random || cmd != RNDGETENTCNT { return Err(ENOTTY); }
+        write_user(arg, if crate::random::ready() { 256u32 } else { 0 })?;
+        Ok(0)
     }
     fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
         if self.0 != Mem::Phys { *pos = 0; return Ok(0); }

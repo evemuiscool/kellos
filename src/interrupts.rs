@@ -502,6 +502,7 @@ fn dispatch(vector: u8) -> u8 {
     crate::sync::percpu::irq_enter();
     let cur = &CURRENT_VECTOR[crate::sync::percpu::cpu_id()];
     let outer = cur.swap(vector, Ordering::Relaxed);
+    crate::random::irq(vector);
     crate::timer::irq_enter_hook();
     let mut action = IRQ_NONE;
     let mut handled = false;

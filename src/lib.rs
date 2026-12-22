@@ -61,6 +61,7 @@ pub mod power;
 pub mod pty;
 pub mod process;
 pub mod ramdisk;
+pub mod random;
 pub mod programs;
 pub mod seccomp;
 pub mod serial;
@@ -91,7 +92,7 @@ pub fn init() {
     interrupts::init_pic(); // 8259 + PIT until init_memory switches to the APIC
     x86_64::instructions::interrupts::enable();
     time::init(); // RTC + TSC calibration (needs the timer running)
-
+    random::init(); // before anything wants a random number
 }
 
 pub use boot::BOOTLOADER_CONFIG;

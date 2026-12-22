@@ -100,7 +100,7 @@
 //!     `time::TSC_SOURCE`, `timer::BASE` (the timer heap; callbacks run without it, so a
 //!     callback may take any lock a softirq may), `futex::TABLE` (reads the user word while held, which
 //!     never faults: the page was checked just before), the internal state locks of `Semaphore`/`RwLock`/`Completion`,
-//!     `kc::pci::{ACTIONS[v], INTX_USERS}` (C IRQ handlers are called after `ACTIONS` is dropped)
+//!     `random::STATE`, `kc::pci::{ACTIONS[v], INTX_USERS}` (C IRQ handlers are called after `ACTIONS` is dropped)
 //!
 //! C code (csrc/, src/kc): `kc::pci::DEVICES` is a sleeping lock taken first, before
 //! anything above (it is held across C `probe`/`remove`, which may take anything). Each

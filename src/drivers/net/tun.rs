@@ -138,7 +138,7 @@ fn create(n: &mut net::Net, want: &str, shared: &Arc<Shared>) -> core::result::R
     if !valid_name(&name) { return Err(EINVAL); }
     let index = n.next_index();
     // A random locally administered unicast address, as Linux gives a TAP.
-    let r = crate::syscall::rand_u64().to_le_bytes();
+    let r = crate::random::u64().to_le_bytes();
     let mac = [(r[0] & 0xfe) | 0x02, r[1], r[2], r[3], r[4], r[5]];
     let dev = TapDev { shared: shared.clone(), mac };
     // Down until someone brings it up, and configured by hand (no DHCP client).

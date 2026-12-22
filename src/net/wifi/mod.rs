@@ -145,33 +145,6 @@ pub fn by_phy(p: u32) -> Option<Arc<Dev>> { devs().into_iter().find(|d| d.phy ==
 
 pub fn now_ms() -> u64 { crate::time::monotonic_ns() / 1_000_000 }
 
-/// Key-quality random bytes: the CPU's generator where there is one, mixed with what
-/// timing jitter there is.
-pub fn random(out: &mut [u8]) {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    static POOL: SpinLockNoIrq<[u8; 32]> = SpinLockNoIrq::new([0; 32]);
-    let have = core::arch::x86_64::__cpuid(1).ecx & 1 << 30 != 0;
-    for o in out.chunks_mut(32) {
-        let mut hw = [0u8; 32];
-        for h in hw.chunks_mut(8) {
-            let mut v: u64 = 0;
-            for _ in 0..10 {
-                let ok: u8;
-                if !have { break; }
-                unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
-                if ok != 0 { break; }
-            }
-            h.copy_from_slice(&v.to_le_bytes());
-        }
-        let mut pool = POOL.lock();
-        let mix = [COUNT.fetch_add(1, Ordering::Relaxed), unsafe { core::arch::x86_64::_rdtsc() }, crate::syscall::rand_u64(), IRQS.load(Ordering::Relaxed)];
-        let mix = mix.map(u64::to_le_bytes);
-        *pool = crypto::sha256(&[&*pool, &hw, mix.as_flattened()]);
-        // What is handed out doesn't tell the pool.
-        o.copy_from_slice(&crypto::sha256(&[&*pool, b"out"])[..o.len()]);
-    }
-}
-
 // ---------------- the interface ----------------
 
 struct WlanDev { dev: Arc<Dev>, mac: [u8; 6], link: bool }
@@ -284,7 +257,7 @@ fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<
             dev
         };
         let mut i = Iface::new(index, name, Some(Box::new(WlanDev { dev: dev.clone(), mac: caps.mac, link: false })));
-        if opts.dhcp { i.dhcp = Some(Dhcp::new(crate::syscall::rand_u64())); }
+        if opts.dhcp { i.dhcp = Some(Dhcp::new(crate::random::u64())); }
         net.ifaces.push(i);
         net.changed();
         Ok(dev)
@@ -411,7 +384,7 @@ fn run(radio: &mut dyn Radio, dev: Option<Arc<Dev>>) {
             }
         }
     };
-    let mut sta = Station::new(caps.clone(), random);
+    let mut sta = Station::new(caps.clone(), crate::random::fill);
     let mut adhoc: Option<Ibss> = None;
     let mut rx = Vec::new();
     let mut watchdog = now_ms() + WATCHDOG_MS;
@@ -445,7 +418,7 @@ fn run(radio: &mut dyn Radio, dev: Option<Arc<Dev>>) {
                 Cmd::JoinIbss(p) => {
                     sta.disconnect(now_ms());
                     act(&mut sta.acts, radio, &dev, &mut to_stack);
-                    adhoc = Some(Ibss::join(&caps, now_ms(), p, random));
+                    adhoc = Some(Ibss::join(&caps, now_ms(), p, crate::random::fill));
                 }
             }
             act(&mut sta.acts, radio, &dev, &mut to_stack);

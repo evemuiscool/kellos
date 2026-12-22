@@ -299,7 +299,7 @@ pub fn init_with_timeout(dhcp_wait_ms: u64) -> Result<String, &'static str> {
             Err(e) => crate::serial_println!("[net] e1000: {}", e),
         }
     }
-    let seed = crate::syscall::rand_u64();
+    let seed = crate::random::u64();
     let mut net = Net {
         ifaces: Vec::new(), routes: Vec::new(), neigh: BTreeMap::new(), sockets: BTreeMap::new(),
         frags: frag::Reassembly::default(), loopback: VecDeque::new(), next_sock: 1,

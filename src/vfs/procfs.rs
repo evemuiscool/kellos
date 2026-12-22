@@ -39,7 +39,7 @@ const STATIC: &[(&str, Gen)] = &[
 ];
 
 /// /proc/sys directories: (parent index, name); 0 is /proc/sys itself.
-const SYS_DIRS: &[(usize, &str)] = &[(0, "sys"), (0, "kernel"), (0, "vm"), (0, "fs"), (3, "inotify")];
+const SYS_DIRS: &[(usize, &str)] = &[(0, "sys"), (0, "kernel"), (0, "vm"), (0, "fs"), (3, "inotify"), (1, "random")];
 type SysWrite = fn(&[u8]) -> Result<()>;
 /// /proc/sys files: (directory index, name, contents, what a write does).
 const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
@@ -53,6 +53,10 @@ const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
     (1, "shmall", crate::ipc::shm::proc_shmmax, None),
     (1, "shmmax", crate::ipc::shm::proc_shmmax, None),
     (1, "shmmni", crate::ipc::shm::proc_shmmni, None),
+    (5, "boot_id", || format!("{}\n", crate::random::boot_id()).into_bytes(), None),
+    (5, "entropy_avail", || if crate::random::ready() { b"256\n".to_vec() } else { b"0\n".to_vec() }, None),
+    (5, "poolsize", || b"256\n".to_vec(), None),
+    (5, "uuid", || format!("{}\n", crate::random::uuid()).into_bytes(), None),
     (2, "drop_caches", || b"0\n".to_vec(), Some(drop_caches)),
     (2, "max_map_count", || b"65530\n".to_vec(), None),
     (2, "overcommit_memory", || b"0\n".to_vec(), None),

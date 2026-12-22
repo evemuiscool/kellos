@@ -1024,7 +1024,7 @@ impl Ext2Fs {
         };
         let mut raw = RawInode::new(self.g.inode_size, mode, 1);
         // Keep the generation number moving (NFS-style handles; e2fsck doesn't care).
-        wr32(&mut raw.0, 100, crate::syscall::rand_u64() as u32);
+        wr32(&mut raw.0, 100, crate::random::u32());
         setup(&mut raw);
         self.store_inode(ino, &raw)?;
         let i = self.make_inode(sb, ino, raw);

@@ -87,7 +87,7 @@ pub fn init() {
     if STARTED.swap(true, Ordering::SeqCst) { return; }
     check_layout();
     // No C function is on the stack yet, so changing the canary is safe.
-    let seed = crate::syscall::rand_u64() & !0xFF; // low byte 0 stops string overreads leaking it
+    let seed = crate::random::u64() & !0xFF; // low byte 0 stops string overreads leaking it
     unsafe { core::ptr::write_volatile(&raw mut __stack_chk_guard, seed) };
     let mut calls: alloc::vec::Vec<&Initcall> = initcalls().collect();
     calls.sort_by_key(|c| c.level); // stable: link order within a level
@@ -180,10 +180,7 @@ extern "C" fn dump_stack() {
 #[no_mangle]
 extern "C" fn rk_get_random_bytes(buf: *mut u8, len: usize) {
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    for chunk in out.chunks_mut(8) {
-        let r = crate::syscall::rand_u64().to_le_bytes();
-        chunk.copy_from_slice(&r[..chunk.len()]);
-    }
+    crate::random::fill(out);
 }
 
 /// The current process's name, NUL-terminated and truncated to `len` bytes.

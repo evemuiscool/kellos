@@ -383,7 +383,7 @@ impl Net {
         let mtu = self.route(&src, None).map(|d| d.mtu).unwrap_or(1500);
         let cfg = tcp_config(&opts, mtu, is_v4(&src));
         let mut out = Vec::new();
-        let tcb = Tcb::accept_syn(crate::syscall::rand_u64() as u32, cfg, syn, &mut out);
+        let tcb = Tcb::accept_syn(crate::random::u32(), cfg, syn, &mut out);
         let id = self.next_sock;
         self.next_sock += 1;
         let mut s = Socket::new(family, SOCK_STREAM, PROTO_TCP as u16, Kind::Tcp(tcb));
@@ -480,7 +480,7 @@ pub fn socket(family: u16, ty: u32, protocol: u32) -> Result<u32, i64> {
             match (ty, proto) {
                 (SOCK_DGRAM, 0) | (SOCK_DGRAM, 17) => Kind::Udp,
                 (SOCK_DGRAM, p) if p == icmp => Kind::Icmp,
-                (SOCK_STREAM, 0) | (SOCK_STREAM, 6) => Kind::Tcp(Tcb::new(crate::syscall::rand_u64() as u32, tcp_config(&SockOpts { rcvbuf: tcp::DEFAULT_BUF, sndbuf: tcp::DEFAULT_BUF, ..Default::default() }, 1500, true))),
+                (SOCK_STREAM, 0) | (SOCK_STREAM, 6) => Kind::Tcp(Tcb::new(crate::random::u32(), tcp_config(&SockOpts { rcvbuf: tcp::DEFAULT_BUF, sndbuf: tcp::DEFAULT_BUF, ..Default::default() }, 1500, true))),
                 (SOCK_RAW, p) if p != 0 && p <= 255 => Kind::Raw,
                 (SOCK_RAW, 0) => return Err(EPROTONOSUPPORT),
                 (SOCK_STREAM | SOCK_DGRAM, _) => return Err(EPROTONOSUPPORT),
@@ -665,7 +665,7 @@ pub fn connect(id: u32, a: SockAddr) -> Result<bool, i64> {
             let s = n.sock(id)?;
             let cfg = tcp_config(&s.opts, d.mtu, is_v4(&addr));
             let (local, lport, ttl) = (s.local, s.local_port, s.opts.ttl);
-            let mut t = Tcb::new(crate::syscall::rand_u64() as u32, cfg);
+            let mut t = Tcb::new(crate::random::u32(), cfg);
             let mut out = Vec::new();
             t.connect(&mut out);
             s.kind = Kind::Tcp(t);
