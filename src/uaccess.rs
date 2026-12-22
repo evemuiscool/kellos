@@ -43,6 +43,19 @@ uaccess_zero_fix:
     mov rax, rcx
     ret
 
+    # i64 uaccess_load32(ptr: rdi, out: *mut u32 rsi) -> 0, or -EFAULT
+    .global uaccess_load32
+    .balign 16
+uaccess_load32:
+uaccess_load32_insn:
+    mov eax, dword ptr [rdi]
+    mov dword ptr [rsi], eax
+    xor eax, eax
+    ret
+uaccess_load32_fix:
+    mov rax, -14
+    ret
+
     # i64 uaccess_cmpxchg32(ptr: rdi, expected: esi, new: edx, old: *mut u32 rcx)
     #   -> 0, or -EFAULT; *old = the value found
     .global uaccess_cmpxchg32
@@ -64,6 +77,7 @@ uaccess_cmpxchg32_fix:
 uaccess_extable_start:
     .quad uaccess_copy_insn, uaccess_copy_fix
     .quad uaccess_zero_insn, uaccess_zero_fix
+    .quad uaccess_load32_insn, uaccess_load32_fix
     .quad uaccess_cmpxchg32_insn, uaccess_cmpxchg32_fix
     .global uaccess_extable_end
 uaccess_extable_end:
@@ -74,6 +88,7 @@ uaccess_extable_end:
 extern "C" {
     fn uaccess_copy(dst: *mut u8, src: *const u8, n: u64) -> u64;
     fn uaccess_zero(dst: *mut u8, n: u64) -> u64;
+    fn uaccess_load32(ptr: *const u32, out: *mut u32) -> i64;
     fn uaccess_cmpxchg32(ptr: *mut u32, expected: u32, new: u32, old: *mut u32) -> i64;
     static uaccess_extable_start: [u64; 0];
     static uaccess_extable_end: [u64; 0];
@@ -163,9 +178,16 @@ pub fn update_u32(ptr: u64, f: impl Fn(u32) -> u32) -> Result<u32, i64> {
     }
 }
 
+/// Read the user word at `ptr` in one access. `copy_from_user` goes byte by byte, so
+/// while another CPU changes the word it can return half of each value: a futex owner
+/// that never was, say.
 pub fn load_u32(ptr: u64) -> Result<u32, i64> {
-    let mut b = [0u8; 4];
-    copy_from_user(&mut b, ptr)?;
-    Ok(u32::from_ne_bytes(b))
+    if ptr % 4 != 0 { return Err(crate::syscall::errno::EINVAL); }
+    if !in_user(ptr, 4) { return Err(EFAULT); }
+    let mut v = 0u32;
+    match unsafe { uaccess_load32(ptr as *const u32, &mut v) } {
+        0 => Ok(v),
+        e => Err(-e),
+    }
 }
 
