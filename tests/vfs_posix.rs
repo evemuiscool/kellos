@@ -100,3 +100,20 @@ fn file_permissions_on_tmpfs() { permtest("/tmp") }
 
 #[test_case]
 fn file_permissions_on_ext2() { permtest("/disk") }
+
+/// User and mount namespaces, pivot_root and close_range (user/c/nstest.c, which passes
+/// on Linux too), and that nothing it mounted is left once its processes are gone.
+#[test_case]
+fn namespaces() {
+    let before = vfs::mount::mounts().len();
+    for _ in 0..3 {
+        x86_64::instructions::interrupts::without_interrupts(|| *tty::CAPTURE.lock() = Some(Vec::new()));
+        let pid = process::spawn_foreground("/usr/bin/nstest", &["nstest"]).expect("spawn nstest");
+        let st = process::wait_blocking(pid);
+        let out = x86_64::instructions::interrupts::without_interrupts(|| tty::CAPTURE.lock().take().unwrap());
+        let out = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(st, exited(0), "nstest: {}", out);
+        assert!(out.contains("nstest: ok"), "{}", out);
+        assert_eq!(vfs::mount::mounts().len(), before);
+    }
+}

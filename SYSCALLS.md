@@ -26,7 +26,7 @@ reach the same calls: [docs/abi32.md](docs/abi32.md).
 | # | Name | Notes |
 |---|------|-------|
 | 57, 58 | fork, vfork | fork: copy-on-write (writable pages are shared read-only until either side writes, `Shared:` in /proc/meminfo); vfork: the child runs in the parent's memory and the parent sleeps until it execs or exits |
-| 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. Namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
+| 56, 435 | clone, clone3 | threads (`CLONE_THREAD`, which needs `CLONE_SIGHAND` and `CLONE_VM`) and processes; `CLONE_VM`, `CLONE_FILES`, `CLONE_FS` share instead of copying; `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` (parent sleeps until the child execs or exits), `CLONE_PARENT`. `CLONE_NEWUSER` and `CLONE_NEWNS` (see Namespaces); the other namespaces and `CLONE_PIDFD` → `-EINVAL`. `CLONE_SIGHAND` without `CLONE_THREAD` copies the handlers |
 | 59 | execve | From a multi-threaded process: the other threads exit first, and a non-main thread takes over the process's pid. ELF from the filesystem: static (`ET_EXEC`), PIE (`ET_DYN`, loaded at 0x5_5555_4000) or dynamically linked (its `PT_INTERP` dynamic linker loaded in the mmap area and started first; `AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_EXECFN`, `AT_HWCAP`... in the aux vector). Missing interpreter → `-ENOENT`, unusable one → `-ELIBBAD`. Sets the ABI personality from the program's branding (a Kellos note with an unknown ABI version → `-ENOEXEC`). Closes `O_CLOEXEC` fds |
 | 60, 231 | exit, exit_group | `exit` ends one thread, `exit_group` all of them. The process ends (SIGCHLD, wait4) with its last thread; the main thread may exit first |
 | 61 | wait4 | pid -1/0/>0/<-1, `WNOHANG`, `WUNTRACED`, `WCONTINUED`; Linux wait-status encoding; `rusage` gets the child's CPU time |
@@ -96,7 +96,9 @@ chroot and device mknod need their capabilities.
 | 188-199 | *xattr | no extended attributes: get → `-ENODATA`, list → empty, set/remove → `-EOPNOTSUPP` |
 | 221 | fadvise64 | accepted (checks the fd), no effect |
 | 137, 138 | statfs, fstatfs | |
-| 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_REMOUNT`, `MS_BIND`; `MNT_DETACH`, `MNT_FORCE` |
+| 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC` per mount, `MS_REMOUNT` (with `MS_BIND`: this mount only), `MS_BIND` (files too) and `MS_REC`, `MS_MOVE`, `MS_PRIVATE`/`MS_SLAVE` (nothing to do: every mount is private), `MS_UNBINDABLE`; `MS_SHARED` → `-EINVAL`; `MNT_DETACH` (the whole tree), `MNT_FORCE`; 2048 mounts per namespace |
+| 155 | pivot_root | not in the initial mount namespace (`-EINVAL`) |
+| 436 | close_range | `CLOSE_RANGE_UNSHARE`, `CLOSE_RANGE_CLOEXEC` |
 | 22, 293 | pipe, pipe2 | |
 | 284, 290 | eventfd, eventfd2 | `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`; blocking read/write, poll |
 | 283, 286, 287 | timerfd_create, timerfd_settime, timerfd_gettime | `CLOCK_MONOTONIC`/`BOOTTIME`/`REALTIME`; one-shot and periodic, `TFD_TIMER_ABSTIME`; read returns the expiry count (missed periods counted), blocking, poll, epoll |
@@ -126,6 +128,20 @@ past EOF with `SIGBUS`; signal handlers are not run for faults.
 | 149, 150, 151, 152, 325 | mlock, munlock, mlockall, munlockall, mlock2 | `VM_LOCKED`: never swapped out; populated unless `MLOCK_ONFAULT`/`MCL_ONFAULT`; `MCL_FUTURE` accepted but later mappings aren't locked; not inherited by fork |
 
 `/proc/<pid>/maps`, `smaps` and `statm` describe the address space; `/proc/meminfo` has `Mapped:`.
+
+## Namespaces
+| # | Name | Notes |
+|---|------|-------|
+| 272 | unshare | `CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SYSVSEM`; `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_VM` only in a process with one thread |
+| 308 | setns | `/proc/<pid>/ns/{user,mnt}`; pidfds don't exist |
+
+User and mount namespaces, enough for bubblewrap and Steam's container runtime, for any
+user. In a user namespace a process has every capability over what that namespace owns
+(its mounts, files whose owner and group it maps) and none elsewhere; it can mount tmpfs
+and bind mounts. Mounts copied into a less privileged namespace are locked, as on Linux.
+Missing: the other namespaces (pid, net, ipc, uts, cgroup, time), shared mounts, `devpts`
+(so `bwrap --dev` fails; `--dev-bind /dev /dev` works), and the new mount API (`mount_setattr`, `fsopen`, ...).
+The code is in `src/userns.rs` and `src/vfs/mount.rs`, the test `user/c/nstest.c`.
 
 ## System V IPC
 | # | Name | Notes |
@@ -264,7 +280,7 @@ equivalent). Without a BusyBox build everything still works with kellos's own sh
 
 Filesystem extras for BusyBox: `/dev/{null,zero,full,random,urandom,tty,console,kmsg}`
 and `/dev/sd*` (devfs, nodes open through a character-device registry by major/minor),
-`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,task/,ns/}` (`ns/*`: one namespace of each kind, Linux's initial inode numbers), `/proc/self`,
+`/proc/<pid>/{stat,status,cmdline,comm,exe,cwd,root,fd/,task/,ns/}` (`ns/*`: Linux's initial inode numbers; only `user` and `mnt` can be others), `/proc/<pid>/{mounts,mountinfo,uid_map,gid_map,setgroups}`, `/proc/self`,
 `/proc/{stat,loadavg,mounts,devices,filesystems,meminfo,...}`,
 `/etc/{passwd,group,hostname,shells,profile}`.
 

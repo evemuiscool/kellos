@@ -26,7 +26,7 @@
 use super::dentry::{self, d_alloc, d_lookup, DentryRef};
 use super::file::FileRef;
 use super::inode::Link;
-use super::mount::{lookup_mnt, Path};
+use super::mount::{self, lookup_mnt, Path};
 use super::{in_group_or_fsetid, owner_or_capable, permission, InodeRef, Result, SetAttr, MAY_EXEC, MAY_READ, MAY_WRITE};
 use super::{S_ISGID, S_ISUID, S_ISVTX, S_IXGRP};
 use super::{O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_PATH, O_RDONLY, O_TRUNC};
@@ -59,10 +59,7 @@ fn dotdot(p: &Path, root: &Path) -> Path {
     loop {
         if cur.same(root) { return cur; }
         if cur.is_mount_root() {
-            match (&cur.mnt.parent, &cur.mnt.mountpoint) {
-                (Some(pm), Some(mp)) => { cur = Path { mnt: pm.clone(), dentry: mp.clone() }; continue; }
-                _ => return cur,
-            }
+            match cur.mnt.attached_at() { Some(at) => { cur = at; continue; } None => return cur }
         }
         break;
     }
@@ -204,7 +201,7 @@ pub fn open(root: &Path, start: &Path, path: &str, flags: u32, mode: u32) -> Res
             match child.dentry.inode() {
                 None => {
                     if trailing { return Err(EISDIR); }
-                    dinode.sb.check_writable()?;
+                    dir.check_writable()?;
                     permission(&dinode, MAY_WRITE | MAY_EXEC)?;
                     let i = dinode.ops.create(&dinode, &last, mode & !umask() & 0o7777)?;
                     let owned = init_owner(&dinode, &i);
@@ -240,7 +237,7 @@ pub fn open(root: &Path, start: &Path, path: &str, flags: u32, mode: u32) -> Res
         // The creator may open what it just made whatever its mode (open("f", O_CREAT|O_RDWR, 0)).
         if !created { permission(&inode, mask)?; }
         if flags & super::O_NOATIME != 0 && !owner_or_capable(&inode) { return Err(EPERM); }
-        if acc != O_RDONLY && (inode.is_reg() || inode.is_dir()) { inode.sb.check_writable()?; }
+        if acc != O_RDONLY && (inode.is_reg() || inode.is_dir()) { target.check_writable()?; }
         if flags & O_TRUNC != 0 && acc != O_RDONLY && inode.is_reg() && !created {
             truncate(&inode, 0)?;
             let _g = inode.lock.lock();
@@ -258,6 +255,7 @@ pub fn open_path(p: Path, flags: u32) -> Result<FileRef> {
         Arc::new(PathOnly)
     } else {
         match inode.mode() & S_IFMT {
+            S_IFCHR | S_IFBLK if p.mnt.has(mount::MS_NODEV) => return Err(EACCES),
             S_IFCHR => super::chrdev::open_fops(inode.meta.lock().rdev)?,
             S_IFBLK => super::bdev::open_fops(inode.meta.lock().rdev)?,
             S_IFIFO => super::pipefs::fifo_fops(),
@@ -296,19 +294,19 @@ pub fn truncate(inode: &InodeRef, size: u64) -> Result<()> {
 /// by someone not in the file's group and without CAP_FSETID drops set-group-ID; chown
 /// of a non-directory drops set-user-ID, and set-group-ID if group-executable.
 pub fn may_setattr(inode: &InodeRef, attr: &mut SetAttr, now: bool) -> Result<()> {
-    use crate::cred::{with_current_cred, CAP_CHOWN};
+    use crate::cred::{with_file_cred, CAP_CHOWN};
     let (mode, uid, gid) = { let m = inode.meta.lock(); (m.mode, m.uid, m.gid) };
     let chown = attr.uid.is_some() || attr.gid.is_some();
     let (nuid, ngid) = (attr.uid.unwrap_or(uid), attr.gid.unwrap_or(gid));
     if chown {
-        let ok = with_current_cred(|c, caps| {
+        let ok = with_file_cred(uid, gid, |c, caps| {
             caps & 1 << CAP_CHOWN != 0 || (nuid == uid && c.fsuid == uid && (ngid == gid || c.in_group(ngid)))
         });
         if !ok { return Err(EPERM); }
     }
     if let Some(m) = attr.mode.as_mut() {
         if !owner_or_capable(inode) { return Err(EPERM); }
-        if *m & S_ISGID != 0 && !in_group_or_fsetid(ngid) { *m &= !S_ISGID; }
+        if *m & S_ISGID != 0 && !in_group_or_fsetid(uid, ngid) { *m &= !S_ISGID; }
     }
     if attr.atime.is_some() || attr.mtime.is_some() {
         if !owner_or_capable(inode) {
@@ -336,7 +334,7 @@ fn init_owner(dir: &InodeRef, i: &InodeRef) -> Result<()> {
     let mut nmode = mode;
     if super::is_dir(mode) {
         if dmode & S_ISGID != 0 { nmode |= S_ISGID; }
-    } else if mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP && !in_group_or_fsetid(ngid) {
+    } else if mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP && !in_group_or_fsetid(fsuid, ngid) {
         nmode &= !S_ISGID;
     }
     if (nmode, fsuid, ngid) == (mode, uid, gid) { return Ok(()); }
@@ -349,8 +347,8 @@ fn may_delete(dir: &InodeRef, victim: &InodeRef) -> Result<()> {
     permission(dir, MAY_WRITE | MAY_EXEC)?;
     let (dmode, duid) = { let m = dir.meta.lock(); (m.mode, m.uid) };
     if dmode & S_ISVTX != 0 {
-        let vuid = victim.meta.lock().uid;
-        let ok = crate::cred::with_current_cred(|c, caps| {
+        let (vuid, vgid) = { let m = victim.meta.lock(); (m.uid, m.gid) };
+        let ok = crate::cred::with_file_cred(vuid, vgid, |c, caps| {
             c.fsuid == vuid || c.fsuid == duid || caps & 1 << crate::cred::CAP_FOWNER != 0
         });
         if !ok { return Err(EPERM); }
@@ -381,9 +379,9 @@ fn with_parent<R>(root: &Path, start: &Path, path: &str, dot_err: i64,
 }
 
 pub fn mkdir(root: &Path, start: &Path, path: &str, mode: u32) -> Result<()> {
-    let r = with_parent(root, start, path, EEXIST, |_dir, dinode, name, child, _| {
+    let r = with_parent(root, start, path, EEXIST, |dir, dinode, name, child, _| {
         if child.dentry.inode().is_some() { return Err(EEXIST); }
-        dinode.sb.check_writable()?;
+        dir.check_writable()?;
         permission(dinode, MAY_WRITE | MAY_EXEC)?;
         let i = dinode.ops.mkdir(dinode, name, mode & !umask() & 0o7777)?;
         let owned = init_owner(dinode, &i);
@@ -398,10 +396,10 @@ pub fn mknod(root: &Path, start: &Path, path: &str, mode: u32, dev: u64) -> Resu
     let ty = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT };
     if !matches!(ty, S_IFREG | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK) { return Err(if ty == S_IFDIR { EPERM } else { EINVAL }); }
     if matches!(ty, S_IFCHR | S_IFBLK) && !crate::cred::capable(crate::cred::CAP_MKNOD) { return Err(EPERM); }
-    with_parent(root, start, path, EEXIST, |_dir, dinode, name, child, trailing| {
+    with_parent(root, start, path, EEXIST, |dir, dinode, name, child, trailing| {
         if child.dentry.inode().is_some() { return Err(EEXIST); }
         if trailing { return Err(ENOENT); }
-        dinode.sb.check_writable()?;
+        dir.check_writable()?;
         permission(dinode, MAY_WRITE | MAY_EXEC)?;
         let perm = mode & !umask() & 0o7777;
         let i = if ty == S_IFREG { dinode.ops.create(dinode, name, perm)? } else { dinode.ops.mknod(dinode, name, ty | perm, dev)? };
@@ -415,10 +413,10 @@ pub fn mknod(root: &Path, start: &Path, path: &str, mode: u32, dev: u64) -> Resu
 pub fn symlink(root: &Path, start: &Path, target: &str, path: &str) -> Result<()> {
     if target.is_empty() { return Err(ENOENT); }
     if target.len() >= PATH_MAX { return Err(ENAMETOOLONG); }
-    with_parent(root, start, path, EEXIST, |_dir, dinode, name, child, trailing| {
+    with_parent(root, start, path, EEXIST, |dir, dinode, name, child, trailing| {
         if child.dentry.inode().is_some() { return Err(EEXIST); }
         if trailing { return Err(ENOENT); }
-        dinode.sb.check_writable()?;
+        dir.check_writable()?;
         permission(dinode, MAY_WRITE | MAY_EXEC)?;
         let i = dinode.ops.symlink(dinode, name, target)?;
         let owned = init_owner(dinode, &i);
@@ -437,7 +435,7 @@ pub fn link(root: &Path, old: &Path, nstart: &Path, newpath: &str) -> Result<()>
         if child.dentry.inode().is_some() { return Err(EEXIST); }
         if trailing { return Err(ENOENT); }
         if target.nlink() == 0 { return Err(ENOENT); } // unlinked already
-        dinode.sb.check_writable()?;
+        dir.check_writable()?;
         permission(dinode, MAY_WRITE | MAY_EXEC)?;
         dinode.ops.link(dinode, name, &target)?;
         child.dentry.instantiate(target.clone());
@@ -448,17 +446,19 @@ pub fn link(root: &Path, old: &Path, nstart: &Path, newpath: &str) -> Result<()>
 // ---------------- removing names ----------------
 
 pub fn unlink(root: &Path, start: &Path, path: &str) -> Result<()> {
-    let victim = with_parent(root, start, path, EISDIR, |_dir, dinode, name, child, trailing| {
+    let victim = with_parent(root, start, path, EISDIR, |dir, dinode, name, child, trailing| {
         let v = child.dentry.inode().ok_or(ENOENT)?;
         if v.is_dir() { return Err(EISDIR); }
         if trailing { return Err(ENOTDIR); }
-        if child.dentry.is_mountpoint() { return Err(EBUSY); }
-        dinode.sb.check_writable()?;
+        // (`child` is on another mount if a file is mounted on the name.)
+        if !Arc::ptr_eq(&child.mnt, &dir.mnt) || mount::busy(&child.dentry) { return Err(EBUSY); }
+        dir.check_writable()?;
         may_delete(dinode, &v)?;
         dinode.ops.unlink(dinode, name, &v)?;
         dentry::d_delete(&child.dentry);
         Ok((v, child.dentry.clone()))
     })?;
+    mount::detach_from(&victim.1);
     drop(victim); // possibly the last reference: frees the file (outside the dir lock)
     Ok(())
 }
@@ -482,8 +482,8 @@ pub fn rmdir(root: &Path, start: &Path, path: &str) -> Result<()> {
         };
         let v = d.inode().ok_or(ENOENT)?;
         if !v.is_dir() { return Err(ENOTDIR); }
-        if d.is_mountpoint() { return Err(EBUSY); }
-        dinode.sb.check_writable()?;
+        if mount::busy(&d) { return Err(EBUSY); }
+        dir.check_writable()?;
         may_delete(&dinode, &v)?;
         let _vg = v.lock.lock();
         dinode.ops.rmdir(&dinode, &last, &v)?;
@@ -491,13 +491,14 @@ pub fn rmdir(root: &Path, start: &Path, path: &str) -> Result<()> {
         drop(_vg);
         (v, d)
     };
+    mount::detach_from(&victim.1);
     drop(victim);
     Ok(())
 }
 
 // ---------------- rename ----------------
 
-fn is_ancestor(anc: &DentryRef, d: &DentryRef) -> bool {
+pub(super) fn is_ancestor(anc: &DentryRef, d: &DentryRef) -> bool {
     let mut cur = Some(d.clone());
     while let Some(c) = cur {
         if Arc::ptr_eq(&c, anc) { return true; }
@@ -516,7 +517,7 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     }
     if !Arc::ptr_eq(&odir.mnt, &ndir.mnt) { return Err(EXDEV); }
     let (oi, ni) = (odir.inode(), ndir.inode());
-    oi.sb.check_writable()?;
+    odir.check_writable()?;
     let same_dir = Arc::ptr_eq(&oi, &ni);
     let _rl = if same_dir { None } else { Some(oi.sb.rename_lock.lock()) };
     // If one directory is inside the other, the outer one first, as unlink and rmdir lock
@@ -542,7 +543,7 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     };
     let dst = nd.inode();
     if (otrail || ntrail) && !src.is_dir() { return Err(ENOTDIR); }
-    if od.is_mountpoint() || nd.is_mountpoint() { return Err(EBUSY); }
+    if mount::busy(&od) || mount::busy(&nd) { return Err(EBUSY); }
     // Permissions (Linux's vfs_rename): the source name goes, the target name is made or
     // replaced, and a directory moving to another parent gets a new "..".
     may_delete(&oi, &src)?;
@@ -589,6 +590,8 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     dentry::d_move(&od, &ndir.dentry, &nname);
     drop(_g2);
     drop(_g1);
+    drop(_rl);
+    mount::detach_from(&nd);
     drop(dst); // a replaced file may be freed now, outside the locks
     Ok(())
 }

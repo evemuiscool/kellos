@@ -150,8 +150,8 @@ impl Stat {
         put(88, self.mtime.sec as u64); put(96, self.mtime.nsec as u64);
         put(104, self.ctime.sec as u64); put(112, self.ctime.nsec as u64);
         b[24..28].copy_from_slice(&self.mode.to_le_bytes());
-        b[28..32].copy_from_slice(&self.uid.to_le_bytes());
-        b[32..36].copy_from_slice(&self.gid.to_le_bytes());
+        b[28..32].copy_from_slice(&crate::userns::shown_uid(self.uid).to_le_bytes());
+        b[32..36].copy_from_slice(&crate::userns::shown_gid(self.gid).to_le_bytes());
         b
     }
 
@@ -161,8 +161,8 @@ impl Stat {
         b[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // stx_mask = STATX_BASIC_STATS
         b[4..8].copy_from_slice(&(self.blksize as u32).to_le_bytes());
         b[16..20].copy_from_slice(&(self.nlink as u32).to_le_bytes());
-        b[20..24].copy_from_slice(&self.uid.to_le_bytes());
-        b[24..28].copy_from_slice(&self.gid.to_le_bytes());
+        b[20..24].copy_from_slice(&crate::userns::shown_uid(self.uid).to_le_bytes());
+        b[24..28].copy_from_slice(&crate::userns::shown_gid(self.gid).to_le_bytes());
         b[28..30].copy_from_slice(&(self.mode as u16).to_le_bytes());
         b[32..40].copy_from_slice(&self.ino.to_le_bytes());
         b[40..48].copy_from_slice(&self.size.to_le_bytes());
@@ -216,7 +216,7 @@ impl StatFs {
 pub fn permission(inode: &Inode, mask: u32) -> Result<()> {
     if mask & (MAY_READ | MAY_WRITE | MAY_EXEC) == 0 { return Ok(()); }
     let (mode, uid, gid) = { let m = inode.meta.lock(); (m.mode, m.uid, m.gid) };
-    crate::cred::with_current_cred(|c, caps| access_allowed(c, caps, mode, uid, gid, mask))
+    crate::cred::with_file_cred(uid, gid, |c, caps| access_allowed(c, caps, mode, uid, gid, mask))
 }
 
 /// Linux's generic_permission for credentials `c` with effective capabilities `caps`
@@ -238,14 +238,14 @@ pub fn access_allowed(c: &crate::cred::Cred, caps: u64, mode: u32, uid: u32, gid
 /// Does the current process own `inode`, or have CAP_FOWNER (Linux's
 /// inode_owner_or_capable)? Changing modes and times, O_NOATIME and the sticky bit go by it.
 pub fn owner_or_capable(inode: &Inode) -> bool {
-    let uid = inode.meta.lock().uid;
-    crate::cred::with_current_cred(|c, caps| c.fsuid == uid || caps & 1 << crate::cred::CAP_FOWNER != 0)
+    let (uid, gid) = { let m = inode.meta.lock(); (m.uid, m.gid) };
+    crate::cred::with_file_cred(uid, gid, |c, caps| c.fsuid == uid || caps & 1 << crate::cred::CAP_FOWNER != 0)
 }
 
-/// Is the current process in group `gid`, or has CAP_FSETID? Otherwise chmod and file
-/// creation drop the set-group-ID bit.
-pub fn in_group_or_fsetid(gid: u32) -> bool {
-    crate::cred::with_current_cred(|c, caps| c.in_group(gid) || caps & 1 << crate::cred::CAP_FSETID != 0)
+/// Is the current process in group `gid` (to be the group of a file owned by `uid`), or
+/// has CAP_FSETID? Otherwise chmod and file creation drop the set-group-ID bit.
+pub fn in_group_or_fsetid(uid: u32, gid: u32) -> bool {
+    crate::cred::with_file_cred(uid, gid, |c, caps| c.in_group(gid) || caps & 1 << crate::cred::CAP_FSETID != 0)
 }
 
 /// A write or truncation by someone without CAP_FSETID clears the set-user-ID bit, and
@@ -256,7 +256,8 @@ pub fn kill_suid(inode: &InodeRef) -> Result<()> {
     if !is_reg(mode) { return Ok(()); }
     let mut kill = mode & S_ISUID;
     if mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP { kill |= S_ISGID; }
-    if kill == 0 || crate::cred::capable(crate::cred::CAP_FSETID) { return Ok(()); }
+    let (uid, gid) = { let m = inode.meta.lock(); (m.uid, m.gid) };
+    if kill == 0 || crate::cred::with_file_cred(uid, gid, |_, caps| caps & 1 << crate::cred::CAP_FSETID != 0) { return Ok(()); }
     inode.ops.setattr(inode, &SetAttr { mode: Some(mode & !kill), ..Default::default() })
 }
 

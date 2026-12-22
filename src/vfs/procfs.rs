@@ -15,7 +15,7 @@
 //! held (2), or both (3), like Linux's.
 use super::file::{DirFile, File, FileOps};
 use super::inode::{InodeMeta, InodeOps, Link};
-use super::mount::{self, Path};
+use super::mount;
 use super::{FileSystem, FileSystemType, Inode, InodeRef, Result, StatFs, SuperBlock, Timespec};
 use super::{S_IFDIR, S_IFLNK, S_IFREG};
 use crate::process::{self, Pid};
@@ -67,7 +67,8 @@ fn drop_caches(buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "maps", "mounts", "ns", "root", "smaps", "stat", "statm", "status", "task"];
+const PID_FILES: &[&str] = &["cmdline", "comm", "cwd", "exe", "fd", "gid_map", "maps", "mountinfo", "mounts", "ns", "root", "setgroups", "smaps",
+    "stat", "statm", "status", "task", "uid_map"];
 
 #[derive(Clone, Copy)]
 enum Node {
@@ -107,14 +108,30 @@ const ASOUND: &[(&str, Gen)] = &[
 /// /proc/sysvipc.
 const SYSVIPC: &[(&str, Gen)] = &[("sem", crate::ipc::sem::proc_sem), ("shm", crate::ipc::shm::proc_shm)];
 
-/// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). There is one
-/// namespace of each kind; the numbers are Linux's for the initial namespaces.
+/// /proc/<pid>/ns entries: (name, type shown by readlink, inode number). The numbers are
+/// Linux's for the initial namespaces; only "mnt" and "user" have others (`ns_ref`).
 const NAMESPACES: &[(&str, &str, u64)] = &[
-    ("cgroup", "cgroup", 0xEFFF_FFFB), ("ipc", "ipc", 0xEFFF_FFFF), ("mnt", "mnt", 0xF000_0000),
+    ("cgroup", "cgroup", 0xEFFF_FFFB), ("ipc", "ipc", 0xEFFF_FFFF), ("mnt", "mnt", mount::INIT_MNT_INO),
     ("net", "net", 0xF000_0098), ("pid", "pid", 0xEFFF_FFFC), ("pid_for_children", "pid", 0xEFFF_FFFC),
-    ("time", "time", 0xEFFF_FFFA), ("time_for_children", "time", 0xEFFF_FFFA), ("user", "user", 0xEFFF_FFFD),
+    ("time", "time", 0xEFFF_FFFA), ("time_for_children", "time", 0xEFFF_FFFA), ("user", "user", crate::userns::INIT_USER_INO),
     ("uts", "uts", 0xEFFF_FFFE),
 ];
+
+/// The namespace a /proc/<pid>/ns file stands for.
+#[derive(Clone)]
+pub enum NsRef { User(crate::userns::Ns), Mnt(Option<Arc<mount::MntNs>>), Other }
+
+/// Entry `i` of `NAMESPACES` for process `pid`: the namespace and its inode number.
+fn ns_ref(pid: Pid, i: usize) -> Result<(NsRef, u64)> {
+    Ok(match NAMESPACES[i].0 {
+        "user" => { let n = process::user_ns(pid).ok_or(ENOENT)?; let ino = crate::userns::ino(&n); (NsRef::User(n), ino) }
+        "mnt" => { let n = process::mnt_ns(pid).ok_or(ENOENT)?; let ino = mount::ino_of(&n); (NsRef::Mnt(n), ino) }
+        _ => (NsRef::Other, NAMESPACES[i].2),
+    })
+}
+
+/// The namespace an open file stands for, if it is one from /proc/<pid>/ns.
+pub fn ns_of_file(f: &File) -> Option<NsRef> { f.inode.ops.as_any().downcast_ref::<nsfs::Ops>().map(|o| o.0.clone()) }
 
 /// The namespace files /proc/<pid>/ns/* lead to (Linux's nsfs): what stat() sees.
 mod nsfs {
@@ -125,8 +142,9 @@ mod nsfs {
     use alloc::sync::Arc;
 
     const NSFS_MAGIC: u64 = 0x6e73_6673;
-    struct Ops;
-    /// Opening one (setns() would take it) gives an empty file.
+    /// Keeps the namespace alive while the file is open.
+    pub struct Ops(pub super::NsRef);
+    /// Opening one gives an empty file, for setns().
     struct NsFile;
     impl super::super::FileOps for NsFile {
         fn read(&self, _f: &super::super::File, _b: &mut [u8], _p: &mut u64) -> Result<usize> { Ok(0) }
@@ -143,13 +161,13 @@ mod nsfs {
     }
     static MNT: spin::Once<Arc<Mount>> = spin::Once::new();
 
-    pub fn path(ino: u64, name: &str) -> Path {
+    pub fn path(ns: super::NsRef, ino: u64, name: &str) -> Path {
         let m = MNT.call_once(|| {
             let sb = SuperBlock::new(mount::anon_dev(), "nsfs", NSFS_MAGIC, 4096, 0, "nsfs", Box::new(NsFs));
-            let root = Inode::new(&sb, 1, InodeMeta { mode: S_IFDIR | 0o555, nlink: 2, ..Default::default() }, Box::new(Ops), None);
+            let root = Inode::new(&sb, 1, InodeMeta { mode: S_IFDIR | 0o555, nlink: 2, ..Default::default() }, Box::new(Ops(super::NsRef::Other)), None);
             mount::kern_mount(sb, root)
         });
-        let inode: InodeRef = Inode::new(&m.sb, ino, InodeMeta { mode: S_IFREG | 0o444, nlink: 1, ..Default::default() }, Box::new(Ops), None);
+        let inode: InodeRef = Inode::new(&m.sb, ino, InodeMeta { mode: S_IFREG | 0o444, nlink: 1, ..Default::default() }, Box::new(Ops(ns)), None);
         Path { mnt: m.clone(), dentry: Dentry::new_anon(&m.sb, Some(m.root.clone()), name, inode) }
     }
 }
@@ -190,7 +208,7 @@ fn make(sb: &Arc<SuperBlock>, n: Node) -> InodeRef {
         Node::PidFile(_, i) if matches!(PID_FILES[i], "cwd" | "exe" | "root") => S_IFLNK | 0o777,
         Node::PidFile(_, i) if PID_FILES[i] == "fd" => S_IFDIR | 0o500,
         Node::PidFile(_, i) if PID_FILES[i] == "task" => S_IFDIR | 0o555,
-        Node::PidFile(_, i) if PID_FILES[i] == "comm" => S_IFREG | 0o644,
+        Node::PidFile(_, i) if matches!(PID_FILES[i], "comm" | "uid_map" | "gid_map" | "setgroups") => S_IFREG | 0o644,
         Node::Static(_) | Node::PidFile(..) | Node::NetFile(_) | Node::AsoundFile(_) | Node::SysvipcFile(_) => S_IFREG | 0o444,
     };
     // A process's files belong to its effective uid and gid (like Linux for a dumpable
@@ -251,6 +269,43 @@ impl FileOps for CommFile {
         let n = buf.iter().position(|&b| b == 0 || b == b'\n').unwrap_or(buf.len()).min(15);
         let name = String::from_utf8_lossy(&buf[..n]).into_owned();
         process::with_sched(|s| s.procs.get_mut(&self.0).map(|p| p.name = name)).ok_or(ESRCH)?;
+        Ok(buf.len())
+    }
+    fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
+        super::file::SnapshotFile(|| Vec::new()).llseek(f, pos, off, whence)
+    }
+}
+
+/// /proc/<pid>/{uid_map,gid_map,setgroups}: of the user namespace the process was in
+/// when the file was opened, written with the rights of whoever opened it.
+struct MapFile { name: &'static str, ns: Option<crate::userns::Ns>, opener: (crate::cred::Cred, u64) }
+
+impl FileOps for MapFile {
+    fn open(&self, f: &File) -> Result<()> {
+        use crate::cred::Which;
+        use crate::userns::{show_map, show_setgroups};
+        let ns = self.ns.as_ref().ok_or(ESRCH)?;
+        let text = match self.name {
+            "uid_map" => show_map(ns, Which::User, &self.opener.0.ns),
+            "gid_map" => show_map(ns, Which::Group, &self.opener.0.ns),
+            _ => String::from(show_setgroups(ns)),
+        };
+        *f.private.lock() = Some(Box::new(text.into_bytes()));
+        Ok(())
+    }
+    fn read(&self, f: &File, buf: &mut [u8], pos: &mut u64) -> Result<usize> { super::file::SnapshotFile(|| Vec::new()).read(f, buf, pos) }
+    fn write(&self, _f: &File, buf: &[u8], pos: &mut u64) -> Result<usize> {
+        use crate::cred::Which;
+        use crate::userns::{current, write_map, write_setgroups};
+        // All of it in one write.
+        if *pos != 0 || buf.len() >= 4096 { return Err(EINVAL); }
+        let (ns, (cred, caps)) = (self.ns.as_ref().ok_or(ESRCH)?, &self.opener);
+        match self.name {
+            "uid_map" => write_map(ns, Which::User, buf, &current(), cred, *caps)?,
+            "gid_map" => write_map(ns, Which::Group, buf, &current(), cred, *caps)?,
+            _ => write_setgroups(ns, buf, cred, *caps)?,
+        }
+        *pos += buf.len() as u64;
         Ok(buf.len())
     }
     fn llseek(&self, f: &File, pos: &mut u64, off: i64, whence: u32) -> Result<u64> {
@@ -367,7 +422,7 @@ impl InodeOps for ProcOps {
         match self.0 {
             Node::SelfLink => Ok(Link::Path(format!("{}", process::with_current(|p| p.tgid)))),
             Node::Fd(p, fd) => Ok(Link::Jump(process::fd_file(p, fd).ok_or(ENOENT)?.path.clone())),
-            Node::Ns(_, i) => Ok(Link::Jump(nsfs::path(NAMESPACES[i].2, NAMESPACES[i].1))),
+            Node::Ns(p, i) => { let (ns, ino) = ns_ref(p, i)?; Ok(Link::Jump(nsfs::path(ns, ino, NAMESPACES[i].1))) }
             Node::PidFile(p, i) => match PID_FILES[i] {
                 "exe" => process::exe_path(p).map(Link::Jump).ok_or(ENOENT),
                 "cwd" => process::fs_context(p).map(|f| Link::Jump(f.cwd)).ok_or(ENOENT),
@@ -379,7 +434,7 @@ impl InodeOps for ProcOps {
     }
 
     fn readlink(&self, inode: &InodeRef) -> Result<String> {
-        if let Node::Ns(_, i) = self.0 { return Ok(format!("{}:[{}]", NAMESPACES[i].1, NAMESPACES[i].2)); }
+        if let Node::Ns(p, i) = self.0 { return Ok(format!("{}:[{}]", NAMESPACES[i].1, ns_ref(p, i)?.1)); }
         match self.get_link(inode)? {
             Link::Path(s) => Ok(s),
             Link::Jump(p) => Ok(mount::d_path(&p, &super::current_root())),
@@ -394,6 +449,10 @@ impl InodeOps for ProcOps {
             Node::SysFile(i) => Arc::new(SysFile(i)),
             Node::NetFile(i) => Arc::new(GenFile(Box::new(move || Ok(crate::net::procnet::generate(crate::net::procnet::FILES[i]))))),
             Node::PidFile(p, i) if PID_FILES[i] == "comm" => Arc::new(CommFile(p)),
+            Node::PidFile(p, i) if matches!(PID_FILES[i], "uid_map" | "gid_map" | "setgroups") => {
+                let opener = process::with_current(|c| (c.cred.clone(), c.caps[0]));
+                Arc::new(MapFile { name: PID_FILES[i], ns: process::user_ns(p), opener })
+            }
             Node::PidFile(p, i) => {
                 let name = PID_FILES[i];
                 Arc::new(GenFile(Box::new(move || pid_file(p, name))))
@@ -406,12 +465,22 @@ impl InodeOps for ProcOps {
     fn as_any(&self) -> &dyn core::any::Any { self }
 }
 
+/// A process's four user ids and four group ids as the reader's user namespace has them.
+fn shown_ids(ids: &[u32; 8]) -> [u32; 8] {
+    use crate::cred::Which;
+    let ns = crate::userns::current();
+    core::array::from_fn(|i| crate::userns::shown(&ns, if i < 4 { Which::User } else { Which::Group }, ids[i]))
+}
+
 fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
     let p = process::proc_info(pid).ok_or(ENOENT)?;
     Ok(match name {
         "cmdline" => p.cmdline,
         "comm" => format!("{}\n", p.name).into_bytes(),
-        "mounts" => mounts(),
+        "mounts" | "mountinfo" => {
+            let (ns, fs) = (process::mnt_ns(pid).ok_or(ENOENT)?, process::fs_context(pid).ok_or(EINVAL)?);
+            mount::show(mount::ino_of(&ns), &fs.root, name == "mountinfo").into_bytes()
+        }
         "maps" => crate::mm::proc_maps(pid, false).unwrap_or_default(),
         "smaps" => crate::mm::proc_maps(pid, true).unwrap_or_default(),
         // size resident shared text lib data dt (pages)
@@ -423,12 +492,12 @@ fn pid_file(pid: Pid, name: &str) -> Result<Vec<u8>> {
             if p.kernel_thread { 0x0020_0000 } else { 0 }, // PF_KTHREAD
             p.cpu_ticks, p.threads.max(1), p.start_tick, p.vm_kb * 1024, p.mem_kb / 4, p.cpu, // field 39: processor
         ).into_bytes(),
-        "status" => format!(
+        "status" => { let ids = shown_ids(&p.ids); format!(
             "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nKthread:\t{}\nAbi:\t{}\n",
             p.name, match p.state { 'R' => "R (running)", 'Z' => "Z (zombie)", 'D' => "D (disk sleep)", 'T' => "T (stopped)", _ => "S (sleeping)" },
-            p.tgid, p.pid, p.ppid, p.ids[0], p.ids[1], p.ids[2], p.ids[3], p.ids[4], p.ids[5], p.ids[6], p.ids[7],
+            p.tgid, p.pid, p.ppid, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
             p.vm_kb, p.mem_kb, p.threads.max(1), p.no_new_privs as u8, p.seccomp.0, p.seccomp.1, p.kernel_thread as u8, p.abi.name(),
-        ).into_bytes(),
+        ).into_bytes() }
         _ => return Err(ENOENT),
     })
 }
@@ -499,16 +568,10 @@ fn loadavg() -> Vec<u8> {
     format!("0.00 0.00 0.00 {}/{} {}\n", running, infos.len().saturating_sub(1), last).into_bytes()
 }
 
-/// /proc/mounts from the mount table, paths as seen from the caller's root.
+/// /proc/mounts: the caller's.
 pub fn mounts() -> Vec<u8> {
-    let root = super::current_root();
-    let mut s = String::new();
-    for m in mount::mounts() {
-        let at = Path { mnt: m.clone(), dentry: m.root.clone() };
-        let ro = m.sb.read_only() || m.flags.load(core::sync::atomic::Ordering::Relaxed) & mount::MS_RDONLY != 0;
-        s += &format!("{} {} {} {} 0 0\n", m.sb.source, mount::d_path(&at, &root), m.sb.fs_type, if ro { "ro" } else { "rw" });
-    }
-    s.into_bytes()
+    let ns = process::try_with_current(|p| p.mnt_ns.clone()).flatten();
+    mount::show(mount::ino_of(&ns), &super::current_root(), false).into_bytes()
 }
 
 fn filesystems() -> Vec<u8> {

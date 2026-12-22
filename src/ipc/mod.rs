@@ -88,8 +88,8 @@ impl NewPerm {
         // key, uid, gid, cuid, cgid, mode: at the same places in both layouts (the mode
         // is 16 bits wide in the 32-bit one).
         let w: [u32; 6] = crate::syscall::read_user(ptr)?;
-        if w[1] == u32::MAX || w[2] == u32::MAX { return Err(EINVAL); }
-        Ok(NewPerm { uid: w[1], gid: w[2], mode: w[5] & 0xffff })
+        let (uid, gid) = (crate::userns::arg(cred::Which::User, w[1])?, crate::userns::arg(cred::Which::Group, w[2])?);
+        Ok(NewPerm { uid, gid, mode: w[5] & 0xffff })
     }
 }
 
@@ -163,7 +163,8 @@ impl Enc {
     fn time(&mut self, v: u64) -> &mut Enc { self.b.extend_from_slice(&v.to_le_bytes()); self }
     /// struct ipc64_perm.
     fn perm(&mut self, p: &Perm) -> &mut Enc {
-        for v in [p.key as u32, p.uid, p.gid, p.cuid, p.cgid, p.mode, p.id as u32 >> SLOT_BITS] { self.int(v); }
+        let (u, g) = (crate::userns::shown_uid, crate::userns::shown_gid);
+        for v in [p.key as u32, u(p.uid), g(p.gid), u(p.cuid), g(p.cgid), p.mode, p.id as u32 >> SLOT_BITS] { self.int(v); }
         if self.wide { self.int(0); }
         self.long(0).long(0)
     }

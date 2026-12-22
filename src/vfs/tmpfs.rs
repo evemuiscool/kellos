@@ -326,7 +326,10 @@ impl FileSystemType for TmpfsType {
     fn mount(&self, source: &str, flags: u64, data: &str) -> Result<(Arc<SuperBlock>, InodeRef)> {
         // mode=NNNN (octal) sets the root directory's permissions.
         let mode = data.split(',').find_map(|o| o.strip_prefix("mode=")).and_then(|m| u32::from_str_radix(m, 8).ok()).unwrap_or(0o1777);
-        Ok(new_instance(source, flags, mode))
+        let (sb, root) = new_instance(source, flags, mode);
+        // The root directory belongs to whoever mounts it.
+        crate::cred::with_current_cred(|c, _| { let mut m = root.meta.lock(); m.uid = c.fsuid; m.gid = c.fsgid; });
+        Ok((sb, root))
     }
 }
 

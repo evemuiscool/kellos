@@ -198,6 +198,10 @@ pub mod nr {
     pub const CREAT: u64 = 85;
     pub const STATX: u64 = 332;
     pub const CHROOT: u64 = 161;
+    pub const PIVOT_ROOT: u64 = 155;
+    pub const UNSHARE: u64 = 272;
+    pub const SETNS: u64 = 308;
+    pub const CLOSE_RANGE: u64 = 436;
     pub const MKNODAT: u64 = 259;
     pub const FALLOCATE: u64 = 285;
     pub const MOUNT: u64 = 165;
@@ -634,6 +638,8 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::SETPRIORITY | nr::SETRLIMIT | nr::MEMBARRIER => Ok(0),
         nr::SET_ROBUST_LIST => if a1 != 24 { Err(EINVAL) } else { process::with_current(|p| p.robust_list = a0); Ok(0) },
         nr::GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
+        nr::UNSHARE => process::unshare(a0),
+        nr::SETNS => process::setns(a0, a1),
         nr::SCHED_SETAFFINITY => Ok(0), // accepted, not enforced
         // Scheduling policies: everything runs as SCHED_OTHER; setting one is accepted.
         nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM => if (a0 as i64) < 0 { Err(EINVAL) } else { Ok(0) },
@@ -785,10 +791,10 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
         nr::GETPGRP => Ok(process::with_current(|p| p.pgid)),
         nr::GETPGID => sys_getpgid(a0),
         nr::SETPGID => sys_setpgid(a0, a1),
-        nr::GETUID => Ok(process::with_current(|p| p.cred.uid) as u64),
-        nr::GETEUID => Ok(process::with_current(|p| p.cred.euid) as u64),
-        nr::GETGID => Ok(process::with_current(|p| p.cred.gid) as u64),
-        nr::GETEGID => Ok(process::with_current(|p| p.cred.egid) as u64),
+        nr::GETUID => Ok(crate::userns::shown_uid(process::with_current(|p| p.cred.uid)) as u64),
+        nr::GETEUID => Ok(crate::userns::shown_uid(process::with_current(|p| p.cred.euid)) as u64),
+        nr::GETGID => Ok(crate::userns::shown_gid(process::with_current(|p| p.cred.gid)) as u64),
+        nr::GETEGID => Ok(crate::userns::shown_gid(process::with_current(|p| p.cred.egid)) as u64),
         nr::FORK => process::fork(f),
         // A real vfork: the child borrows the parent's memory (and stack) until it execs
         // or exits, and the parent waits. Programs count on writes the child makes
@@ -1014,7 +1020,7 @@ pub fn sys_waitid(which: u64, id: u64, info: u64, options: u64, rusage: u64, nar
         if rusage != 0 { write_rusage(rusage, w.ticks, narrow_usage)?; }
         let (code, status) = wait_code(w.status);
         head = [signal::SIGCHLD as u32, 0, code]; // si_signo, si_errno, si_code
-        rest = [w.pid as u32, w.uid, status]; // si_pid, si_uid, si_status
+        rest = [w.pid as u32, crate::userns::shown_uid(w.uid), status]; // si_pid, si_uid, si_status
     }
     if info != 0 {
         write_user(info, head)?;

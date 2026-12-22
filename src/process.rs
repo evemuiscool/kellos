@@ -295,6 +295,9 @@ pub struct Process {
     pub pdeath_sig: u8,
     /// User and group ids (see `cred`).
     pub cred: crate::cred::Cred,
+    /// The mount namespace (None: the initial one). Taken out (never dropped) under
+    /// SCHED: dropping the last reference unmounts everything in it.
+    pub mnt_ns: Option<Arc<vfs::mount::MntNs>>,
     /// What semop's SEM_UNDO is to undo at exit: shared by threads (CLONE_SYSVSEM), kept
     /// by execve, not inherited by fork.
     pub sem_undo: Option<crate::ipc::sem::UndoRef>,
@@ -320,7 +323,7 @@ impl Process {
             strace: 0, clear_child_tid: 0, set_child_tid: 0, robust_list: 0,
             exit_signal: crate::signal::SIGCHLD, vfork_done: None, ctask: 0,
             caps: [CAP_FULL; 3], personality: 0, abi: crate::abi::Abi::Linux, seccomp: Default::default(), no_new_privs: false, pdeath_sig: 0,
-            cred: crate::cred::Cred::ROOT, sem_undo: None,
+            cred: crate::cred::Cred::ROOT, mnt_ns: None, sem_undo: None,
             #[cfg(kellos_kcov)]
             kcov: None,
         }
@@ -1064,7 +1067,7 @@ pub fn exit_thread(wstatus: i32) -> ! {
     // long time (closing /dev/nvidia0 shuts the GPU down), and a sleep once the state
     // below says Zombie/Dead would overwrite it and bring the task back to life.
     // (Linux's do_exit: exit_files before exit_notify.)
-    drop(with_current(|p| (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take())));
+    drop(with_current(|p| (core::mem::replace(&mut p.fds, new_fd_table(Vec::new())), p.fs.take(), p.exe_path.take(), p.mnt_ns.take())));
     interrupts::disable();
     let (status, tgid, space) = with_sched(|s| {
         let cur = current_pid();
@@ -1304,8 +1307,9 @@ pub mod clone_flags {
     pub const CLONE_UNTRACED: u64 = 0x800000;
     pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
     pub const CLONE_IO: u64 = 0x8000_0000;
-    /// Namespaces and cgroups: not supported.
-    pub const UNSUPPORTED: u64 = 0x7e02_0000 | CLONE_PIDFD;
+    pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+    /// The other namespaces, and cgroups: not supported.
+    pub const UNSUPPORTED: u64 = 0x6e00_0000 | CLONE_PIDFD;
 }
 
 /// What clone / clone3 asked for.
@@ -1343,6 +1347,8 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     // Like Linux: threads share signal handlers, which need a shared address space.
     if f & CLONE_THREAD != 0 && f & CLONE_SIGHAND == 0 { return Err(EINVAL); }
     if f & CLONE_SIGHAND != 0 && f & CLONE_VM == 0 { return Err(EINVAL); }
+    // Threads share their user namespace, and what CLONE_FS shares is in one namespace.
+    if f & CLONE_NEWUSER != 0 && f & (CLONE_THREAD | CLONE_FS) != 0 || f & CLONE_NEWNS != 0 && f & CLONE_FS != 0 { return Err(EINVAL); }
     if f & CLONE_SETTLS != 0 && a.tls >= USER_END { return Err(EPERM); } // must be a user address
     let thread = f & CLONE_THREAD != 0;
     let (sid, ctty) = with_current(|p| (p.sid, p.ctty.clone()));
@@ -1354,7 +1360,9 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
         (p.tgid, p.ppid, sp, fds, fsc, p.pgid, sig, p.name.clone(), p.cmdline.clone(), p.exe.clone(), p.exe_path.clone(),
          p.umask, p.strace, p.child_wq.clone(), p.exit_signal)
     });
-    let (caps, personality, abi, cred) = with_current(|p| (p.caps, p.personality, p.abi, p.cred.clone()));
+    let (mut caps, personality, abi, mut cred, mut mnt_ns) = with_current(|p| (p.caps, p.personality, p.abi, p.cred.clone(), p.mnt_ns.clone()));
+    if f & CLONE_NEWUSER != 0 { (cred, caps) = new_user_ns()?; }
+    if f & CLONE_NEWNS != 0 { mnt_ns = Some(new_mnt_ns(&cred, caps[0], fsc.as_ref().expect("clone without a cwd"))?); }
     // On failure the clones above are dropped here, outside the scheduler lock.
     let child_mm = if f & CLONE_VM != 0 { parent_mm.clone() } else { crate::mm::fork_mm(&parent_mm)? };
     drop(parent_mm);
@@ -1396,7 +1404,7 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     // parent waits meanwhile).
     if f & (CLONE_VM | CLONE_VFORK) == CLONE_VM { p.sig.alt = crate::signal::AltStack::NONE; }
     p.strace = strace;
-    p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred;
+    p.caps = caps; p.personality = personality; p.abi = abi; p.cred = cred; p.mnt_ns = mnt_ns;
     if f & CLONE_SYSVSEM != 0 { p.sem_undo = Some(crate::ipc::sem::current_undo()); }
     if f & CLONE_CHILD_CLEARTID != 0 { p.clear_child_tid = a.child_tid; }
     if f & CLONE_CHILD_SETTID != 0 { p.set_child_tid = a.child_tid; }
@@ -1415,6 +1423,123 @@ pub fn clone(frame: &SyscallFrame, a: &CloneArgs) -> Result<Pid, i64> {
     if let Some(v) = vfork { v.wait(); }
     Ok(pid)
 }
+
+// ---------------- namespaces ----------------
+
+/// The credentials and capabilities of the current process in a new user namespace of
+/// its own: every capability there, none outside.
+fn new_user_ns() -> Result<(crate::cred::Cred, [u64; 3]), i64> {
+    let cred = crate::cred::current();
+    // From a chroot, a namespace's CAP_SYS_CHROOT would be a way out.
+    let ns_root = with_current(|p| p.mnt_ns.clone()).map_or_else(vfs::mount::root_path, |n| n.root_path());
+    if !vfs::current_root().same(&ns_root) { return Err(EPERM); }
+    let ns = crate::userns::create(&cred)?;
+    Ok((crate::cred::Cred { ns: Some(ns), keepcaps: false, ..cred }, [CAP_FULL, CAP_FULL, 0]))
+}
+
+/// A copy of the current mount namespace for a process with credentials `cred` and
+/// effective capabilities `caps`, moving `fs` (not in use yet, or only by the current
+/// thread) into it.
+fn new_mnt_ns(cred: &crate::cred::Cred, caps: u64, fs: &FsRef) -> Result<Arc<vfs::mount::MntNs>, i64> {
+    if caps & 1 << crate::cred::CAP_SYS_ADMIN == 0 { return Err(EPERM); }
+    let mut c = fs.lock().clone();
+    let ns = vfs::mount::copy_ns(&mut c, cred.ns.clone());
+    let old = core::mem::replace(&mut *fs.lock(), c);
+    drop(old);
+    Ok(ns)
+}
+
+/// Give the current thread a descriptor table of its own.
+pub fn unshare_files() {
+    let old = with_current(|p| (Arc::strong_count(&p.fds) > 1).then(|| {
+        let copy = new_fd_table(p.fds.lock().clone());
+        core::mem::replace(&mut p.fds, copy)
+    }));
+    drop(old);
+}
+
+/// unshare(2): stop sharing what `flags` says with other threads and processes, or move
+/// to new namespaces.
+pub fn unshare(flags: u64) -> syscall::SysResult {
+    use clone_flags::*;
+    // Only possible (and then nothing to do) in a process with one thread.
+    const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_NEWUSER;
+    if flags & !(ALONE | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM | CLONE_NEWNS) != 0 { return Err(EINVAL); }
+    if flags & ALONE != 0 {
+        let tgid = with_current(|p| p.tgid);
+        if with_sched(|s| s.group_threads(tgid).len()) > 1 { return Err(EINVAL); }
+    }
+    let new = if flags & CLONE_NEWUSER != 0 { Some(new_user_ns()?) } else { None };
+    // A new context first: the namespace moves it, not the one we share.
+    let fs = with_current(|p| p.fs.as_ref().map(|c| Arc::new(SpinLock::new(c.lock().clone())))).ok_or(EINVAL)?;
+    let mnt = if flags & CLONE_NEWNS != 0 {
+        let (cred, caps) = match &new { Some((c, caps)) => (c.clone(), caps[0]), None => with_current(|p| (p.cred.clone(), p.caps[0])) };
+        Some(new_mnt_ns(&cred, caps, &fs)?)
+    } else { None };
+    if flags & CLONE_FILES != 0 { unshare_files(); }
+    if flags & CLONE_SYSVSEM != 0 { crate::ipc::sem::exit(); }
+    let old = with_current(|p| {
+        if let Some((cred, caps)) = new { p.cred = cred; p.caps = caps; p.pdeath_sig = 0; }
+        let old_ns = mnt.and_then(|m| p.mnt_ns.replace(m));
+        let old_fs = if flags & (CLONE_FS | CLONE_NEWNS | CLONE_NEWUSER) != 0 { p.fs.replace(fs) } else { Some(fs) };
+        (old_ns, old_fs)
+    });
+    drop(old); // outside the scheduler lock
+    Ok(0)
+}
+
+/// setns(2): move to the namespace of an open /proc/<pid>/ns file.
+pub fn setns(fd: u64, kind: u64) -> syscall::SysResult {
+    use vfs::procfs::{ns_of_file, NsRef};
+    use clone_flags::*;
+    let f = vfs::syscalls::get_file(fd)?;
+    let ns = ns_of_file(&f).ok_or(EINVAL)?;
+    let is = match &ns { NsRef::User(_) => CLONE_NEWUSER, NsRef::Mnt(_) => CLONE_NEWNS, NsRef::Other => return Err(EINVAL) };
+    if kind != 0 && kind != is { return Err(EINVAL); }
+    let (tgid, shared) = with_current(|p| (p.tgid, p.fs.as_ref().is_some_and(|c| Arc::strong_count(c) > 1)));
+    let admin = crate::cred::CAP_SYS_ADMIN;
+    let old = match ns {
+        NsRef::User(ns) => {
+            if crate::userns::same(&ns, &crate::userns::current()) || shared || with_sched(|s| s.group_threads(tgid).len()) > 1 { return Err(EINVAL); }
+            if !crate::userns::current_capable(&ns, admin) { return Err(EPERM); }
+            with_current(|p| { p.cred.ns = ns; p.caps = [CAP_FULL, CAP_FULL, 0]; p.cred.keepcaps = false; p.pdeath_sig = 0; });
+            return Ok(0);
+        }
+        NsRef::Mnt(ns) => {
+            let owner = ns.as_ref().and_then(|n| n.owner.clone());
+            let own = with_current(|p| p.caps[0] & (1 << admin) != 0 && p.caps[0] & (1 << crate::cred::CAP_SYS_CHROOT) != 0);
+            if !own || !crate::userns::current_capable(&owner, admin) { return Err(EPERM); }
+            if shared { return Err(EINVAL); }
+            let root = ns.as_ref().map_or_else(vfs::mount::root_path, |n| n.root_path());
+            let c = Arc::new(SpinLock::new(FsContext { root: root.clone(), cwd: root }));
+            with_current(|p| (core::mem::replace(&mut p.mnt_ns, ns), p.fs.replace(c)))
+        }
+        NsRef::Other => return Err(EINVAL),
+    };
+    drop(old);
+    Ok(0)
+}
+
+/// pivot_root: every process whose root or working directory is `old` gets `new`.
+pub fn replace_root(old: &vfs::Path, new: &vfs::Path) {
+    let dropped: Vec<vfs::Path> = with_sched(|s| {
+        let mut v = Vec::new();
+        for p in s.procs.values() {
+            let Some(fs) = &p.fs else { continue };
+            let mut c = fs.lock();
+            if c.root.same(old) { v.push(core::mem::replace(&mut c.root, new.clone())); }
+            if c.cwd.same(old) { v.push(core::mem::replace(&mut c.cwd, new.clone())); }
+        }
+        v
+    });
+    drop(dropped); // outside the scheduler lock
+}
+
+/// The user namespace of process `pid`.
+pub fn user_ns(pid: Pid) -> Option<crate::userns::Ns> { with_sched(|s| s.procs.get(&pid).map(|p| p.cred.ns.clone())) }
+
+/// The mount namespace of process `pid`.
+pub fn mnt_ns(pid: Pid) -> Option<Option<Arc<vfs::mount::MntNs>>> { with_sched(|s| s.procs.get(&pid).map(|p| p.mnt_ns.clone())) }
 
 /// set_tid_address(): where to clear (and futex-wake) the thread id at exit.
 pub fn set_tid_address(addr: u64) -> Pid {
@@ -1489,7 +1614,8 @@ fn execve_depth(frame: &mut SyscallFrame, path: &str, argv: Vec<String>, envp: V
     let (mode, fuid, fgid) = { let m = exe.inode.meta.lock(); (m.mode, m.uid, m.gid) };
     let nosuid = exe_path.mnt.flags.load(Ordering::Relaxed) & vfs::mount::MS_NOSUID != 0;
     let (new_cred, new_caps, secure) = crate::cred::exec_creds(mode, fuid, fgid, nosuid);
-    let ids = crate::mm::exec::AuxIds { uid: new_cred.uid, euid: new_cred.euid, gid: new_cred.gid, egid: new_cred.egid, secure };
+    let (u, g) = (crate::userns::shown_uid, crate::userns::shown_gid);
+    let ids = crate::mm::exec::AuxIds { uid: u(new_cred.uid), euid: u(new_cred.euid), gid: g(new_cred.gid), egid: g(new_cred.egid), secure };
     let loaded = crate::mm::exec::load(&exe, path, &argv, &envp, &ids).map_err(|e| {
         serial_println!("[proc] execve {}: {}", path, e);
         e.errno

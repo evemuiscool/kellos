@@ -14,6 +14,7 @@
 use crate::process::{self, Process, CAP_FULL};
 use crate::syscall::errno::{EFAULT, EINVAL, ENOMEM, EPERM};
 use crate::syscall::{read_user, write_user, SysResult};
+use crate::userns;
 use alloc::vec::Vec;
 
 /// NGROUPS_MAX.
@@ -28,10 +29,12 @@ pub struct Cred {
     /// prctl(PR_SET_KEEPCAPS): keep the permitted capabilities when every uid leaves 0.
     /// Cleared by execve.
     pub keepcaps: bool,
+    /// The user namespace. All the ids here are kernel ids, whatever it is.
+    pub ns: userns::Ns,
 }
 
 impl Cred {
-    pub const ROOT: Cred = Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), keepcaps: false };
+    pub const ROOT: Cred = Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), keepcaps: false, ns: None };
 
     /// Is `gid` the filesystem group id or one of the supplementary groups (Linux's
     /// in_group_p)?
@@ -39,6 +42,15 @@ impl Cred {
 
     /// The ids the process acts with: changing one resets PR_SET_PDEATHSIG.
     pub fn acting(&self) -> [u32; 4] { [self.euid, self.egid, self.fsuid, self.fsgid] }
+
+    /// Is kernel uid `uid` root in this user namespace?
+    pub fn is_root(&self, uid: u32) -> bool { userns::to_kernel(&self.ns, Which::User, 0) == Some(uid) }
+
+    /// Do a file's owner and group have names in this user namespace? Capabilities only
+    /// apply to files for which they do (Linux's capable_wrt_inode_uidgid).
+    pub fn maps(&self, uid: u32, gid: u32) -> bool {
+        self.ns.is_none() || userns::from_kernel(&self.ns, Which::User, uid).is_some() && userns::from_kernel(&self.ns, Which::Group, gid).is_some()
+    }
 }
 
 // Capability numbers (linux/capability.h).
@@ -62,15 +74,27 @@ pub const CAP_MAC_OVERRIDE: u32 = 32;
 pub const CAP_FS_MASK: u64 = 1 << CAP_CHOWN | 1 << CAP_DAC_OVERRIDE | 1 << CAP_DAC_READ_SEARCH | 1 << CAP_FOWNER
     | 1 << CAP_FSETID | 1 << CAP_LINUX_IMMUTABLE | 1 << CAP_MKNOD | 1 << CAP_MAC_OVERRIDE;
 
-/// Has the current task capability `cap` in its effective set? (The kernel during early
-/// boot, before there are tasks, has all of them.)
+/// Has the current task capability `cap` over the whole system: in its effective set, and
+/// in the initial user namespace? (The kernel during early boot, before there are tasks,
+/// has all of them.) For what a user namespace owns, see `userns::capable`.
 pub fn capable(cap: u32) -> bool { with_current_cred(|_, caps| caps & 1 << cap != 0) }
 
-/// The current task's credentials and effective capabilities, by reference (no copy of
-/// the groups), for permission checks. Root with every capability before tasks exist.
+/// The current task's credentials and effective capabilities over the whole system (none
+/// in a user namespace), by reference (no copy of the groups), for permission checks.
+/// Root with every capability before tasks exist.
 pub fn with_current_cred<R>(f: impl FnOnce(&Cred, u64) -> R) -> R {
+    with_cred_caps(|c| c.ns.is_none(), f)
+}
+
+/// `with_current_cred` for access to a file owned by `uid` and `gid`: with the
+/// capabilities the task has over that file.
+pub fn with_file_cred<R>(uid: u32, gid: u32, f: impl FnOnce(&Cred, u64) -> R) -> R {
+    with_cred_caps(|c| c.maps(uid, gid), f)
+}
+
+fn with_cred_caps<R>(apply: impl Fn(&Cred) -> bool, f: impl FnOnce(&Cred, u64) -> R) -> R {
     let mut f = Some(f);
-    match process::try_with_current(|p| (f.take().unwrap())(&p.cred, p.caps[0])) {
+    match process::try_with_current(|p| (f.take().unwrap())(&p.cred, if apply(&p.cred) { p.caps[0] } else { 0 })) {
         Some(r) => r,
         None => (f.take().unwrap())(&Cred::ROOT, CAP_FULL),
     }
@@ -81,19 +105,20 @@ pub fn with_current_cred<R>(f: impl FnOnce(&Cred, u64) -> R) -> R {
 /// leaving effective uid 0 drops the effective ones, coming back raises them again.
 fn fix_caps_setuid(p: &mut Process, (ou, oe, os): (u32, u32, u32)) {
     let c = &p.cred;
-    if (ou == 0 || oe == 0 || os == 0) && c.uid != 0 && c.euid != 0 && c.suid != 0 && !c.keepcaps {
+    let root = |id| c.is_root(id);
+    if (root(ou) || root(oe) || root(os)) && !root(c.uid) && !root(c.euid) && !root(c.suid) && !c.keepcaps {
         p.caps[0] = 0;
         p.caps[1] = 0;
     }
-    if oe == 0 && c.euid != 0 { p.caps[0] = 0; }
-    if oe != 0 && c.euid == 0 { p.caps[0] = p.caps[1]; }
+    if root(oe) && !root(c.euid) { p.caps[0] = 0; }
+    if !root(oe) && root(c.euid) { p.caps[0] = p.caps[1]; }
 }
 
 /// setfsuid: the filesystem capabilities follow the filesystem uid in and out of 0.
 fn fix_caps_setfsuid(p: &mut Process, old: u32) {
-    let new = p.cred.fsuid;
-    if old == 0 && new != 0 { p.caps[0] &= !CAP_FS_MASK; }
-    if old != 0 && new == 0 { p.caps[0] |= p.caps[1] & CAP_FS_MASK; }
+    let (was, is) = (p.cred.is_root(old), p.cred.is_root(p.cred.fsuid));
+    if was && !is { p.caps[0] &= !CAP_FS_MASK; }
+    if !was && is { p.caps[0] |= p.caps[1] & CAP_FS_MASK; }
 }
 
 /// What execve of a file with `mode`, `uid` and `gid` makes of the current credentials:
@@ -106,7 +131,8 @@ pub fn exec_creds(mode: u32, uid: u32, gid: u32, nosuid: bool) -> (Cred, [u64; 3
         let old = &p.cred;
         let mut c = old.clone();
         c.keepcaps = false;
-        if !nosuid && !p.no_new_privs {
+        // Set-user-ID to someone who doesn't exist in the user namespace: no change.
+        if !nosuid && !p.no_new_privs && c.maps(uid, gid) {
             if mode & crate::vfs::S_ISUID != 0 { c.euid = uid; }
             if mode & crate::vfs::S_ISGID != 0 && mode & 0o010 != 0 { c.egid = gid; }
         }
@@ -114,8 +140,8 @@ pub fn exec_creds(mode: u32, uid: u32, gid: u32, nosuid: bool) -> (Cred, [u64; 3
         c.sgid = c.egid; c.fsgid = c.egid;
         // No file capabilities: root gets everything (bounding set | inheritable), others
         // nothing; the effective set is the permitted one if the effective uid is 0.
-        let perm = if c.euid == 0 || c.uid == 0 { CAP_FULL | p.caps[2] } else { 0 };
-        let eff = if c.euid == 0 { perm } else { 0 };
+        let perm = if c.is_root(c.euid) || c.is_root(c.uid) { CAP_FULL | p.caps[2] } else { 0 };
+        let eff = if c.is_root(c.euid) { perm } else { 0 };
         let secure = c.euid != c.uid || c.egid != c.gid || perm & !p.caps[1] != 0;
         (c, [eff, perm, p.caps[2]], secure)
     })
@@ -141,6 +167,9 @@ pub fn prctl(option: u64, a: [u64; 4]) -> Option<SysResult> {
 
 /// -1 as an id argument: leave it unchanged.
 const KEEP: u32 = u32::MAX;
+
+/// An id argument that may be KEEP, as a kernel id.
+fn id_or_keep(w: Which, id: u64) -> Result<u32, i64> { if id as u32 == KEEP { Ok(KEEP) } else { userns::arg(w, id as u32) } }
 
 fn with_cred<R>(f: impl FnOnce(&mut Cred) -> R) -> R { process::with_current(|p| f(&mut p.cred)) }
 
@@ -173,7 +202,7 @@ pub fn may_signal(from: &Cred, to: &Cred) -> bool {
 }
 
 /// Which id a set*id call works on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Which { User, Group }
 
 fn ids(c: &mut Cred, w: Which) -> (&mut u32, &mut u32, &mut u32, &mut u32) {
@@ -186,8 +215,7 @@ fn ids(c: &mut Cred, w: Which) -> (&mut u32, &mut u32, &mut u32, &mut u32) {
 /// setuid/setgid: privileged sets all three; otherwise only the effective id, to the
 /// real or saved one.
 pub fn sys_setid(w: Which, id: u64) -> SysResult {
-    let id = id as u32;
-    if id == KEEP { return Err(EINVAL); }
+    let id = userns::arg(w, id as u32)?;
     set_ids(w, |c, p| {
         let (r, e, s, fs) = ids(c, w);
         if p { *r = id; *e = id; *s = id; }
@@ -203,7 +231,7 @@ pub fn sys_setid(w: Which, id: u64) -> SysResult {
 /// the new effective id when the real id is set, or the effective id is set to anything
 /// other than the old real id.
 pub fn sys_setreid(w: Which, ruid: u64, euid: u64) -> SysResult {
-    let (nr, ne) = (ruid as u32, euid as u32);
+    let (nr, ne) = (id_or_keep(w, ruid)?, id_or_keep(w, euid)?);
     set_ids(w, |c, p| {
         let (r, e, s, fs) = ids(c, w);
         let (or, oe, os) = (*r, *e, *s);
@@ -219,7 +247,7 @@ pub fn sys_setreid(w: Which, ruid: u64, euid: u64) -> SysResult {
 
 /// setresuid/setresgid: unprivileged, each new id must be one of the current three.
 pub fn sys_setresid(w: Which, a: u64, b: u64, cc: u64) -> SysResult {
-    let new = [a as u32, b as u32, cc as u32];
+    let new = [id_or_keep(w, a)?, id_or_keep(w, b)?, id_or_keep(w, cc)?];
     set_ids(w, |c, p| {
         let (r, e, s, fs) = ids(c, w);
         let cur = [*r, *e, *s];
@@ -234,6 +262,8 @@ pub fn sys_setresid(w: Which, a: u64, b: u64, cc: u64) -> SysResult {
 
 pub fn sys_getresid(w: Which, ra: u64, ea: u64, sa: u64) -> SysResult {
     let (r, e, s) = with_cred(|c| { let (r, e, s, _) = ids(c, w); (*r, *e, *s) });
+    let ns = userns::current();
+    let [r, e, s] = [r, e, s].map(|id| userns::shown(&ns, w, id));
     write_user(ra, r)?;
     write_user(ea, e)?;
     write_user(sa, s)?;
@@ -243,7 +273,9 @@ pub fn sys_getresid(w: Which, ra: u64, ea: u64, sa: u64) -> SysResult {
 /// setfsuid/setfsgid: always returns the old value; changes it only to one of the real,
 /// effective, saved or current fs ids (or anything, privileged).
 pub fn sys_setfsid(w: Which, id: u64) -> SysResult {
-    let id = id as u32;
+    let ns = userns::current();
+    // An id that isn't mapped changes nothing, like -1.
+    let id = userns::to_kernel(&ns, w, id as u32).unwrap_or(KEEP);
     process::with_current(|pr| {
         let p = privileged(pr, w);
         let (r, e, s, fs) = ids(&mut pr.cred, w);
@@ -251,7 +283,7 @@ pub fn sys_setfsid(w: Which, id: u64) -> SysResult {
         if id != KEEP && (p || [*r, *e, *s, *fs].contains(&id)) { *fs = id; }
         if *fs != old { pr.pdeath_sig = 0; }
         if matches!(w, Which::User) { fix_caps_setfsuid(pr, old); }
-        Ok(old as u64)
+        Ok(userns::shown(&ns, w, old) as u64)
     })
 }
 
@@ -261,18 +293,18 @@ pub fn sys_getgroups(size: u64, list: u64) -> SysResult {
     if size < 0 { return Err(EINVAL); }
     if size == 0 { return Ok(g.len() as u64); }
     if (size as usize) < g.len() { return Err(EINVAL); }
-    for (i, id) in g.iter().enumerate() { write_user(list + 4 * i as u64, *id)?; }
+    for (i, id) in g.iter().enumerate() { write_user(list + 4 * i as u64, userns::shown_gid(*id))?; }
     Ok(g.len() as u64)
 }
 
 pub fn sys_setgroups(size: u64, list: u64) -> SysResult {
     let size = size as i32;
     if size < 0 || size as usize > NGROUPS_MAX { return Err(EINVAL); }
-    if !capable(CAP_SETGID) { return Err(EPERM); }
+    if !process::with_current(|p| p.caps[0] & 1 << CAP_SETGID != 0 && userns::may_setgroups(&p.cred.ns)) { return Err(EPERM); }
     if size > 0 && list == 0 { return Err(EFAULT); }
     let mut g = Vec::new();
     g.try_reserve_exact(size as usize).map_err(|_| ENOMEM)?;
-    for i in 0..size as u64 { g.push(read_user::<u32>(list + 4 * i)?); }
+    for i in 0..size as u64 { g.push(userns::arg(Which::Group, read_user::<u32>(list + 4 * i)?)?); }
     g.sort_unstable();
     with_cred(|c| c.groups = g);
     Ok(0)

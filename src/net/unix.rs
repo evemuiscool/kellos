@@ -19,6 +19,8 @@
 //!
 //! Not done: garbage collection of in-flight file cycles (a socket sent over itself
 //! leaks), SO_PEEK_OFF, sendmmsg/recvmmsg, SCM_SECURITY.
+use crate::cred::Which;
+use crate::userns;
 use crate::process;
 use crate::sync::{SpinLockNoIrq, WaitQueue};
 use crate::syscall::errno::*;
@@ -69,6 +71,18 @@ const SEND_SHUTDOWN: u8 = 2;
 pub struct Cred { pub pid: u32, pub uid: u32, pub gid: u32 }
 
 /// SO_PEERCRED / SCM_CREDENTIALS: the pid and effective ids.
+/// May the current process send `c` as its credentials (Linux's scm_check_creds)? Its own
+/// pid and ids, or any with the capability to become them.
+fn may_claim(c: &Cred) -> bool {
+    use crate::cred::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+    process::with_current(|p| {
+        let (m, cap) = (&p.cred, |n: u32| p.caps[0] & 1 << n != 0);
+        (c.pid as u64 == p.tgid || m.ns.is_none() && cap(CAP_SYS_ADMIN))
+            && ([m.uid, m.euid, m.suid].contains(&c.uid) || cap(CAP_SETUID))
+            && ([m.gid, m.egid, m.sgid].contains(&c.gid) || cap(CAP_SETGID))
+    })
+}
+
 fn current_cred() -> Cred {
     let (pid, uid, gid) = process::with_current(|p| (p.tgid, p.cred.euid, p.cred.egid));
     Cred { pid: pid as u32, uid, gid }
@@ -817,12 +831,9 @@ pub fn sys_sendmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysR
                 }
                 SCM_CREDENTIALS => {
                     if data.len() < 12 { return Err(EINVAL); }
-                    // Root (everyone) may claim any credentials.
-                    cred = Cred {
-                        pid: u32::from_le_bytes(data[0..4].try_into().unwrap()),
-                        uid: u32::from_le_bytes(data[4..8].try_into().unwrap()),
-                        gid: u32::from_le_bytes(data[8..12].try_into().unwrap()),
-                    };
+                    let w = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+                    cred = Cred { pid: w(0), uid: userns::arg(Which::User, w(4))?, gid: userns::arg(Which::Group, w(8))? };
+                    if !may_claim(&cred) { return Err(EPERM); }
                 }
                 _ => return Err(EINVAL),
             }
@@ -867,8 +878,8 @@ pub fn sys_recvmsg(f: &FileRef, s: &Arc<UnixSock>, msg: u64, flags: u64) -> SysR
         let c = r.cred.unwrap_or(Cred { pid: 0, uid: u32::MAX, gid: u32::MAX });
         let mut d = [0u8; 12];
         d[0..4].copy_from_slice(&c.pid.to_le_bytes());
-        d[4..8].copy_from_slice(&c.uid.to_le_bytes());
-        d[8..12].copy_from_slice(&c.gid.to_le_bytes());
+        d[4..8].copy_from_slice(&userns::shown_uid(c.uid).to_le_bytes());
+        d[8..12].copy_from_slice(&userns::shown_gid(c.gid).to_le_bytes());
         if !put(&mut used, SOL_SOCKET as i32, SCM_CREDENTIALS, &d)? { mflags |= MSG_CTRUNC; }
     }
     if !r.fds.is_empty() {
@@ -945,8 +956,8 @@ pub fn sys_getsockopt(s: &Arc<UnixSock>, level: u64, opt: u64, val: u64, lenp: u
             SO_PEERCRED => {
                 let c = st.peercred.unwrap_or(Cred { pid: 0, uid: u32::MAX, gid: u32::MAX });
                 b.extend_from_slice(&c.pid.to_le_bytes());
-                b.extend_from_slice(&c.uid.to_le_bytes());
-                b.extend_from_slice(&c.gid.to_le_bytes());
+                b.extend_from_slice(&userns::shown_uid(c.uid).to_le_bytes());
+                b.extend_from_slice(&userns::shown_gid(c.gid).to_le_bytes());
             }
             SO_RCVTIMEO | SO_SNDTIMEO => {
                 let ms = if opt == SO_RCVTIMEO { st.rcvtimeo_ms } else { st.sndtimeo_ms };
