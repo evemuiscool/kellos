@@ -39,6 +39,10 @@ package (or to none) and removes packages that others need.
 | `hyperfine`, `zoxide` | command benchmarks; a `cd` that learns (`eval "$(zoxide init bash)"`) | kellos |
 | `firefox` | Debian's Firefox ESR | glibc |
 | `git` | Debian's git | glibc |
+| `coreutils` | GNU coreutils | kellos |
+| `dbus` | the D-Bus daemon and tools (`dbus-run-session`) | kellos |
+| `mesa` | OpenGL and Vulkan drawn by the CPU (Debian's Mesa) | glibc |
+| `xwayland` | an X server in a GUI window; `xrun PROGRAM` runs an X11 program on one | glibc |
 | `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
 
 The Kellos installer already puts `rust` and `firefox` in `/opt`, not through kpkg. To

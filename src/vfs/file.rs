@@ -82,9 +82,10 @@ impl File {
     }
 
     pub fn flags(&self) -> u32 { self.flags.load(Ordering::Relaxed) }
-    /// F_SETFL: only O_APPEND and O_NONBLOCK change.
+    /// F_SETFL: only O_APPEND and O_NONBLOCK change (and O_DIRECT on a pipe).
     pub fn set_status_flags(&self, flags: u32) {
-        let keep = super::O_APPEND | super::O_NONBLOCK;
+        let mut keep = super::O_APPEND | super::O_NONBLOCK;
+        if self.inode.mode() & super::S_IFMT == super::S_IFIFO { keep |= super::O_DIRECT; }
         let _ = self.flags.try_update(Ordering::Relaxed, Ordering::Relaxed, |f| Some((f & !keep) | (flags & keep)));
     }
     pub fn readable(&self) -> bool { self.flags() & super::O_ACCMODE != super::O_WRONLY && self.flags() & super::O_PATH == 0 }

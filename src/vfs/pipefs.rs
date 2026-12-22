@@ -42,7 +42,7 @@ impl FileOps for PipeFile {
     fn write(&self, f: &File, buf: &[u8], _pos: &mut u64) -> Result<usize> {
         let (p, _, w) = end(f)?;
         if !w { return Err(EBADF); }
-        pipe::write(&p, buf, f.nonblock())
+        pipe::write_mode(&p, buf, f.nonblock(), f.flags() & super::O_DIRECT != 0)
     }
     fn ioctl(&self, f: &File, cmd: u64, arg: u64) -> Result<u64> {
         const FIONREAD: u64 = 0x541B;
@@ -101,7 +101,7 @@ fn mnt() -> &'static Arc<Mount> {
     })
 }
 
-/// A new anonymous pipe: (read end, write end). `flags`: O_NONBLOCK.
+/// A new anonymous pipe: (read end, write end). `flags`: O_NONBLOCK, O_DIRECT.
 pub fn new_pipe(flags: u32) -> (FileRef, FileRef) {
     let m = mnt();
     let now = super::Timespec::now();
@@ -111,10 +111,11 @@ pub fn new_pipe(flags: u32) -> (FileRef, FileRef) {
     let path = Path { mnt: m.clone(), dentry: d };
     let p = pipe::new();
     *path.inode().private.lock() = Some(p.clone());
+    let packets = flags & super::O_DIRECT;
     let flags = flags & O_NONBLOCK;
     let r = File::new(path.clone(), flags | O_RDONLY, Arc::new(PipeFile));
     *r.private.lock() = Some(Box::new(PipeEnd { pipe: p.clone(), read: true, write: false }));
-    let w = File::new(path, flags | O_WRONLY, Arc::new(PipeFile));
+    let w = File::new(path, flags | packets | O_WRONLY, Arc::new(PipeFile));
     *w.private.lock() = Some(Box::new(PipeEnd { pipe: p, read: false, write: true }));
     (r, w)
 }

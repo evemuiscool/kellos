@@ -809,7 +809,7 @@ fn sys_pivot_root(new: u64, put_old: u64) -> SysResult {
 // ---------------- pipes ----------------
 
 fn sys_pipe2(fds: u64, flags: u64) -> SysResult {
-    if flags as u32 & !(O_CLOEXEC | O_NONBLOCK) != 0 { return Err(EINVAL); }
+    if flags as u32 & !(O_CLOEXEC | O_NONBLOCK | super::O_DIRECT) != 0 { return Err(EINVAL); }
     check_user(fds, 8, true)?;
     let cloexec = flags as u32 & O_CLOEXEC != 0;
     let (r, w) = super::pipefs::new_pipe(flags as u32);

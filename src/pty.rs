@@ -6,7 +6,7 @@
 //! runs on the slave.
 //!
 //! Sessions: a session leader (setsid) makes a slave its controlling terminal with
-//! TIOCSCTTY (opening it does not, unlike Linux); /dev/tty then opens it, and the
+//! TIOCSCTTY, or by opening it without O_NOCTTY; /dev/tty then opens it, and the
 //! slave's foreground group (TIOCSPGRP) gets the signals. Reads by a background
 //! process of the terminal's session stop it with SIGTTIN, and so do writes (SIGTTOU)
 //! under TOSTOP. TIOCSWINSZ sends SIGWINCH to the foreground group.
@@ -573,6 +573,15 @@ pub fn open_slave(minor: u32) -> Result<Arc<dyn FileOps>> {
     let p = PTYS.lock().get(&minor).cloned().ok_or(EIO)?;
     if p.st.lock().locked { return Err(EIO); }
     Ok(Arc::new(Slave(p)))
+}
+
+/// Device `rdev` was opened, to read, without O_NOCTTY: a session leader that has no
+/// controlling terminal gets it, if it is a terminal no session has.
+pub fn opened(rdev: u64) {
+    if crate::vfs::major(rdev) != PTS_MAJOR { return; }
+    if process::with_current(|p| p.sid != p.tgid || p.ctty.is_some()) { return; }
+    let Some(p) = PTYS.lock().get(&crate::vfs::minor(rdev)).cloned() else { return };
+    if p.st.lock().session == 0 { let _ = p.make_controlling(); }
 }
 
 /// The slave of `pty` (for /dev/tty).

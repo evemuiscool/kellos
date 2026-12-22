@@ -39,7 +39,7 @@ const STATIC: &[(&str, Gen)] = &[
 ];
 
 /// /proc/sys directories: (parent index, name); 0 is /proc/sys itself.
-const SYS_DIRS: &[(usize, &str)] = &[(0, "sys"), (0, "kernel"), (0, "vm")];
+const SYS_DIRS: &[(usize, &str)] = &[(0, "sys"), (0, "kernel"), (0, "vm"), (0, "fs"), (3, "inotify")];
 type SysWrite = fn(&[u8]) -> Result<()>;
 /// /proc/sys files: (directory index, name, contents, what a write does).
 const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
@@ -56,6 +56,10 @@ const SYS_FILES: &[(usize, &str, Gen, Option<SysWrite>)] = &[
     (2, "drop_caches", || b"0\n".to_vec(), Some(drop_caches)),
     (2, "max_map_count", || b"65530\n".to_vec(), None),
     (2, "overcommit_memory", || b"0\n".to_vec(), None),
+    // Not enforced (inotify is a stub).
+    (4, "max_queued_events", || b"16384\n".to_vec(), None),
+    (4, "max_user_instances", || b"128\n".to_vec(), None),
+    (4, "max_user_watches", || b"65536\n".to_vec(), None),
 ];
 
 fn drop_caches(buf: &[u8]) -> Result<()> {
@@ -314,6 +318,13 @@ impl FileOps for MapFile {
 }
 
 impl InodeOps for ProcOps {
+    /// /proc/<pid>/task has 2 links and one per thread, as on Linux: Chromium counts its
+    /// threads that way before it forks, and aborts at a count of 0.
+    fn getattr(&self, inode: &InodeRef) -> Result<super::Stat> {
+        let mut st = inode.stat_from_meta();
+        if let Node::TaskDir(p) = self.0 { st.nlink += process::with_sched(|s| s.group_threads(p).len()) as u64; }
+        Ok(st)
+    }
     fn lookup(&self, dir: &InodeRef, name: &str) -> Result<Option<InodeRef>> {
         let sb = &dir.sb;
         let n = match self.0 {

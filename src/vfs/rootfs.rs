@@ -95,6 +95,8 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     if usr_bin.ops.lookup(&usr_bin, "env").ok().flatten().is_none() && bin.ops.lookup(&bin, "env").ok().flatten().is_some() {
         tmpfs::add_symlink(&usr_bin, "env", "/bin/env");
     }
+    // X servers run the keymap compiler by this path (kpkg's xwayland package has both).
+    tmpfs::add_symlink(&usr_bin, "xkbcomp", "/opt/xwayland/bin/xkbcomp");
     let has_bash = programs.iter().any(|(n, _)| *n == "bash");
     let motd: &'static [u8] = if has_bash {
         b"Welcome to Kellos! Programs live in /bin (try: ls /bin).\n\

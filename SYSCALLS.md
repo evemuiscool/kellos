@@ -99,7 +99,7 @@ chroot and device mknod need their capabilities.
 | 165, 166 | mount, umount2 | types `ext2`, `ext3`/`ext4` (read-only: a read-write mount fails with `EROFS`, which BusyBox `mount` retries read-only), `tmpfs`/`ramfs`, `proc`; `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC` per mount, `MS_REMOUNT` (with `MS_BIND`: this mount only), `MS_BIND` (files too) and `MS_REC`, `MS_MOVE`, `MS_PRIVATE`/`MS_SLAVE` (nothing to do: every mount is private), `MS_UNBINDABLE`; `MS_SHARED` → `-EINVAL`; `MNT_DETACH` (the whole tree), `MNT_FORCE`; 2048 mounts per namespace; a device mounted twice is one filesystem (`-EBUSY` read-only beside read-write, `-EROFS` the other way round) |
 | 155 | pivot_root | not in the initial mount namespace (`-EINVAL`) |
 | 436 | close_range | `CLOSE_RANGE_UNSHARE`, `CLOSE_RANGE_CLOEXEC` |
-| 22, 293 | pipe, pipe2 | |
+| 22, 293 | pipe, pipe2 | `O_CLOEXEC`, `O_NONBLOCK`, `O_DIRECT` (packet mode) |
 | 284, 290 | eventfd, eventfd2 | `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`; blocking read/write, poll |
 | 283, 286, 287 | timerfd_create, timerfd_settime, timerfd_gettime | `CLOCK_MONOTONIC`/`BOOTTIME`/`REALTIME`; one-shot and periodic, `TFD_TIMER_ABSTIME`; read returns the expiry count (missed periods counted), blocking, poll, epoll |
 | 282, 289 | signalfd, signalfd4 | reads the caller's pending signals in the mask (block them first) as `signalfd_siginfo` (signal number only, `SI_USER`); blocking, poll, epoll; a new mask for an existing fd |
@@ -244,7 +244,7 @@ browse with `debugfs -R 'ls -l /' disk.img`.
 
 ## Pipes, signals, terminal (added with the BusyBox port)
 
-- **Pipes**: `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`). 64 KiB buffer, writes up to 4096
+- **Pipes**: `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`, `O_DIRECT`: packets). 64 KiB buffer, writes up to 4096
   bytes are atomic, EOF when the last writer closes, `SIGPIPE` + `EPIPE` when no readers.
 - **Signals**: `rt_sigaction` with real user handlers (Linux `rt_sigframe` layout, FPU state
   saved, `SA_RESTORER` required as on Linux), `rt_sigreturn`, `rt_sigprocmask`,

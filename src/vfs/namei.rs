@@ -264,8 +264,10 @@ pub fn open_path(p: Path, flags: u32) -> Result<FileRef> {
             _ => inode.ops.file_ops(&inode),
         }
     };
+    let noctty = flags & (O_PATH | super::O_NOCTTY) != 0 || flags & O_ACCMODE == super::O_WRONLY || inode.mode() & S_IFMT != S_IFCHR;
     let f = super::File::new(p, stored, fops);
     f.fops.open(&f)?;
+    if !noctty { crate::pty::opened(inode.meta.lock().rdev); }
     Ok(f)
 }
 

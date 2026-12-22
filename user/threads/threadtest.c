@@ -3,6 +3,7 @@
  * /disk/bin/gthreads, which uses clone3). `threadtest NAME` runs one case and prints
  * "ok NAME" or "FAIL NAME: why"; `threadtest all` runs the ones that end normally. */
 #define _GNU_SOURCE
+#include <sys/stat.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -262,10 +263,13 @@ static void t_proc(void) {
     while ((e = readdir(d))) if (e->d_name[0] != '.') n++;
     closedir(d);
     int st = status_threads();
+    struct stat sb = { 0 };
+    int sr = fstatat(AT_FDCWD, "/proc/self/task/", &sb, 0);
     atomic_store(&stop_flag, 1);
     for (int i = 0; i < 3; i++) pthread_join(th[i], 0);
     CHECK(n == 4, "task entries %d", n);
     CHECK(st == 4, "status says %d threads", st);
+    CHECK(sr == 0 && sb.st_nlink == 6, "/proc/self/task has %d links", (int)sb.st_nlink);
     ok();
 }
 

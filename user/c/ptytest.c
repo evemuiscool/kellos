@@ -139,8 +139,25 @@ int main(void) {
     check("poll master: readable", revents(m) == (POLLIN | POLLOUT));
     got(m, "!");
 
-    /* A session on the slave: /dev/tty is it; ^C kills the foreground group. */
+    /* Opening the slave makes it a session leader's controlling terminal, unless O_NOCTTY. */
     long pid = fork();
+    if (pid == 0) {
+        setsid();
+        int fd = open(name, O_RDWR | 0400 /* O_NOCTTY */, 0);
+        if (fd < 0 || open("/dev/tty", O_RDWR, 0) != -6 /* ENXIO */) exit(1);
+        if (open(name, O_RDWR, 0) < 0) exit(2);
+        int sid = 0;
+        if (open("/dev/tty", O_RDWR, 0) < 0) exit(3);
+        if (ioctl(fd, TIOCGSID, &sid) != 0 || sid != getpid()) exit(4);
+        exit(0);
+    }
+    int st0 = -1;
+    wait4(pid, &st0, 0, 0);
+    if (st0 != 0) { print("ptytest: opening child status "); print_num(st0); print("\n"); }
+    check("open() gives a controlling terminal", st0 == 0);
+
+    /* A session on the slave: /dev/tty is it; ^C kills the foreground group. */
+    pid = fork();
     if (pid == 0) {
         if (setsid() != getpid()) exit(10);
         if (getsid(0) != getpid()) exit(11);

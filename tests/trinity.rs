@@ -111,6 +111,9 @@ fn non_canonical_user_stack_is_sigbus() { expect_ok(&["repro_badstack"]); }
 #[test_case]
 fn empty_writes_to_a_full_pipe_return() { expect_ok(&["repro_pipefull"]); }
 
+#[test_case]
+fn packet_pipes() { expect_ok(&["pipepacket"]); }
+
 /// With 127.0.0.1 set as lo's broadcast address (SIOCSIFBRDADDR), TCP to it was dropped
 /// as broadcast (syzkaller, "no output from test machine"): a local address wins.
 #[test_case]
