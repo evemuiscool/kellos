@@ -131,7 +131,7 @@ fn kellos_abi_info_from_c() {
         let feat = out.lines().find(|l| l.starts_with(&alloc::format!("{p} features="))).unwrap_or("");
         assert!(feat.contains(" linux-abi"), "{}", out);
         let rel = out.lines().find(|l| l.starts_with(&alloc::format!("{p} release="))).unwrap_or("");
-        assert!(rel.starts_with(&alloc::format!("{p} release=0.2.0 build=")) && rel.len() > p.len() + 22, "{}", out);
+        assert!(rel.starts_with(&alloc::format!("{p} release=0.3.0 build=")) && rel.len() > p.len() + 22, "{}", out);
     }
     expect(&out, &["d=0", "s=0", "kabiinfo kellos_abi_info: 8 bytes, size=128 abi_version=1\nkabiinfo short ok=1\nshort=0"]);
     assert_eq!(st, exited(0), "{}", out);
@@ -145,7 +145,7 @@ fn kellos_abi_info_from_rust() {
     let (st, out) = sh("rabiinfo; echo \"r=$?\"\nexit 0\n");
     expect(&out, &["rabiinfo std abi_info: abi_version=1 versions=1..=1 personality=Kellos cpus=",
                    "rabiinfo std features=LINUX_ABI", "linux_abi=true\n",
-                   "rabiinfo std release=0.2.0 build=",
+                   "rabiinfo std release=0.3.0 build=",
                    "rabiinfo libc kellos_abi_info=128 size=128 syscall(1024)=8 same_features=true\n",
                    "rabiinfo std::os::kellos::fs st_ino(/)=", " os=kellos\n", "r=0"]);
     assert_eq!(st, exited(0), "{}", out);
