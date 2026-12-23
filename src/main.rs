@@ -95,6 +95,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 /// `sshd`: start the SSH server too, once (user/scripts/kellos-sshd: it only listens if
 /// root has authorized keys). `wifi`: join a saved WiFi network (user/c/wifi.c).
 fn init_supervisor(mut sshd: bool, mut wifi: bool) -> ! {
+    let mut ldconfig = true;
     loop {
         // A login shell (argv[0] "-name" makes it read /etc/profile): GNU bash if it was
         // built into the image, else BusyBox ash.
@@ -107,6 +108,13 @@ fn init_supervisor(mut sshd: bool, mut wifi: bool) -> ! {
             }
         };
         process::INIT_PID.store(pid, Ordering::Relaxed);
+        // The dynamic linker's cache, for the libraries of this boot image and of what is
+        // installed on the data partition: either may have changed since it was made.
+        if core::mem::take(&mut ldconfig) {
+            if let Err(e) = process::spawn("/bin/sh", &["sh", "-c", "[ ! -x /sbin/ldconfig ] || exec /sbin/ldconfig >/dev/null 2>&1 </dev/null"]) {
+                println!("init: cannot start ldconfig (errno {})", e);
+            }
+        }
         if core::mem::take(&mut sshd) && kellos::programs::find("dropbearmulti").is_some() {
             if let Err(e) = process::spawn("/bin/sh", &["sh", "-c", "exec kellos-sshd start >/dev/null 2>>/var/log/sshd.log </dev/null"]) {
                 println!("init: cannot start kellos-sshd (errno {})", e);

@@ -13,7 +13,8 @@
 #    --update (a new boot image) must keep the data, and a third boot must see it.
 # 2. GPT: a Linux partition and free space; install, two boots, the same checks.
 #
-# Builds its own boot image, target/install-test-usb/kellos-usb.img (mkusb.sh --no-gui). The boots
+# Builds its own boot image, target/install-test-usb/kellos-usb.img (mkusb.sh --no-gui
+# --no-packages: Steam's are too big for the data partitions here; tools/test-steam.sh). The boots
 # put a test script into the installed ramdisk's /etc/profile.d (read by the login
 # shell) that counts boots in /root, writes a file into /etc once, and powers off.
 set -euo pipefail
@@ -29,7 +30,7 @@ rm -rf "$W"; mkdir -p "$W"
 # Its own boot image: no GUI (its autostart would hold the test's login shell) and
 # small enough for the 128 MiB EFI partitions here.
 USB="$ROOT/target/install-test-usb/kellos-usb.img"
-KELLOS_USB_OUT="$(dirname "$USB")" tools/mkusb.sh --no-gui >/dev/null
+KELLOS_USB_OUT="$(dirname "$USB")" tools/mkusb.sh --no-gui --no-packages >/dev/null
 INSTALL=install_disk   # with this test's boot image (a later --usb-image wins)
 install_disk() { local t="$1"; shift; "$ROOT/tools/install-disk.sh" "$t" --usb-image "$USB" "$@"; }
 export KELLOS_TOOLCHAIN_DIST=/nonexistent   # the toolchain step: tools/test-desktop.sh

@@ -97,6 +97,8 @@ pub fn init_with_applets(programs: &[(&str, &'static [u8])], applets: &[&str]) {
     }
     // X servers run the keymap compiler by this path (kpkg's xwayland package has both).
     tmpfs::add_symlink(&usr_bin, "xkbcomp", "/opt/xwayland/bin/xkbcomp");
+    // glibc's ldd, a script for bash (tools/install-glibc.sh). Steam's checks run it.
+    tmpfs::add_symlink(&usr_bin, "ldd", "/disk/bin/ldd");
     let has_bash = programs.iter().any(|(n, _)| *n == "bash");
     let motd: &'static [u8] = if has_bash {
         b"Welcome to Kellos! Programs live in /bin (try: ls /bin).\n\
@@ -134,7 +136,8 @@ export PATH\n\
 cat /etc/motd\n\
 for f in /etc/profile.d/*.sh /disk/etc/profile.d/*.sh; do [ -r \"$f\" ] && . \"$f\"; done; unset f\n");
     // glibc's linker looks in /lib/x86_64-linux-gnu by itself, but not for 32-bit
-    // libraries. Its cache is made by ldconfig, which kpkg runs.
+    // libraries. Its cache is made by ldconfig, which runs
+    // at boot (main.rs: the ramdisk's libraries may be new) and after kpkg.
     f("ld.so.conf", b"include /etc/ld.so.conf.d/*.conf\n");
     f("ld.so.conf.d/kellos.conf", b"/lib/x86_64-linux-gnu\n/lib/i386-linux-gnu\n");
     f("ld-musl-x86_64.path", LD_PATH);

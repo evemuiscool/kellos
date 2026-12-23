@@ -39,6 +39,9 @@
 #   --no-firefox  don't put Firefox on the data partition. By default the host's Firefox
 #                ESR goes there, as /opt/firefox (tools/install-firefox.sh --data;
 #                replaced on --update), when the host has it (apt install firefox-esr)
+#   --no-packages  don't put the kpkg packages fetched by tools/mkusb.sh on the data
+#                partition: `steam`, with all it needs (packages/ beside the boot
+#                image; tools/install-packages.sh; upgraded on --update)
 #
 # TARGET can also be a disk image file (no root needed): how tools/test-install-disk.sh
 # tests it.
@@ -51,7 +54,7 @@ PLAN="$ROOT/tools/lib/disk-plan.py"
 GPT_DATA_TYPE=326B31F5-4C58-4EE9-806B-4EBBC6B98DDC
 GPT_ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 
-target="" esp_size=1G data_size=rest dry=false yes=false update=false backup_dir="" toolchain=true firefox=true
+target="" esp_size=1G data_size=rest dry=false yes=false update=false backup_dir="" toolchain=true firefox=true packages=true
 usb_img="$ROOT/target/usb/kellos-usb.img"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,7 +67,8 @@ while [ $# -gt 0 ]; do
     --usb-image) usb_img="$2"; shift 2 ;;
     --no-toolchain) toolchain=false; shift ;;
     --no-firefox) firefox=false; shift ;;
-    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
+    --no-packages) packages=false; shift ;;
+    -h|--help) sed -n '2,47p' "$0"; exit 0 ;;
     -*) echo "install-disk: unknown option $1" >&2; exit 1 ;;
     *) [ -z "$target" ] || { echo "install-disk: one disk only" >&2; exit 1; }; target="$1"; shift ;;
   esac
@@ -280,6 +284,20 @@ if $firefox; then
     fi
   else
     echo "firefox: no Firefox ESR on this host (apt install firefox-esr): /opt/firefox not installed" >&2
+  fi
+fi
+
+# The packages mkusb.sh fetched onto the data partition, new or upgraded.
+if $packages; then
+  pk_dir="$(dirname "$usb_img")/packages"
+  if [ -d "$pk_dir" ]; then
+    if $image; then
+      bash "$ROOT/tools/install-packages.sh" --data "$target" --offset $((DATA_START * 512)) "$pk_dir" | sed 's/^/packages: /'
+    else
+      bash "$ROOT/tools/install-packages.sh" --data "$data_dev" "$pk_dir" | sed 's/^/packages: /'
+    fi
+  else
+    echo "packages: no $pk_dir (tools/mkusb.sh fetches them): Steam's packages not installed" >&2
   fi
 fi
 

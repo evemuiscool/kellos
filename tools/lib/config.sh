@@ -10,6 +10,8 @@
 #   KELLOS_TOOLCHAIN_DIST  the toolchain's .tar.xz files (default: $KELLOS_TOOLCHAIN_DIR/build/dist)
 #   KELLOS_GUI             the kellos-gui checkout (default: ../kellos-gui beside the tree)
 #   KELLOS_PKG             the kpkg checkout: package manager and recipes (default: ../kpkg)
+#   KELLOS_PKG_REPO        package repository: a URL or a directory with a signed index
+#                          (default: https://kellos.org/pkg/; tools/fetch-packages.sh)
 #   KELLOS_NVIDIA          nv-kernel.o to link the NVIDIA driver in (default: none)
 kellos_config() {
   local root="$1" f main saved
@@ -20,7 +22,7 @@ kellos_config() {
   fi
   if [ -f "$f" ]; then
     # The environment wins: remember what is set, read the file, put those back.
-    saved="$(declare -p KELLOS_TOOLCHAIN_DIR KELLOS_TOOLCHAIN_DIST KELLOS_GUI KELLOS_PKG KELLOS_NVIDIA 2>/dev/null || true)"
+    saved="$(declare -p KELLOS_TOOLCHAIN_DIR KELLOS_TOOLCHAIN_DIST KELLOS_GUI KELLOS_PKG KELLOS_PKG_REPO KELLOS_NVIDIA 2>/dev/null || true)"
     . "$f"
     eval "$saved"
   fi

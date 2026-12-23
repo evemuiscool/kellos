@@ -8,13 +8,19 @@
 #                                log to (the last 8 boots; src/logdisk.rs). Read it back
 #                                on Linux with: sudo tools/usblog.py
 #
-#   tools/mkusb.sh [--netconsole IP:PORT] [--release] [--no-gui] [--toolchain]
+#   tools/mkusb.sh [--netconsole IP:PORT] [--release] [--no-gui] [--toolchain] [--no-packages]
 #
 # By default the ramdisk also gets:
+#   - glibc, 64- and 32-bit, for Debian's programs (tools/install-glibc.sh and
+#     install-glibc32.sh --runtime). No i386 libraries on this host: an error.
 #   - the GUI (compositor, terminal, editor, file manager, wlbridge) from the kellos-gui
 #     tree (KELLOS_GUI, default ../kellos-gui) by its tools/install-kellos.sh, which
 #     makes Kellos boot into the GUI (/disk/etc/profile.d/gui.sh). Not found: a warning.
-# --no-gui leaves it out.
+# --no-gui leaves the GUI out.
+#
+# Too big for a ramdisk, and so fetched into target/usb/packages for the data partition of
+# an installed Kellos (tools/install-disk.sh): the package `steam`, which is Steam's
+# launcher and all that Steam needs (tools/fetch-packages.sh). --no-packages: not those.
 #
 # --toolchain also puts the native Rust toolchain in the ramdisk, at /disk/rust
 # (tools/install-kellos-toolchain.sh, KELLOS_TOOLCHAIN_DIST). That's ~0.7 GiB more,
@@ -42,14 +48,15 @@ export PATH="$PATH:/sbin:/usr/sbin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 . "$ROOT/tools/lib/config.sh" "$ROOT"
-netconsole="" profile=debug cargo_flags=() gui=true toolchain=false
+netconsole="" profile=debug cargo_flags=() gui=true toolchain=false packages=true
 while [ $# -gt 0 ]; do
   case "$1" in
     --netconsole) netconsole="$2"; shift 2 ;;
     --release) profile=release; cargo_flags+=(--release); shift ;;
     --no-gui) gui=false; shift ;;
     --toolchain) toolchain=true; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    --no-packages) packages=false; shift ;;
+    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
     *) echo "mkusb: unknown argument $1" >&2; exit 1 ;;
   esac
 done
@@ -81,6 +88,9 @@ ramdisk_room() { # MiB
   truncate -s $(( $(stat -c %s "$img") + ($1 << 20) - free + (16 << 20) )) "$img"
   resize2fs -f "$img" >/dev/null 2>&1
 }
+# glibc for Debian's programs of both word sizes.
+bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img"
+bash "$ROOT/tools/install-glibc32.sh" --runtime "$out/ramdisk.img"
 if [ -n "$netconsole" ]; then
   printf '%s\n' "$netconsole" > "$out/netconsole.conf"
   # debugfs's mkdir on an existing directory corrupts nothing but fails; only make /etc
@@ -131,7 +141,6 @@ if [ -n "${KELLOS_NVIDIA:-}" ]; then
   # NVIDIA's own nvidia-smi + NVML (glibc programs), when the matching .debs are found
   # (tools/install-nvidia-smi.sh). Run it with KELLOS_STRACE=1 to log its syscalls.
   if NVIDIA_DEB_DIR="${NVIDIA_DEB_DIR:-}" bash -c 'd=${NVIDIA_DEB_DIR:-$(ls -d /var/cuda-repo-*-local 2>/dev/null | head -1)}; [ -f "$d/libnvidia-ml1_'"$ver"'-1_amd64.deb" ]'; then
-    bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img"
     bash "$ROOT/tools/install-nvidia-smi.sh" "$out/ramdisk.img"
     # libcuda + user/cuda/cudatest (needs nvcc), for a kernel with nvidia-uvm.
     if [ -n "${KELLOS_NVIDIA_UVM:-}" ]; then
@@ -208,12 +217,11 @@ if [ ${#fws[@]} -gt 0 ]; then
   echo "firmware: ${fws[*]} in /disk/lib/firmware on the ramdisk"
 fi
 
-# The GUI: glibc first (the compositor is a dynamic glibc program), then its own
-# installer, which also makes Kellos boot into it.
+# The GUI (a dynamic glibc program), by its own installer, which also makes Kellos boot
+# into it.
 if $gui; then
   gui_dir="$KELLOS_GUI"
   if [ -x "$gui_dir/tools/install-kellos.sh" ]; then
-    bash "$ROOT/tools/install-glibc.sh" "$out/ramdisk.img" >/dev/null
     ramdisk_room 96   # install-kellos.sh writes with debugfs and doesn't grow the image
     bash "$gui_dir/tools/install-kellos.sh" "$out/ramdisk.img" | sed 's/^install-kellos: /gui: /'
     # The taskbar's Firefox entry (it lists /disk/gui's programs). Firefox itself is on
@@ -231,6 +239,18 @@ SH
       | debugfs -w -f - "$out/ramdisk.img" >/dev/null 2>&1
     debugfs -R "stat /gui/firefox" "$out/ramdisk.img" 2>/dev/null | grep -q '^Inode:' \
       || { echo "mkusb: can't write /gui/firefox into the ramdisk" >&2; exit 1; }
+    # Steam's, too: the package `steam` is on the data partition (tools/install-packages.sh).
+    cat > "$ff_launcher" <<'SH'
+#!/bin/sh
+[ -x /opt/steam/bin/steam ] && exec /opt/steam/bin/steam "$@"
+echo "steam: not installed: kpkg install steam" >&2
+exit 1
+SH
+    debugfs -w -R "rm /gui/steam" "$out/ramdisk.img" >/dev/null 2>&1 || true
+    printf 'write %s /gui/steam\nsif /gui/steam mode 0100755\n' "$ff_launcher" \
+      | debugfs -w -f - "$out/ramdisk.img" >/dev/null 2>&1
+    debugfs -R "stat /gui/steam" "$out/ramdisk.img" 2>/dev/null | grep -q '^Inode:' \
+      || { echo "mkusb: can't write /gui/steam into the ramdisk" >&2; exit 1; }
     rm -f "$ff_launcher"
   else
     echo "mkusb: no GUI tree at $gui_dir (KELLOS_GUI): ramdisk without the GUI" >&2
@@ -246,6 +266,13 @@ if $toolchain; then
   else
     echo "mkusb: no Kellos toolchain in $dist (KELLOS_TOOLCHAIN_DIST in kellos.env): ramdisk without rustc" >&2
   fi
+fi
+
+# For the data partition. An older image's must not stay beside this one.
+if $packages; then
+  bash "$ROOT/tools/fetch-packages.sh" "$out/packages"
+else
+  rm -rf "$out/packages"
 fi
 
 # Built from outside the kernel tree (see tools/runner.sh).

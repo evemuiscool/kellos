@@ -42,7 +42,10 @@ package (or to none) and removes packages that others need.
 | `coreutils` | GNU coreutils | kellos |
 | `dbus` | the D-Bus daemon and tools (`dbus-run-session`) | kellos |
 | `mesa` | OpenGL and Vulkan drawn by the CPU (Debian's Mesa) | glibc |
+| `mesa32` | the same for 32-bit programs | glibc |
 | `xwayland` | an X server in a GUI window; `xrun PROGRAM` runs an X11 program on one | glibc |
+| `steam` | Steam's launcher, and as dependencies everything Steam needs; the first start downloads the client from Valve, and root's runs as the user `steam` | glibc |
+| `tar` | GNU tar | kellos |
 | `ca-certificates` | Mozilla's certificate authorities (Debian's bundle) | |
 
 The Kellos installer already puts `rust` and `firefox` in `/opt`, not through kpkg. To

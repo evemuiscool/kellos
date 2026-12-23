@@ -4,7 +4,7 @@
 # disk with kellos-install, shrinking another system's ext4 partition if asked.
 #
 #   tools/mkinstaller.sh [--release] [--no-toolchain] [--no-firefox] [--no-git]
-#                        [--no-claude] [--claude-login]
+#                        [--no-claude] [--claude-login] [--no-packages]
 #   -> target/installer/kellos-installer.img
 #
 # The stick (GPT):
@@ -18,7 +18,8 @@
 #        data.img   the data partition, prepared here: /opt/rust (the native Rust
 #                   toolchain, KELLOS_TOOLCHAIN_DIST), /opt/firefox (the host's Firefox
 #                   ESR), git and Claude Code (the host's), as tools/install-disk.sh
-#                   would put them; built small and grown to fill the partition
+#                   would put them, and the package `steam` with all it needs
+#                   (tools/install-packages.sh); built small and grown to fill the partition
 #        manifest   what is in it
 #
 # --claude-login copies your Claude Code login (~/.claude.json, ~/.claude) onto the
@@ -33,7 +34,7 @@ cd "$ROOT"
 . "$ROOT/tools/lib/config.sh" "$ROOT"
 . "$ROOT/tools/lib/kellos-esp.sh"
 
-mkusb_args=() toolchain=true firefox=true git=true claude=true claude_login=false
+mkusb_args=() toolchain=true firefox=true git=true claude=true claude_login=false packages=true
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) mkusb_args+=(--release); shift ;;
@@ -41,8 +42,9 @@ while [ $# -gt 0 ]; do
     --no-firefox) firefox=false; shift ;;
     --no-git) git=false; shift ;;
     --no-claude) claude=false; shift ;;
+    --no-packages) packages=false; mkusb_args+=(--no-packages); shift ;;
     --claude-login) claude_login=true; shift ;;
-    -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "mkinstaller: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -87,6 +89,10 @@ if $claude; then
   la=(); $claude_login && la=(--with-login)
   bash tools/install-claude.sh --image "$img" ${la[@]+"${la[@]}"} | sed 's/^/claude: /'
   manifest+=("claude: $( (claude --version 2>/dev/null || echo installed) | head -1)$($claude_login && echo ', with login' || true)")
+fi
+if $packages; then
+  bash tools/install-packages.sh --data "$img" --offset 0 "$ROOT/target/usb/packages" | sed 's/^/packages: /'
+  manifest+=("packages: $(cd "$ROOT/target/usb/packages" && printf '%s ' *.kpkg | sed 's/\.kpkg//g')")
 fi
 e2fsck -fy "$img" >/dev/null 2>&1 || true
 e2fsck -fn "$img" >/dev/null 2>&1 || die "data.img fails e2fsck"

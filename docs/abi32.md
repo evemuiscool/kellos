@@ -78,7 +78,7 @@ seccomp filter sees it as `AUDIT_ARCH_I386`.
 `tools/install-glibc32.sh [image] [host-program...]` copies the host's i386 glibc (Debian's
 `libc6:i386`, `libstdc++6:i386`) and 32-bit programs to a data disk, as `install-glibc.sh`
 does for 64-bit ones. Kellos finds them through the links `/lib/ld-linux.so.2` and
-`/lib/i386-linux-gnu`.
+`/lib/i386-linux-gnu`. `tools/mkusb.sh` puts the libraries (`--runtime`) in every boot image.
 
 ## Tests
 

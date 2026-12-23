@@ -5,6 +5,7 @@
 #   /lib64/ld-linux-x86-64.so.2     -> /disk/lib64/        (glibc's dynamic linker)
 #   /lib/x86_64-linux-gnu/*.so*     -> /disk/lib/x86_64-linux-gnu/
 #   /disk/bin/ghello, gxx, gthreads, <programs>           (on PATH)
+#   /usr/bin/ldd                    -> /disk/bin/ldd       (glibc's; it runs both word sizes)
 #
 #   tools/install-glibc.sh [image] [host-program...]      e.g. /usr/bin/ls /usr/bin/stat
 #
@@ -38,6 +39,11 @@ for l in librt.so.1 libpthread.so.0 libdl.so.2 libutil.so.1; do [ -e "$libdir/$l
 # libresolv is glibc's too (it must match this ld.so), so it lives here, not with the
 # programs that need it (git's curl, on the data partition: tools/install-git.sh).
 [ -e "$libdir/libresolv.so.2" ] && libs["$libdir/libresolv.so.2"]=1
+# So do the rest of glibc's (and libcrypt, once part of it): kpkg's packages leave all of
+# them out, counting on the ramdisk's.
+for l in libanl.so.1 libmvec.so.1 libBrokenLocale.so.1 libnss_files.so.2 libnss_dns.so.2 libnss_compat.so.2 libthread_db.so.1 libcrypt.so.1 libstdc++.so.6; do
+    [ -e "$libdir/$l" ] && libs["$libdir/$l"]=1
+done
 for p in "${progs[@]}" ${GLIBC_LIBS_FOR:-}; do
     while read -r path; do libs["$path"]=1; done < <(ldd "$p" | awk '/=> \// { print $3 }')
 done
@@ -68,6 +74,7 @@ put() { # host-file disk-path mode
 put "$(readlink -f "$ld")" lib64/ld-linux-x86-64.so.2 0100755
 for l in "${!libs[@]}"; do put "$(readlink -f "$l")" "lib/x86_64-linux-gnu/$(basename "$l")" 0100644; done
 for p in "${progs[@]}"; do put "$(readlink -f "$p")" "bin/$(basename "$p")" 0100755; done
+[ -f /usr/bin/ldd ] && put /usr/bin/ldd bin/ldd 0100755
 debugfs -w -f "$cmds" "$img" >/dev/null 2>&1
 e2fsck -fn "$img" >/dev/null 2>&1 || { echo "filesystem check failed on $img" >&2; exit 1; }
 echo "installed glibc ($(ldd --version | head -1 | awk '{ print $NF }')), ${#libs[@]} libraries and ${#progs[@]} programs into $img"
