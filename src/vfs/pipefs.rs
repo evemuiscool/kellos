@@ -105,7 +105,9 @@ fn mnt() -> &'static Arc<Mount> {
 pub fn new_pipe(flags: u32) -> (FileRef, FileRef) {
     let m = mnt();
     let now = super::Timespec::now();
-    let meta = InodeMeta { mode: S_IFIFO | 0o600, nlink: 1, atime: now, mtime: now, ctime: now, ..Default::default() };
+    // Its maker's, who may open it again through /proc/self/fd (a shell's `<(...)`).
+    let (uid, gid) = crate::cred::with_current_cred(|c, _| (c.fsuid, c.fsgid));
+    let meta = InodeMeta { mode: S_IFIFO | 0o600, uid, gid, nlink: 1, atime: now, mtime: now, ctime: now, ..Default::default() };
     let inode = Inode::new(&m.sb, NEXT_INO.fetch_add(1, Ordering::Relaxed), meta, Box::new(PipeInodeOps), None);
     let d = Dentry::new_anon(&m.sb, Some(m.root.clone()), "pipe", inode);
     let path = Path { mnt: m.clone(), dentry: d };

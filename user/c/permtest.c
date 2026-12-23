@@ -127,6 +127,17 @@ static int user_child(void) {
 
     /* A 0777 directory: new files are ours. */
     check("create in 0777 dir", put(P(0, "open/mine"), 0644), 0);
+    {
+        /* A pipe is its maker's: opened again by name, as a shell's <(...) is. */
+        int p[2];
+        char name[] = "/proc/self/fd/0?";
+        check("pipe", pipe(p), 0);
+        if (p[0] < 10) { name[14] = '0' + p[0]; name[15] = 0; } else { name[14] = '0' + p[0] / 10; name[15] = '0' + p[0] % 10; }
+        fd = open(name, O_RDONLY, 0);
+        check("open our own pipe by /proc/self/fd", fd >= 0, 1);
+        if (fd >= 0) close(fd);
+        close(p[0]); close(p[1]);
+    }
     check("new file uid", uid_of(P(0, "open/mine")), USER);
     check("new file gid", gid_of(P(0, "open/mine")), GROUP);
     check("chmod own file", chmod(P(0, "open/mine"), 0600), 0);
