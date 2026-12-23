@@ -248,7 +248,7 @@ exit $?
     for p in ["abiinfo", "abiinfo-dyn"] {
         expect(&out, &[&format!("{p} std abi_info: abi_version=1 versions=1..=1 personality=Kellos cpus="),
                        &format!("{p} std features=LINUX_ABI"),
-                       &format!("{p} std release=0.3.0 build="),
+                       &format!("{p} std release=0.3.1 build="),
                        &format!("{p} libc kellos_abi_info=128 size=128 syscall(1024)=8 same_features=true\n"),
                        &format!("{p} std::os::kellos::fs st_ino(/)=")]);
     }

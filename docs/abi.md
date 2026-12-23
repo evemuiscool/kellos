@@ -189,7 +189,7 @@ struct kellos_abi_info {        /* <kellos/abi.h>; 128 bytes, no padding */
     uint32_t personality;       /* KELLOS_PERSONALITY_KELLOS (1) */
     uint32_t cpus;              /* CPUs online */
     uint64_t features;          /* KELLOS_FEATURE_* */
-    char release[32];           /* kernel release, as uname tells Kellos programs ("0.3.0") */
+    char release[32];           /* kernel release, as uname tells Kellos programs ("0.3.1") */
     char build_id[64];          /* "<git commit>[-dirty] <profile>" */
 };
 ```

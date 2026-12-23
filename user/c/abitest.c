@@ -50,7 +50,7 @@ static int syscalls(void) {
     long rn = rfd < 0 ? -1 : read(rfd, rel, 64);
     if (rn > 0) rel[rn - 1] = 0;
     close(rfd);
-    if (!streq(u.f[2], linux_abi ? "6.12.0-kellos" : "0.3.0") || !streq(rel, u.f[2])) { print("release failed\n"); return 1; }
+    if (!streq(u.f[2], linux_abi ? "6.12.0-kellos" : "0.3.1") || !streq(rel, u.f[2])) { print("release failed\n"); return 1; }
     long pid = getpid();
     if (pid <= 0 || getppid() <= 0) { print("getpid failed\n"); return 1; }
     char *m = mmap(0, 8192, 3, 0x22, -1, 0); /* PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS */

@@ -108,7 +108,7 @@ pub mod kellos {
 }
 
 /// The kernel's release, as `uname` reports it to Kellos programs.
-pub const KERNEL_RELEASE: &str = "0.3.0";
+pub const KERNEL_RELEASE: &str = "0.3.1";
 /// The release Linux programs are told: they compare it with the Linux version they
 /// need (glibc before 2.37 or so aborts with "kernel too old" below 3.2).
 pub const LINUX_RELEASE: &str = "6.12.0-kellos";
@@ -149,7 +149,7 @@ pub mod info {
         pub cpus: u32,
         /// KELLOS_FEATURE_* bits.
         pub features: u64,
-        /// Kernel release ("0.3.0"), NUL-terminated.
+        /// Kernel release ("0.3.1"), NUL-terminated.
         pub release: [u8; 32],
         /// Kernel build: "<git commit>[-dirty] <profile>", NUL-terminated.
         pub build_id: [u8; 64],
