@@ -140,3 +140,9 @@ fn unix_datagrams_to_a_shut_socket_fail() { expect_ok(&["repro_dgramshut"]); }
 /// sandbox and kept its TAP device (syzkaller, "tun: ioctl(TUNSETIFF) failed").
 #[test_case]
 fn parent_death_signals_are_sent() { expect_ok(&["repro_pdeath"]); }
+
+/// Two threads in execve at once waited for each other to exit, for ever and unkillably
+/// (syzkaller, "tun: ioctl(TUNSETIFF) failed": the leftovers kept the TAP device); now the
+/// first one wins, like Linux.
+#[test_case]
+fn threads_racing_to_execve_do_not_deadlock() { expect_ok(&["repro_execrace"]); }

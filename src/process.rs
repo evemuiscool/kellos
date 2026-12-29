@@ -1663,15 +1663,17 @@ pub fn set_tid_address(addr: u64) -> Pid {
 /// execve from a multi-threaded process (Linux's de_thread): every other thread is told
 /// to exit and waited for. If the caller isn't the leader it then takes over the
 /// leader's pid, so the process keeps its pid. Returns false if this thread was itself
-/// told to exit meanwhile.
+/// told to exit, before (another thread's execve came first: waiting for that one, which
+/// waits for us, would never end) or meanwhile.
 fn de_thread() -> bool {
     let (me, tgid) = with_current(|p| (p.pid, p.tgid));
     let alone = with_sched(|s| {
+        if s.procs[&me].sig.zap { return None; }
         let alone = me == tgid && s.procs.values().all(|t| t.tgid != tgid || t.pid == me);
         if !alone { s.zap_group(tgid, None, Some(me)); }
-        alone
+        Some(alone)
     });
-    if alone { return true; }
+    match alone { None => return false, Some(true) => return true, Some(false) => {} }
     // finish_task_switch wakes the group's child_wq as each thread goes.
     let wq = with_current(|p| p.child_wq.clone());
     wq.wait_event(|| with_sched(|s| s.procs.values().all(|t| {
