@@ -555,7 +555,7 @@ pub fn close(h: &SockRef) {
         super::bump();
         Ok(())
     });
-    if h.ns.is_none() { super::genetlink::closed(id); }
+    super::genetlink::closed(h);
     h.poll();
 }
 

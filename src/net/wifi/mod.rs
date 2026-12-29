@@ -30,7 +30,7 @@ pub mod sim;
 pub mod station;
 pub mod wpa;
 
-use crate::net::{self, dhcp::Dhcp, iface::Iface, NetDevice};
+use crate::net::{self, dhcp::Dhcp, iface::Iface, ns::{NetNs, Ns}, Net, NetDevice};
 use crate::sync::{wait_on, SpinLockNoIrq, WaitOpts, WaitQueue};
 use crate::syscall::errno::*;
 use crate::syscall::{copy_to_user, read_user, write_user};
@@ -39,7 +39,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use frame::{Bss, Channel, Mac};
@@ -132,6 +132,11 @@ pub struct Dev {
     rfkill: AtomicU32,
     /// The MAC80211_HWSIM radio id, for simulated radios.
     pub hwsim: Option<u32>,
+    /// The network namespace its interface is in: only simulated radios are ever in
+    /// another than the initial one, and go when it does. (Not a reference to it: the
+    /// namespace has the interface, which has us.)
+    ns: Option<Weak<NetNs>>,
+    pub ns_ino: u64,
     shared: SpinLockNoIrq<Shared>,
 }
 
@@ -140,8 +145,6 @@ static NEXT_PHY: AtomicU32 = AtomicU32::new(0);
 
 /// Every radio there is.
 pub fn devs() -> Vec<Arc<Dev>> { DEVS.lock().iter().flatten().cloned().collect() }
-pub fn by_ifindex(i: u32) -> Option<Arc<Dev>> { devs().into_iter().find(|d| d.ifindex == i) }
-pub fn by_phy(p: u32) -> Option<Arc<Dev>> { devs().into_iter().find(|d| d.phy == p) }
 
 pub fn now_ms() -> u64 { crate::time::monotonic_ns() / 1_000_000 }
 
@@ -151,7 +154,7 @@ struct WlanDev { dev: Arc<Dev>, mac: [u8; 6], link: bool }
 
 impl NetDevice for WlanDev {
     fn name(&self) -> String { self.dev.driver.clone() }
-    // Its thread and nl80211 look for it in the initial network namespace.
+    // Its thread and nl80211 look for it in the namespace it was made in.
     fn movable(&self) -> bool { false }
     fn mac(&self) -> [u8; 6] { self.mac }
     fn link_up(&self) -> bool { self.link }
@@ -186,6 +189,8 @@ pub struct Opts {
     pub hwsim: Option<u32>,
     /// The wiphy's name, if not "phyN" (taken if nobody has it).
     pub phy_name: Option<String>,
+    /// The network namespace to make it in.
+    pub ns: Ns,
 }
 
 /// Add a radio that needs no starting to know its address (a simulated one), with its
@@ -216,7 +221,7 @@ pub fn remove(dev: &Arc<Dev>) {
         s.carrier = false;
     }
     WQ.wake_all();
-    let _ = net::with(|n| { n.remove_iface(dev.ifindex); Ok(()) });
+    let _ = dev.net(|n| { n.remove_iface(dev.ifindex); Ok(()) });
     rfkill::remove(dev.rfkill.load(Ordering::Relaxed));
     if let Some(d) = DEVS.lock().get_mut(dev.slot) { *d = None; }
     crate::vfs::devfs::remove_node(&format!("wifi{}", dev.slot));
@@ -243,7 +248,7 @@ fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<
         Some(n) if !n.is_empty() && n.len() < 64 && !devs().iter().any(|d| &d.phy_name == n) => n.clone(),
         _ => format!("phy{phy}"),
     };
-    let dev = net::with(|net| {
+    let dev = net::ns::with(&opts.ns, |net| {
         // The lowest free wlanN, as Linux names them.
         let name = (0..1000).map(|k| format!("wlan{k}")).find(|n| net.iface_by_name(n).is_none()).ok_or(ENFILE)?;
         let index = net::iface::next_index();
@@ -253,6 +258,7 @@ fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<
             let dev = Arc::new(Dev {
                 ifname: name.clone(), driver: radio.name(), slot, phy, phy_name: phy_name.clone(), mac: caps.mac, ghz5: caps.ghz5,
                 ifindex: index, rfkill: AtomicU32::new(u32::MAX), hwsim: opts.hwsim,
+                ns: opts.ns.as_ref().map(Arc::downgrade), ns_ino: net::ns::ino(&opts.ns),
                 shared: SpinLockNoIrq::new(Shared { iftype: IFTYPE_STATION, ..Shared::default() }),
             });
             if slot == devs.len() { devs.push(Some(dev.clone())); } else { devs[slot] = Some(dev.clone()); }
@@ -269,7 +275,7 @@ fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<
     let (idx, blocked) = rfkill::add(rfkill::TYPE_WLAN, Arc::new(move |on| { if let Some(d) = weak.upgrade() { d.block(on); } }));
     dev.rfkill.store(idx, Ordering::Relaxed);
     if blocked { dev.block(true); }
-    if opts.up { let _ = net::with(|net| net.set_up(dev.ifindex, true)); }
+    if opts.up { let _ = dev.net(|net| net.set_up(dev.ifindex, true)); }
     net::start_background(); // not running yet if this is the only network card
     static MAJOR: spin::Once<Option<u32>> = spin::Once::new();
     let major = *MAJOR.call_once(|| {
@@ -281,12 +287,17 @@ fn register(radio: &dyn Radio, caps: &station::Caps, opts: &Opts) -> Result<Arc<
 }
 
 impl Dev {
+    /// Run `f` on the stack its interface is in (ENODEV if that namespace is gone).
+    pub fn net<R>(&self, f: impl FnOnce(&mut Net) -> Result<R, i64>) -> Result<R, i64> {
+        let ns = match &self.ns { None => None, Some(w) => Some(w.upgrade().ok_or(ENODEV)?) };
+        net::ns::with(&ns, f)
+    }
     /// The interface's name now.
     pub fn ifname(&self) -> String {
-        net::with(|n| Ok(n.iface(self.ifindex).map(|i| i.name.clone()))).ok().flatten().unwrap_or_else(|| self.ifname.clone())
+        self.net(|n| Ok(n.iface(self.ifindex).map(|i| i.name.clone()))).ok().flatten().unwrap_or_else(|| self.ifname.clone())
     }
     /// Is the interface up?
-    pub fn is_up(&self) -> bool { net::with(|n| Ok(n.iface(self.ifindex).is_some_and(|i| i.up()))).unwrap_or(false) }
+    pub fn is_up(&self) -> bool { self.net(|n| Ok(n.iface(self.ifindex).is_some_and(|i| i.up()))).unwrap_or(false) }
     pub fn iftype(&self) -> u32 { self.shared.lock().iftype }
     pub fn ibss(&self) -> Option<ibss::Params> { self.shared.lock().ibss.clone() }
     pub fn networks(&self) -> Vec<Bss> { self.shared.lock().networks.clone() }
@@ -334,23 +345,6 @@ impl Dev {
     pub fn connect(&self, n: Network) { self.command(Cmd::Connect(n)); }
     pub fn disconnect(&self) { self.command(Cmd::Disconnect); }
 
-    /// Back to how it was made: a station on no network, interface down and named as at
-    /// first.
-    pub fn reset(&self) {
-        {
-            let mut s = self.shared.lock();
-            s.iftype = IFTYPE_STATION;
-            s.ibss = None;
-        }
-        self.command(Cmd::Reset);
-        let _ = net::with(|n| {
-            n.set_up(self.ifindex, false)?;
-            let renamed = n.iface(self.ifindex).is_some_and(|i| i.name != self.ifname);
-            if renamed && n.iface_by_name(&self.ifname).is_none() { n.rename(self.ifindex, &self.ifname)?; }
-            Ok(())
-        });
-    }
-
     /// Its kill switch changed.
     fn block(&self, on: bool) {
         {
@@ -360,7 +354,7 @@ impl Dev {
         }
         if on {
             self.command(Cmd::Reset);
-            let _ = net::with(|n| n.set_up(self.ifindex, false));
+            let _ = self.net(|n| n.set_up(self.ifindex, false));
         }
     }
 }
@@ -380,7 +374,7 @@ fn run(radio: &mut dyn Radio, dev: Option<Arc<Dev>>) {
         Some(d) => d,
         None => {
             crate::serial_println!("[wifi] {}: {}, {}{}", name, net::fmt_mac(caps.mac), if caps.ghz5 { "2.4 and 5 GHz" } else { "2.4 GHz" }, if caps.ht.is_some() { ", 802.11n" } else { "" });
-            match register(radio, &caps, &Opts { up: true, dhcp: true, hwsim: None, phy_name: None }) {
+            match register(radio, &caps, &Opts { up: true, dhcp: true, hwsim: None, phy_name: None, ns: None }) {
                 Ok(d) => d,
                 Err(e) => { crate::serial_println!("[wifi] {}: no interface ({})", name, e); return; }
             }

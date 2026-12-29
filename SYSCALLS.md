@@ -146,7 +146,7 @@ A network namespace has interfaces, addresses, routes, ports, abstract AF_UNIX n
 down. rtnetlink makes veth pairs (`ip link add type veth`) and moves interfaces
 (`IFLA_NET_NS_PID`, `IFLA_NET_NS_FD`), network cards too, but not WiFi ones. There is no
 packet forwarding, bridge or NAT, so a namespace reaches the outside only through a card
-moved into it. Generic netlink there has no nl80211.
+moved into it. Simulated WiFi radios belong to the namespace they were made in.
 A `/proc/<pid>/ns` file can be bind-mounted to keep a namespace (not a mount namespace's).
 Missing: the other namespaces (ipc, uts, cgroup, time; `/proc/<pid>/ns` doesn't list
 them, so programs can tell), shared mounts, `devpts`

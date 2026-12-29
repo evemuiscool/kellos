@@ -11,7 +11,7 @@
 //! ENODEV if there's none), the capability (EPERM), the interface being up (ENETDOWN),
 //! then the command's own.
 use super::frame::{Channel, Mac, IE_RATES, IE_RSN, IE_SSID};
-use super::{by_ifindex, by_phy, devs, ibss, Dev, IFTYPE_ADHOC, IFTYPE_STATION};
+use super::{devs, ibss, Dev, IFTYPE_ADHOC, IFTYPE_STATION};
 use crate::net::genetlink::{notify, Req, GRP_NL80211_SCAN, NL80211_ID};
 use crate::net::netlink::Msg;
 use crate::syscall::errno::*;
@@ -95,26 +95,34 @@ pub fn channel_of(mhz: u32) -> Option<Channel> {
 
 fn wdev_id(d: &Dev) -> u64 { (d.phy as u64) << 32 | 1 }
 
+/// The radios of the requester's network namespace.
+fn radios(r: &Req) -> impl Iterator<Item = Arc<Dev>> {
+    let ino = crate::net::ns::ino(r.ns);
+    devs().into_iter().filter(move |d| d.ns_ino == ino)
+}
+fn by_ifindex(r: &Req, i: u32) -> Option<Arc<Dev>> { radios(r).find(|d| d.ifindex == i) }
+fn by_phy(r: &Req, p: u32) -> Option<Arc<Dev>> { radios(r).find(|d| d.phy == p) }
+
 /// The radio a request names by interface, wiphy or wireless device.
 fn find(r: &Req) -> Result<Arc<Dev>, i64> {
-    if let Some(i) = r.u32(ATTR_IFINDEX) { return by_ifindex(i).ok_or(ENODEV); }
+    if let Some(i) = r.u32(ATTR_IFINDEX) { return by_ifindex(r, i).ok_or(ENODEV); }
     if let Some(w) = r.get(ATTR_WDEV).filter(|v| v.len() == 8) {
         let w = u64::from_ne_bytes(w.try_into().unwrap());
-        return by_phy((w >> 32) as u32).filter(|d| wdev_id(d) == w).ok_or(ENODEV);
+        return by_phy(r, (w >> 32) as u32).filter(|d| wdev_id(d) == w).ok_or(ENODEV);
     }
-    if let Some(p) = r.u32(ATTR_WIPHY) { return by_phy(p).ok_or(ENODEV); }
+    if let Some(p) = r.u32(ATTR_WIPHY) { return by_phy(r, p).ok_or(ENODEV); }
     Err(EINVAL)
 }
 
 /// The interface a request names (ENODEV for one that isn't a radio's).
 fn find_netdev(r: &Req) -> Result<Arc<Dev>, i64> {
-    if let Some(i) = r.u32(ATTR_IFINDEX) { return by_ifindex(i).ok_or(ENODEV); }
+    if let Some(i) = r.u32(ATTR_IFINDEX) { return by_ifindex(r, i).ok_or(ENODEV); }
     if r.has(ATTR_WDEV) { return find(r); }
     Err(EINVAL)
 }
 
-fn admin() -> Result<(), i64> {
-    if crate::cred::capable(crate::cred::CAP_NET_ADMIN) { Ok(()) } else { Err(EPERM) }
+fn admin(r: &Req) -> Result<(), i64> {
+    if crate::net::ns::capable(r.ns, crate::cred::CAP_NET_ADMIN) { Ok(()) } else { Err(EPERM) }
 }
 
 /// For the commands that need the interface up.
@@ -123,7 +131,7 @@ fn up(d: &Dev) -> Result<(), i64> { if d.is_up() { Ok(()) } else { Err(ENETDOWN)
 pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
     match r.cmd {
         CMD_GET_WIPHY if r.dump() => {
-            for d in devs() { out.push(wiphy_msg(r, &d, true)); }
+            for d in radios(r) { out.push(wiphy_msg(r, &d, true)); }
             out.push(r.done());
             Ok(())
         }
@@ -131,7 +139,7 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
         CMD_GET_INTERFACE if r.dump() => {
             // Optionally of one wiphy.
             let only = r.u32(ATTR_WIPHY);
-            for d in devs().into_iter().filter(|d| only.is_none_or(|p| p == d.phy)) {
+            for d in radios(r).filter(|d| only.is_none_or(|p| p == d.phy)) {
                 let mut m = r.reply(CMD_NEW_INTERFACE, true);
                 interface(&mut m, &d);
                 out.push(m.done());
@@ -148,7 +156,7 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
         }
         CMD_SET_INTERFACE => {
             let d = find_netdev(r)?;
-            admin()?;
+            admin(r)?;
             if let Some(t) = r.u32(ATTR_IFTYPE) { d.set_iftype(t)?; }
             if r.get(ATTR_4ADDR).is_some_and(|v| v.first().is_some_and(|&x| x != 0)) { return Err(EOPNOTSUPP); }
             Ok(())
@@ -190,16 +198,16 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
         }
         CMD_TRIGGER_SCAN => {
             let d = find_netdev(r)?;
-            admin()?;
+            admin(r)?;
             up(&d)?;
             if d.iftype() != IFTYPE_STATION { return Err(EOPNOTSUPP); }
             d.scan();
-            notify(NL80211_ID, CMD_TRIGGER_SCAN, GRP_NL80211_SCAN, |m| ids(m, &d));
+            notify(&d, NL80211_ID, CMD_TRIGGER_SCAN, GRP_NL80211_SCAN, |m| ids(m, &d));
             Ok(())
         }
         CMD_CONNECT => {
             let d = find_netdev(r)?;
-            admin()?;
+            admin(r)?;
             up(&d)?;
             let ssid = r.get(ATTR_SSID).filter(|s| !s.is_empty() && s.len() <= 32).ok_or(EINVAL)?;
             if d.iftype() != IFTYPE_STATION { return Err(EOPNOTSUPP); }
@@ -210,7 +218,7 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
         }
         CMD_DISCONNECT => {
             let d = find_netdev(r)?;
-            admin()?;
+            admin(r)?;
             up(&d)?;
             if d.iftype() != IFTYPE_STATION { return Err(EOPNOTSUPP); }
             let (_, wanted, _, _) = d.link();
@@ -220,7 +228,7 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
         }
         CMD_JOIN_IBSS => {
             let d = find_netdev(r)?;
-            admin()?;
+            admin(r)?;
             up(&d)?;
             let ssid = r.get(ATTR_SSID).filter(|s| !s.is_empty()).ok_or(EINVAL)?;
             let beacon_interval = match r.u32(ATTR_BEACON_INTERVAL) {
@@ -237,7 +245,7 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
         }
         CMD_LEAVE_IBSS => {
             let d = find_netdev(r)?;
-            admin()?;
+            admin(r)?;
             up(&d)?;
             match d.leave_ibss() { Err(ENOTCONN) => Err(ENOLINK), x => x }
         }
@@ -322,5 +330,5 @@ fn wiphy_msg(r: &Req, d: &Dev, multi: bool) -> Vec<u8> {
 
 /// A radio's scan finished: tell the "scan" group (iw waits for this).
 pub fn scan_done(d: &Dev) {
-    notify(NL80211_ID, CMD_NEW_SCAN_RESULTS, GRP_NL80211_SCAN, |m| ids(m, d));
+    notify(d, NL80211_ID, CMD_NEW_SCAN_RESULTS, GRP_NL80211_SCAN, |m| ids(m, d));
 }

@@ -8,7 +8,8 @@
 //! wherever its descriptor goes (`SockRef`).
 //!
 //! A namespace lives as long as a process, a socket or an open /proc/<pid>/ns/net file
-//! has it. Then its cards go back to the initial namespace, down, and the rest is gone.
+//! has it. Then its cards go back to the initial namespace, down, and the rest is gone,
+//! simulated WiFi radios (wifi/hwsim.rs) too.
 //!
 //! Locks: each stack has its own, and nothing takes two at once. The last reference must
 //! not be dropped under one, nor under SCHED (`Drop` locks the initial namespace's).
@@ -151,8 +152,9 @@ impl Drop for NetNs {
     fn drop(&mut self) {
         ALL.lock().retain(|w| w.strong_count() > 0);
         COUNT.fetch_sub(1, Ordering::Relaxed);
+        super::wifi::hwsim::ns_gone(self.ino);
         let net = self.stack.get_mut();
-        let cards: Vec<u32> = net.ifaces.iter().filter(|i| i.dev.as_ref().is_some_and(|d| d.kind().is_none())).map(|i| i.index).collect();
+        let cards: Vec<u32> = net.ifaces.iter().filter(|i| i.dev.as_ref().is_some_and(|d| d.kind().is_none() && d.movable())).map(|i| i.index).collect();
         for i in cards.into_iter().filter_map(|c| net.detach(c)) {
             crate::serial_println!("[net] {}: back in the initial namespace", i.name);
             let _ = super::with(|n| { adopt(n, i); Ok(()) });

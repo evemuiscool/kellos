@@ -10,14 +10,16 @@
 //! sent instead (nothing here needs that; syzkaller registers only to be allowed to
 //! inject).
 //!
-//! Without network namespaces, each syzkaller executor process makes the same two
-//! radios again (same addresses) where Linux would make them in its own namespace: a
-//! NEW_RADIO with the address of a radio there is already returns that radio instead,
-//! back as it was made (a station on no network, interface down and named as at first).
+//! A radio belongs to the network namespace of whoever made it: its interface is there,
+//! only radios there hear it, and it goes when the namespace does. So each syzkaller
+//! executor process makes its two radios anew, with the same addresses, and whatever a
+//! test did to them (renamed one, left the network) is gone with them. (Linux keeps
+//! addresses unique across namespaces; here that is per namespace.)
 use super::frame::{Channel, Mac};
 use super::station::{Caps, Link, RxFrame, TxFrame};
 use super::{Dev, Opts, Radio};
 use crate::net::genetlink::{Req, GRP_HWSIM_CONFIG, HWSIM_ID};
+use crate::net::ns;
 use crate::sync::SpinLockNoIrq;
 use crate::syscall::errno::*;
 use alloc::boxed::Box;
@@ -63,6 +65,8 @@ const CUSTOM_REGS: u32 = 3;
 /// A simulated radio's antenna.
 struct Air {
     id: u32,
+    /// Its network namespace's inode number.
+    ns: u64,
     mac: Mac,
     /// Tuned to (0: switched off).
     channel: AtomicU8,
@@ -71,13 +75,16 @@ struct Air {
     p2p: bool,
     chanctx: bool,
     /// Goes away when this socket is closed (HWSIM_ATTR_DESTROY_RADIO_ON_CLOSE).
-    owner: Option<u32>,
+    owner: Option<Sock>,
 }
+
+/// A netlink socket: its network namespace and its number there.
+type Sock = (u64, u32);
 
 static AIRS: SpinLockNoIrq<Vec<Arc<Air>>> = SpinLockNoIrq::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-/// The socket registered as the medium simulator (0: none).
-static WMEDIUMD: AtomicU32 = AtomicU32::new(0);
+/// The sockets registered as medium simulators, at most one per network namespace.
+static WMEDIUMD: SpinLockNoIrq<Vec<Sock>> = SpinLockNoIrq::new(Vec::new());
 
 impl Air {
     fn hear(&self, data: Vec<u8>, channel: Channel, signal: i8) {
@@ -98,7 +105,7 @@ impl Radio for Hwsim {
     fn send(&mut self, f: TxFrame) {
         let ch = self.air.channel.load(Ordering::Relaxed);
         if ch == 0 { return; }
-        let others: Vec<Arc<Air>> = AIRS.lock().iter().filter(|a| a.id != self.air.id && a.channel.load(Ordering::Relaxed) == ch).cloned().collect();
+        let others: Vec<Arc<Air>> = AIRS.lock().iter().filter(|a| a.id != self.air.id && a.ns == self.air.ns && a.channel.load(Ordering::Relaxed) == ch).cloned().collect();
         for a in &others { a.hear(f.data.clone(), Channel(ch), -50); }
         if !others.is_empty() { super::irq_wake(); }
     }
@@ -115,11 +122,19 @@ fn admin() -> Result<(), i64> {
     if crate::cred::capable(crate::cred::CAP_NET_ADMIN) { Ok(()) } else { Err(EPERM) }
 }
 
+fn sock(r: &Req) -> Sock { (ns::ino(r.ns), r.sock) }
+
+/// The radio's interface, if it is in the requester's namespace.
+fn dev_here(r: &Req, id: u32) -> Option<Arc<Dev>> { dev_of(id).filter(|d| d.ns_ino == ns::ino(r.ns)) }
+
 pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
     match r.cmd {
         CMD_REGISTER => {
             admin()?;
-            if WMEDIUMD.compare_exchange(0, r.sock, Ordering::AcqRel, Ordering::Acquire).is_err() { return Err(EBUSY); }
+            let me = sock(r);
+            let mut w = WMEDIUMD.lock();
+            if w.iter().any(|s| s.0 == me.0) { return Err(EBUSY); }
+            w.push(me);
             Ok(())
         }
         CMD_FRAME => frame(r),
@@ -130,8 +145,8 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
             admin()?;
             let name = r.get(ATTR_RADIO_NAME).map(name_of);
             let dev = match (r.u32(ATTR_RADIO_ID), name) {
-                (Some(id), _) => dev_of(id),
-                (None, Some(n)) => super::devs().into_iter().find(|d| d.hwsim.is_some() && d.phy_name == n),
+                (Some(id), _) => dev_here(r, id),
+                (None, Some(n)) => super::devs().into_iter().find(|d| d.hwsim.is_some() && d.ns_ino == ns::ino(r.ns) && d.phy_name == n),
                 (None, None) => return Err(EINVAL),
             };
             let dev = dev.ok_or(ENODEV)?;
@@ -139,14 +154,14 @@ pub fn request(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
             Ok(())
         }
         CMD_GET_RADIO if r.dump() => {
-            for a in AIRS.lock().clone() { if let Some(d) = dev_of(a.id) { out.push(radio_msg(r, &a, &d, true)); } }
+            for a in AIRS.lock().clone() { if let Some(d) = dev_here(r, a.id) { out.push(radio_msg(r, &a, &d, true)); } }
             out.push(r.done());
             Ok(())
         }
         CMD_GET_RADIO => {
             let id = r.u32(ATTR_RADIO_ID).ok_or(EINVAL)?;
             let a = AIRS.lock().iter().find(|a| a.id == id).cloned().ok_or(ENODEV)?;
-            let d = dev_of(id).ok_or(ENODEV)?;
+            let d = dev_here(r, id).ok_or(ENODEV)?;
             out.push(radio_msg(r, &a, &d, false));
             Ok(())
         }
@@ -184,37 +199,30 @@ fn new_radio(r: &Req) -> Result<(), i64> {
     let channels = r.u32(ATTR_CHANNELS).unwrap_or(1);
     if channels < 1 || channels > MAX_CHANNELS { return Err(EINVAL); }
     if r.u32(ATTR_REG_CUSTOM_REG).is_some_and(|i| i >= CUSTOM_REGS) { return Err(EINVAL); }
-    // The same radio again (see the top of this file).
-    if let Some(m) = mac {
-        let same = AIRS.lock().iter().find(|a| a.mac == m).map(|a| a.id);
-        if let Some(id) = same {
-            let d = dev_of(id).ok_or(EBUSY)?;
-            d.reset();
-            return Ok(());
-        }
-    }
+    let here = ns::ino(r.ns);
     let air = {
         let mut airs = AIRS.lock();
         if airs.len() >= MAX_RADIOS { return Err(ENOSPC); }
+        if mac.is_some_and(|m| airs.iter().any(|a| a.ns == here && a.mac == m)) { return Err(EEXIST); }
         let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // Linux's address for radio n: 02:00:00:nn:nn:00.
         let pick = |id: u32| mac.unwrap_or([0x02, 0, 0, (id >> 8) as u8, id as u8, 0]);
-        while airs.iter().any(|a| a.mac == pick(id)) { id = NEXT_ID.fetch_add(1, Ordering::Relaxed); }
+        while mac.is_none() && airs.iter().any(|a| a.mac == pick(id)) { id = NEXT_ID.fetch_add(1, Ordering::Relaxed); }
         let air = Arc::new(Air {
-            id, mac: pick(id), channel: AtomicU8::new(0), inbox: SpinLockNoIrq::new(VecDeque::new()), channels,
+            id, ns: here, mac: pick(id), channel: AtomicU8::new(0), inbox: SpinLockNoIrq::new(VecDeque::new()), channels,
             p2p: r.has(ATTR_SUPPORT_P2P_DEVICE), chanctx: r.has(ATTR_USE_CHANCTX) || channels > 1,
-            owner: r.has(ATTR_DESTROY_RADIO_ON_CLOSE).then_some(r.sock),
+            owner: r.has(ATTR_DESTROY_RADIO_ON_CLOSE).then(|| sock(r)),
         });
         airs.push(air.clone());
         air
     };
-    let opts = Opts { up: false, dhcp: false, hwsim: Some(air.id), phy_name: r.get(ATTR_RADIO_NAME).map(name_of) };
+    let opts = Opts { up: false, dhcp: false, hwsim: Some(air.id), phy_name: r.get(ATTR_RADIO_NAME).map(name_of), ns: r.ns.clone() };
     match super::add_radio_now(Box::new(Hwsim { air: air.clone() }), opts) {
         Ok(d) => {
             crate::serial_println!("[wifi] {}: simulated radio {} ({})", d.ifname(), air.id, crate::net::fmt_mac(air.mac));
             let id = air.id;
             let name = d.phy_name.clone();
-            crate::net::genetlink::notify(HWSIM_ID, CMD_NEW_RADIO, GRP_HWSIM_CONFIG, |m| {
+            crate::net::genetlink::notify(&d, HWSIM_ID, CMD_NEW_RADIO, GRP_HWSIM_CONFIG, |m| {
                 m.attr_u32(ATTR_RADIO_ID, id);
                 m.attr(ATTR_RADIO_NAME, name.as_bytes());
             });
@@ -232,7 +240,7 @@ fn del_radio(d: &Arc<Dev>) {
     AIRS.lock().retain(|a| a.id != id);
     super::remove(d);
     let name = d.phy_name.clone();
-    crate::net::genetlink::notify(HWSIM_ID, CMD_DEL_RADIO, GRP_HWSIM_CONFIG, |m| {
+    crate::net::genetlink::notify(d, HWSIM_ID, CMD_DEL_RADIO, GRP_HWSIM_CONFIG, |m| {
         m.attr_u32(ATTR_RADIO_ID, id);
         m.attr(ATTR_RADIO_NAME, name.as_bytes());
     });
@@ -245,8 +253,9 @@ fn frame(r: &Req) -> Result<(), i64> {
     };
     if f.len() < 24 || f.len() > MAX_FRAME { return Err(EINVAL); }
     let to: Mac = to.try_into().map_err(|_| EINVAL)?;
-    if WMEDIUMD.load(Ordering::Acquire) != r.sock { return Err(EINVAL); }
-    let air = AIRS.lock().iter().find(|a| a.mac == to).cloned().ok_or(EINVAL)?;
+    let me = sock(r);
+    if !WMEDIUMD.lock().contains(&me) { return Err(EINVAL); }
+    let air = AIRS.lock().iter().find(|a| a.ns == me.0 && a.mac == to).cloned().ok_or(EINVAL)?;
     // A radio switched off, or whose interface is down, hears nothing.
     let d = dev_of(air.id).ok_or(EINVAL)?;
     if !d.is_up() { return Err(EINVAL); }
@@ -261,8 +270,19 @@ fn frame(r: &Req) -> Result<(), i64> {
 
 /// A netlink socket closed: it is no longer the medium simulator, and the radios it
 /// asked to go with it go.
-pub fn closed(sock: u32) {
-    let _ = WMEDIUMD.compare_exchange(sock, 0, Ordering::AcqRel, Ordering::Acquire);
-    let owned: Vec<u32> = AIRS.lock().iter().filter(|a| a.owner == Some(sock)).map(|a| a.id).collect();
-    for id in owned { if let Some(d) = dev_of(id) { del_radio(&d); } }
+pub fn closed(ns: u64, id: u32) {
+    let sock = (ns, id);
+    WMEDIUMD.lock().retain(|s| *s != sock);
+    del_where(|a| a.owner == Some(sock));
+}
+
+/// A network namespace is going: so do the radios in it.
+pub fn ns_gone(ns: u64) {
+    WMEDIUMD.lock().retain(|s| s.0 != ns);
+    del_where(|a| a.ns == ns);
+}
+
+fn del_where(which: impl Fn(&Air) -> bool) {
+    let ids: Vec<u32> = AIRS.lock().iter().filter(|a| which(a)).map(|a| a.id).collect();
+    for id in ids { if let Some(d) = dev_of(id) { del_radio(&d); } }
 }

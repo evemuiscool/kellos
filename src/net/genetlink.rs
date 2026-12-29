@@ -6,6 +6,8 @@
 //! Requests are answered without the stack's lock (a family may sleep: start a radio,
 //! wait for its thread), then the replies are queued on the socket as for rtnetlink:
 //! each answer and acknowledgement in a datagram of its own, dumps packed.
+use super::ns::Ns;
+use super::wifi::Dev;
 use super::netlink::{self, attrs, cstr, get, get_u32, Msg, NLMSG_DONE, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST};
 use super::SockRef;
 use crate::syscall::errno::*;
@@ -64,9 +66,6 @@ static FAMILIES: [Family; 3] = [
     Family { id: HWSIM_ID, name: "MAC80211_HWSIM", version: 1, maxattr: 30, cmds: crate::net::wifi::hwsim::CMDS, groups: &[("config", GRP_HWSIM_CONFIG)], handle: crate::net::wifi::hwsim::request },
 ];
 
-/// WiFi radios stay in the initial network namespace: elsewhere there is only nlctrl.
-fn families(initial: bool) -> &'static [Family] { if initial { &FAMILIES } else { &FAMILIES[..1] } }
-
 /// One request to a family.
 pub struct Req<'a> {
     pub cmd: u8,
@@ -76,8 +75,8 @@ pub struct Req<'a> {
     pub pid: u32,
     /// The requester's socket.
     pub sock: u32,
-    /// It is in the initial network namespace.
-    initial: bool,
+    /// The requester's network namespace.
+    pub ns: &'a Ns,
     pub attrs: Vec<(u16, &'a [u8])>,
     family: u16,
 }
@@ -96,13 +95,14 @@ impl Req<'_> {
     pub fn has(&self, t: u16) -> bool { self.get(t).is_some() }
 }
 
-/// A notification to a family's multicast group: a message with the family's header.
-pub fn notify(family: u16, cmd: u8, group: u32, fill: impl FnOnce(&mut Msg)) {
+/// A notification to a family's multicast group, in the network namespace of radio `d`: a
+/// message with the family's header.
+pub fn notify(d: &Dev, family: u16, cmd: u8, group: u32, fill: impl FnOnce(&mut Msg)) {
     let mut m = Msg::new(family, 0, 0, 0);
     m.put(&[cmd, 1, 0, 0]);
     fill(&mut m);
     let msg = m.done();
-    let _ = super::with(|n| { netlink::multicast(n, netlink::NETLINK_GENERIC, group, msg); Ok(()) });
+    let _ = d.net(|n| { netlink::multicast(n, netlink::NETLINK_GENERIC, group, msg); Ok(()) });
 }
 
 /// Handle a datagram a NETLINK_GENERIC socket sent. Called without the stack's lock.
@@ -113,11 +113,11 @@ pub fn request(s: &SockRef, data: &[u8]) {
     for (ty, flags, seq, m) in netlink::messages(data) {
         if flags & NLM_F_REQUEST == 0 || ty < GENL_ID_CTRL { continue; }
         let before = replies.len();
-        let r = match families(s.ns.is_none()).iter().find(|f| f.id == ty) {
+        let r = match FAMILIES.iter().find(|f| f.id == ty) {
             None => Err(ENOENT),
             Some(_) if m.len() < 20 => Err(EINVAL),
             Some(f) => {
-                let req = Req { cmd: m[16], flags, seq, pid, sock, initial: s.ns.is_none(), attrs: attrs(&m[20..]), family: f.id };
+                let req = Req { cmd: m[16], flags, seq, pid, sock, ns: &s.ns, attrs: attrs(&m[20..]), family: f.id };
                 (f.handle)(&req, &mut replies)
             }
         };
@@ -134,7 +134,7 @@ pub fn request(s: &SockRef, data: &[u8]) {
 }
 
 /// A socket closed: families that remember sockets forget it.
-pub fn closed(sock: u32) { crate::net::wifi::hwsim::closed(sock); }
+pub fn closed(s: &SockRef) { crate::net::wifi::hwsim::closed(super::ns::ino(&s.ns), s.id); }
 
 fn family_msg(r: &Req, f: &Family, multi: bool) -> Vec<u8> {
     let mut m = r.reply(CTRL_CMD_NEWFAMILY, multi);
@@ -168,7 +168,7 @@ fn family_msg(r: &Req, f: &Family, multi: bool) -> Vec<u8> {
 fn ctrl(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
     match r.cmd {
         CTRL_CMD_GETFAMILY if r.dump() => {
-            for f in families(r.initial) { out.push(family_msg(r, f, true)); }
+            for f in &FAMILIES { out.push(family_msg(r, f, true)); }
             out.push(r.done());
             Ok(())
         }
@@ -176,8 +176,8 @@ fn ctrl(r: &Req, out: &mut Vec<Vec<u8>>) -> Result<(), i64> {
             let by_id = r.get(CTRL_ATTR_FAMILY_ID).filter(|v| v.len() >= 2).map(|v| u16::from_ne_bytes([v[0], v[1]]));
             let by_name = r.get(CTRL_ATTR_FAMILY_NAME).map(cstr);
             let f = match (by_id, by_name) {
-                (Some(id), _) => families(r.initial).iter().find(|f| f.id == id),
-                (None, Some(n)) => families(r.initial).iter().find(|f| f.name == n),
+                (Some(id), _) => FAMILIES.iter().find(|f| f.id == id),
+                (None, Some(n)) => FAMILIES.iter().find(|f| f.name == n),
                 (None, None) => return Err(EINVAL),
             };
             out.push(family_msg(r, f.ok_or(ENOENT)?, false));

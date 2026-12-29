@@ -22,8 +22,9 @@ it makes through `/dev/net/tun` (`src/drivers/net/tun.rs`) and sets up with rtne
 Only TAP mode: IFF_TUN, IFF_VNET_HDR and multiqueue are refused, IFF_NAPI is accepted and
 does nothing, and IFF_NAPI_FRAGS is refused, so syzkaller goes on without it.
 
-There are no network namespaces, so fuzzed programs see the VM's real interfaces. A kcov
-kernel refuses to take eth0 down (EPERM): it carries syzkaller's own connection.
+Each executor process has PID and network namespaces of its own: fuzzed programs don't see
+the VM's real interfaces, and all that a test leaves behind goes with it. A kcov kernel
+also refuses to take eth0 down (EPERM): it carries syzkaller's own connection.
 
 ## WiFi emulation
 
@@ -33,8 +34,7 @@ family (`src/net/wifi/hwsim.rs`: simulated radios that hear each other, frame in
 and part of `nl80211` (`src/net/wifi/nl80211.rs`), ad-hoc networks for our 802.11 stack
 (`src/net/wifi/ibss.rs`), and `/dev/rfkill` (`src/net/wifi/rfkill.rs`). Each executor
 process makes two radios (wlan0, wlan1, addresses 08:02:11:00:00:0N) and joins them to an
-ad-hoc network. With no network namespaces, the next process gets the same two radios
-back, reset, instead of new ones. A kcov kernel has an empty `/sys/class/mac80211_hwsim`,
+ad-hoc network, in its own network namespace; they go when that does. A kcov kernel has an empty `/sys/class/mac80211_hwsim`,
 which is what syzkaller checks before it enables `syz_80211_inject_frame` and
 `syz_80211_join_ibss`. `tests/wifisim.rs` runs the executor's setup sequence
 (`user/c/wifisim.c`).

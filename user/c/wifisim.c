@@ -4,15 +4,21 @@
  * radios with addresses 08:02:11:00:00:0N become wlan0 and wlan1, each becomes an
  * ad-hoc member (SET_INTERFACE), comes up (SIOCSIFFLAGS) and joins the same network
  * (JOIN_IBSS), and RTM_GETLINK says IF_OPER_UP. Then frames get from one to the other,
- * a frame injected with HWSIM_CMD_FRAME is taken, doing it all again (a new executor
- * process) gives back the same two radios, the kill switch takes interfaces down, and
- * HWSIM_CMD_DEL_RADIO removes one. Passes if all of that works. */
+ * a frame injected with HWSIM_CMD_FRAME is taken, the kill switch takes interfaces down,
+ * and HWSIM_CMD_DEL_RADIO removes one. Before that, two processes (executors) do it in
+ * network namespaces of their own: the first renames its wlan0 and has another radio take
+ * the name, which must leave nothing behind for the second (syzkaller, "failed set up IBSS
+ * network"). Passes if all of that works. */
 #include "sys.h"
 
 #define SYS_socket 41
 #define SYS_sendto 44
 #define SYS_recvfrom 45
 #define SYS_bind 49
+#define SYS_unshare 272
+#define CLONE_NEWNET 0x40000000
+#define EEXIST 17
+#define SIOCSIFNAME 0x8923
 #define O_NONBLOCK 04000
 #define MSG_DONTWAIT 0x40
 #define EAGAIN 11
@@ -352,6 +358,7 @@ static void interfaces(void) {
 static void errors(void) {
     int s = syscall3(SYS_socket, 16, 3, 16);
     int i0 = if_index("wlan0");
+    check("NEW_RADIO with a taken address", new_radio(s, 0), -EEXIST);
     check("JOIN_IBSS again", join_ibss(s, i0), -EALREADY);
     check("SET_INTERFACE monitor", set_iftype(s, i0, 6), -EOPNOTSUPP);
     check("SET_INTERFACE no such interface", set_iftype(s, 9999, 1), -ENODEV);
@@ -419,16 +426,52 @@ static void del_radio(void) {
     close(s);
 }
 
+/* An executor process in a network namespace of its own, making a mess if `mess`. */
+static void in_namespace(const char *round, int mess) {
+    int st = -1;
+    long pid = fork();
+    if (pid == 0) {
+        check("unshare", syscall3(SYS_unshare, CLONE_NEWNET, 0, 0), 0);
+        check("no radio in a new namespace", if_index("wlan0"), 0);
+        setup(round);
+        frames_flow();
+        inject();
+        interfaces();
+        if (mess) {
+            struct ifreq ifr;
+            zero(&ifr, sizeof ifr);
+            strcpy(ifr.name, "wlan0");
+            strcpy((char *)ifr.u, "other");
+            check("down", set_up("wlan0", 0), 0);
+            int s = syscall3(SYS_socket, 2, 2, 0);
+            check("rename wlan0", ioctl(s, SIOCSIFNAME, &ifr), 0);
+            close(s);
+            s = syscall3(SYS_socket, 16, 3, 16);
+            check("a third radio", new_radio(s, 2), 0);
+            int i = if_index("wlan0");
+            check("is wlan0", i > 0, 1);
+            check("ad-hoc", set_iftype(s, i, NL80211_IFTYPE_ADHOC), 0);
+            check("up", set_up("wlan0", 1), 0);
+            check("on the network", join_ibss(s, i), 0);
+            close(s);
+        }
+        exit(fails != 0);
+    }
+    check("wait", wait4(pid, &st, 0, 0), pid);
+    check("executor in a namespace", st, 0);
+}
+
 int main(void) {
-    setup("1");
+    in_namespace("in a namespace", 1);
+    in_namespace("in the next one", 0);
+    check("nothing of it here", if_index("wlan0"), 0);
+    setup("here");
+    in_namespace("beside ours", 0);
+    check("still two radios", if_index("wlan2"), 0);
     frames_flow();
     inject();
     interfaces();
     errors();
-    /* A new executor process: the same radios, set up again. */
-    setup("2");
-    check("still two radios", if_index("wlan2"), 0);
-    frames_flow();
     rfkill();
     del_radio();
     if (fails) { print("wifisim: FAILED\n"); return 1; }
