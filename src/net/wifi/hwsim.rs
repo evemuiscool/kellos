@@ -51,7 +51,8 @@ const ATTR_RADIO_NAME: u16 = 17;
 const ATTR_FREQ: u16 = 19;
 const ATTR_PERM_ADDR: u16 = 22;
 
-/// The most radios at once (each has a thread).
+/// The most radios at once in one network namespace (each has a thread). Not in all of
+/// them together: one that is full must not keep the others from having any.
 const MAX_RADIOS: usize = 32;
 /// Frames waiting for a radio's thread, at most.
 const INBOX: usize = 256;
@@ -202,7 +203,7 @@ fn new_radio(r: &Req) -> Result<(), i64> {
     let here = ns::ino(r.ns);
     let air = {
         let mut airs = AIRS.lock();
-        if airs.len() >= MAX_RADIOS { return Err(ENOSPC); }
+        if airs.iter().filter(|a| a.ns == here).count() >= MAX_RADIOS { return Err(ENOSPC); }
         if mac.is_some_and(|m| airs.iter().any(|a| a.ns == here && a.mac == m)) { return Err(EEXIST); }
         let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // Linux's address for radio n: 02:00:00:nn:nn:00.

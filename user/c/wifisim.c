@@ -18,6 +18,7 @@
 #define SYS_unshare 272
 #define CLONE_NEWNET 0x40000000
 #define EEXIST 17
+#define ENOSPC 28
 #define SIOCSIFNAME 0x8923
 #define O_NONBLOCK 04000
 #define MSG_DONTWAIT 0x40
@@ -461,6 +462,28 @@ static void in_namespace(const char *round, int mess) {
     check("executor in a namespace", st, 0);
 }
 
+/* A namespace with all the radios it may have doesn't keep another from having some.
+ * (Programs that made radios in the initial namespace, where they stay, used to leave
+ * syzkaller's next executor none.) */
+static void full_namespace(void) {
+    int st = -1;
+    long pid = fork();
+    if (pid == 0) {
+        check("unshare", syscall3(SYS_unshare, CLONE_NEWNET, 0, 0), 0);
+        int s = syscall3(SYS_socket, 16, 3, 16);
+        int n = 0;
+        long r;
+        while ((r = new_radio(s, n)) == 0 && n < 100) n++;
+        check("radios in a full namespace", n, 32);
+        check("one more", r, -ENOSPC);
+        in_namespace("beside a full one", 0);
+        close(s);
+        exit(fails != 0);
+    }
+    check("wait", wait4(pid, &st, 0, 0), pid);
+    check("full namespace", st, 0);
+}
+
 int main(void) {
     in_namespace("in a namespace", 1);
     in_namespace("in the next one", 0);
@@ -474,6 +497,7 @@ int main(void) {
     errors();
     rfkill();
     del_radio();
+    full_namespace();
     if (fails) { print("wifisim: FAILED\n"); return 1; }
     print("wifisim: ok\n");
     return 0;
