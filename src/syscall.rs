@@ -716,6 +716,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
             Ok(0)
         }
         nr::SOCKET if a0 == unix::AF_UNIX => unix::sys_socket(a1, a2),
+        nr::SOCKET if a0 == crate::net::vsock::AF_VSOCK => crate::net::vsock::sys_socket(a1, a2),
         nr::SOCKET => net::sys_socket(a0, a1, a2),
         nr::SOCKETPAIR if a0 == unix::AF_UNIX => unix::sys_socketpair(a1, a2, a3),
         nr::SOCKETPAIR => Err(EOPNOTSUPP),
@@ -740,7 +741,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
                 nr::SENDMMSG | nr::RECVMMSG => Err(EOPNOTSUPP),
                 _ => unix::sys_shutdown(&s, a1),
             },
-            None => match n {
+            None => if let Some((file, s)) = crate::net::vsock::of(a0)? { crate::net::vsock::call(n, &file, &s, [a1, a2, a3, a4, a5]) } else { match n {
                 nr::SENDMSG => net::sys_sendmsg(a0, a1, a2),
                 nr::RECVMSG => net::sys_recvmsg(a0, a1, a2),
                 nr::SENDMMSG => net::sys_sendmmsg(a0, a1, a2, a3),
@@ -757,7 +758,7 @@ pub fn linux_syscall(f: &mut SyscallFrame, n: u64) -> SysResult {
                 nr::GETSOCKNAME => net::sys_getname(a0, a1, a2, false),
                 nr::GETPEERNAME => net::sys_getname(a0, a1, a2, true),
                 _ => net::sys_shutdown(a0, a1),
-            },
+            } },
         },
         nr::MMAP => crate::mm::syscalls::sys_mmap(a0, a1, a2, a3, a4 as i64, a5),
         nr::MUNMAP => crate::mm::syscalls::sys_munmap(a0, a1),

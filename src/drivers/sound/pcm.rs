@@ -66,6 +66,12 @@ pub trait PcmOps: Send + Sync {
     fn trigger(&self, start: bool);
     /// The DMA position: bytes into the buffer.
     fn pointer(&self) -> usize;
+    /// The program has written `bytes` since prepare (any context, runtime lock held), and
+    /// if `last` no more will come: for devices that are handed the data instead of reading
+    /// the ring by themselves.
+    fn written(&self, _bytes: u64, _last: bool) {}
+    /// `pointer` counts finished periods: it can't be wrong, and may jump.
+    fn exact(&self) -> bool { false }
 }
 
 struct Runtime {
@@ -162,7 +168,15 @@ impl Substream {
 
     /// Start (or resume) the DMA engine. `hw_pos` is where it starts: 0 after prepare,
     /// where it stopped after a pause (the position register can be stale until then).
+    /// The application pointer moved (or playback only drains now).
+    fn written(&self, rt: &Runtime) {
+        // Playing on without regard to the program (stop_threshold at the boundary).
+        let free = rt.stop_threshold >= rt.boundary && rt.state != STATE_DRAINING;
+        self.ops.written(if free { u64::MAX } else { rt.appl_ptr * rt.cfg.frame_bytes as u64 }, rt.state == STATE_DRAINING);
+    }
+
     fn start_locked(&self, rt: &mut Runtime) {
+        self.written(rt);
         self.ops.trigger(true);
         rt.state = STATE_RUNNING;
         rt.trigger_ns = crate::time::monotonic_ns();
@@ -182,7 +196,7 @@ impl Substream {
         // More than the time since the last update allows (twice the rate, plus a period
         // of slack): a bogus position, not playback. Skip it.
         let possible = (now - rt.update_ns) as u128 * rt.cfg.rate as u128 * 2 / 1_000_000_000 + rt.cfg.period_frames as u128;
-        if delta as u128 > possible {
+        if delta as u128 > possible && !self.ops.exact() {
             crate::serial_println!("[sound] pcmC{}D{}: DMA position jumped {} frames in {} us, ignored", self.card, self.device, delta, (now - rt.update_ns) / 1000);
             rt.hw_pos = pos;
             rt.update_ns = now;
@@ -344,6 +358,7 @@ impl Substream {
                 STATE_RUNNING => rt.state = STATE_DRAINING,
                 _ => {}
             }
+            self.written(&rt);
             self.update_locked(&mut rt);
             if rt.state != STATE_DRAINING { return Ok(()); }
         }
@@ -385,7 +400,7 @@ impl Substream {
     pub fn reset(&self) -> Result<()> {
         let mut rt = self.rt.lock();
         match rt.state {
-            STATE_RUNNING | STATE_PREPARED | STATE_PAUSED => { self.update_locked(&mut rt); rt.appl_ptr = rt.hw_ptr; Ok(()) }
+            STATE_RUNNING | STATE_PREPARED | STATE_PAUSED => { self.update_locked(&mut rt); rt.appl_ptr = rt.hw_ptr; self.written(&rt); Ok(()) }
             _ => Err(EBADFD),
         }
     }
@@ -396,6 +411,7 @@ impl Substream {
         self.update_locked(&mut rt);
         let n = frames.min(rt.appl_ptr.saturating_sub(rt.hw_ptr));
         rt.appl_ptr -= n;
+        self.written(&rt);
         Ok(n)
     }
 
@@ -405,6 +421,7 @@ impl Substream {
         self.update_locked(&mut rt);
         let n = frames.min(rt.avail());
         rt.appl_ptr += n;
+        self.written(&rt);
         Ok(n)
     }
 
@@ -444,6 +461,7 @@ impl Substream {
                 if matches!(rt.state, STATE_PREPARED | STATE_RUNNING | STATE_PAUSED | STATE_DRAINING)
                     && a >= rt.hw_ptr.min(rt.appl_ptr) && a <= rt.hw_ptr + rt.buffer() {
                     rt.appl_ptr = a;
+                    self.written(&rt);
                 }
             }
             if let Some(m) = avail_min { rt.avail_min = m.max(1); }
@@ -489,6 +507,7 @@ impl Substream {
             if let Err(e) = fill(dst, done) { return if done > 0 { Ok(done) } else { Err(e) }; }
             let mut rt = self.rt.lock();
             rt.appl_ptr += n as u64;
+            self.written(&rt);
             done += n;
             if rt.state == STATE_PREPARED && rt.appl_ptr - rt.hw_ptr >= rt.start_threshold { self.start_locked(&mut rt); }
         }

@@ -111,6 +111,7 @@ impl FileOps for FbDev {
         if *pos >= len { return Err(ENOSPC); }
         let n = (data.len() as u64).min(len - *pos) as usize;
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (i.virt + *pos) as *mut u8, n) };
+        fbcon::drawn();
         *pos += n as u64;
         Ok(n)
     }
@@ -137,6 +138,11 @@ impl FileOps for FbDev {
         let len = crate::mm::page_up(smem_len(&i));
         let off = vma.pgoff.checked_mul(4096).ok_or(EINVAL)?;
         if off.checked_add(vma.len()).is_none_or(|e| e > len) { return Err(EINVAL); }
+        // Memory (virtio-gpu) is mapped like memory, and its driver has to watch it now.
+        if fbcon::in_ram() {
+            crate::drivers::virtio::gpu::mapped();
+            return crate::mm::remap_pfn_range(vma, i.phys + off, len - off, crate::pat::CacheType::WriteBack);
+        }
         crate::mm::remap_pfn_range(vma, i.phys + off, len - off, crate::pat::CacheType::WriteCombining)
     }
 }

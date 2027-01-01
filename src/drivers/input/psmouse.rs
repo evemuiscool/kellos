@@ -113,6 +113,7 @@ pub(super) fn register() {
             id: super::InputId { bustype: super::BUS_I8042, vendor: 0x0002, product: if wheel { 3 } else { 1 }, version: 0 },
             keys: &KEYS,
             rels: if wheel { &RELS_WHEEL } else { &RELS },
+            abs: alloc::vec::Vec::new(),
         }).expect("first input device")
     });
 }

@@ -29,6 +29,13 @@ pub struct FbInfo {
 
 static INFO: SpinLock<Option<FrameBufferInfo>> = SpinLock::new(None);
 static PHYS: AtomicU64 = AtomicU64::new(0);
+/// The framebuffer is ordinary memory (virtio-gpu): its driver must be told of changes.
+static IN_RAM: AtomicBool = AtomicBool::new(false);
+
+/// The framebuffer was drawn on.
+pub fn drawn() { if IN_RAM.load(Ordering::Relaxed) { crate::drivers::virtio::gpu::dirty(); } }
+
+pub fn in_ram() -> bool { IN_RAM.load(Ordering::Relaxed) }
 /// KD_GRAPHICS: a program owns the screen; the console doesn't draw.
 static GRAPHICS: AtomicBool = AtomicBool::new(false);
 
@@ -206,7 +213,7 @@ pub fn detach(base: u64, len: u64) -> bool {
 /// The driver that made the console `detach` failed: draw on the old framebuffer again.
 pub fn restore() {
     let Some((virt, phys, info)) = x86_64::instructions::interrupts::without_interrupts(|| DETACHED.lock().take()) else { return };
-    if !present() { switch_to(virt, phys, info); }
+    if !present() { switch_to(virt, phys, info, false); }
 }
 
 /// Draw on (and offer as /dev/fb0) a 32-bit XRGB framebuffer in device memory.
@@ -216,13 +223,24 @@ pub fn attach(phys: u64, width: usize, height: usize, pitch: usize) -> Result<()
     x86_64::instructions::interrupts::without_interrupts(|| *DETACHED.lock() = None);
     switch_to(virt, phys, FrameBufferInfo {
         byte_len: pitch * height, width, height, pixel_format: PixelFormat::Bgr, bytes_per_pixel: 4, stride: pitch / 4,
-    });
+    }, false);
     Ok(())
 }
 
-fn switch_to(virt: u64, phys: u64, info: FrameBufferInfo) {
+/// Draw on a 32-bit XRGB framebuffer in ordinary memory (contiguous, never freed), which
+/// a driver copies to the screen when told (`drawn`).
+pub fn attach_ram(virt: u64, phys: u64, width: usize, height: usize) {
+    x86_64::instructions::interrupts::without_interrupts(|| *DETACHED.lock() = None);
+    switch_to(virt, phys, FrameBufferInfo {
+        byte_len: width * height * 4, width, height, pixel_format: PixelFormat::Bgr, bytes_per_pixel: 4, stride: width,
+    }, true);
+    drawn();
+}
+
+fn switch_to(virt: u64, phys: u64, info: FrameBufferInfo, ram: bool) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut w = crate::vga::WRITER.lock();
+        IN_RAM.store(ram, Ordering::Relaxed);
         let (cols, rows) = init(virt, info);
         set_phys(phys);
         w.attach(crate::vga::Backend::Framebuffer, cols, rows);
@@ -271,6 +289,7 @@ pub fn redraw() {
         w.invalidate();
         w.flush();
     });
+    drawn();
 }
 
 /// The framebuffer's size in pixels, if there is one.
@@ -288,6 +307,7 @@ pub fn draw_splash_row(y: usize, x0: usize, x1: usize, mut f: impl FnMut(usize) 
         if graphics() || !crate::splash::active() || y >= fb.height { return; }
         for x in x0..x1.min(fb.width) { fb.put_pixel(x, y, pixel_value(&fb.info, f(x))); }
     });
+    drawn();
 }
 
 pub fn graphics() -> bool { GRAPHICS.load(Ordering::Acquire) }
@@ -359,9 +379,11 @@ pub fn render(cells: &[u16], stride: usize, dirty: &mut [bool], width: usize, cu
             if r < dirty.len() { st.shown[r * MAX_COLS + c] = 0; dirty[r] = true; }
         }
     }
+    let mut any = false;
     for (r, d) in dirty.iter_mut().enumerate() {
         if !*d { continue; }
         *d = false;
+        any = true;
         for c in 0..width {
             let cell = cells[r * stride + c];
             let i = r * MAX_COLS + c;
@@ -374,4 +396,6 @@ pub fn render(cells: &[u16], stride: usize, dirty: &mut [bool], width: usize, cu
         }
     }
     st.shown_cursor = cursor;
+    drop(guard);
+    if any { drawn(); }
 }

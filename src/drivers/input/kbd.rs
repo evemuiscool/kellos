@@ -136,7 +136,7 @@ impl Set1 {
 
 /// How a keyboard registers with the input layer.
 pub fn info(name: alloc::string::String, phys: alloc::string::String, id: InputId) -> DeviceInfo {
-    DeviceInfo { name, phys, id, keys: &KEYS, rels: &[] }
+    DeviceInfo { name, phys, id, keys: &KEYS, rels: &[], abs: alloc::vec::Vec::new() }
 }
 
 // ---------- the PS/2 keyboard ----------

@@ -122,6 +122,22 @@ pub fn repeat_active() -> bool { REPEAT_KEY.load(Ordering::Relaxed) != 0 }
 
 pub fn cancel_repeat() { REPEAT_KEY.store(0, Ordering::Relaxed); *REPEAT_DEV.lock() = None; }
 
+/// A key (evdev code) of a keyboard that isn't USB and doesn't repeat by itself
+/// (virtio-input) went down or up: pass it to the console and have it repeated. Keys
+/// without a scancode only go to evdev readers.
+pub fn console_key(key: u16, down: bool, dev: input::Handle) {
+    let Some(c) = (1..0x180u16).find(|&c| input::kbd::set1_to_key(c) == Some(key)) else { return };
+    // A grabbed keyboard is the program's alone, but releases still come through.
+    if !down || !dev.grabbed() { emit(c, down, &mut feed_scancode); }
+    if down && !matches!(key, 29 | 42 | 54 | 56 | 58 | 69 | 70 | 97 | 100 | 125 | 126) { // not modifiers and locks
+        *REPEAT_DEV.lock() = Some(dev);
+        REPEAT_NEXT.store(crate::interrupts::TICKS.load(Ordering::Relaxed) + REPEAT_DELAY_TICKS, Ordering::Relaxed);
+        REPEAT_KEY.store(c as u32, Ordering::Relaxed);
+    } else if REPEAT_KEY.load(Ordering::Relaxed) == c as u32 {
+        cancel_repeat();
+    }
+}
+
 /// From the timer interrupt: repeat the held key when it's due.
 pub fn tick(now: u64) -> u8 {
     let k = REPEAT_KEY.load(Ordering::Relaxed);
@@ -322,7 +338,7 @@ pub fn keyboard_info(id: InputId, phys: alloc::string::String) -> input::DeviceI
 pub fn mouse_info(id: InputId, phys: alloc::string::String) -> input::DeviceInfo {
     input::DeviceInfo {
         name: alloc::format!("USB HID boot mouse {:04x}:{:04x}", id.vendor, id.product),
-        phys, id, keys: &MOUSE_KEYS, rels: &MOUSE_RELS,
+        phys, id, keys: &MOUSE_KEYS, rels: &MOUSE_RELS, abs: alloc::vec::Vec::new(),
     }
 }
 

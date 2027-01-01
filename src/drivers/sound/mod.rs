@@ -1,4 +1,4 @@
-//! Sound: Intel HD Audio controllers (hda.rs) as ALSA cards, with Linux's device
+//! Sound: Intel HD Audio controllers (hda.rs) and virtio ones (../virtio/sound.rs) as ALSA cards, with Linux's device
 //! interfaces so unmodified programs play sound:
 //!
 //! - /dev/snd/controlC<n> (ctl.rs): card and PCM info, the "Master" mixer controls
@@ -39,7 +39,18 @@ pub struct Card {
     pub mixername: String,
     pub components: String,
     pub pcm: Arc<pcm::Substream>,
-    pub hda: Arc<hda::Hda>,
+    pub mixer: Arc<dyn Mixer>,
+    /// The controller, if it is an HD Audio one.
+    pub hda: Option<Arc<hda::Hda>>,
+}
+
+/// A card's "Master" volume, left and right.
+pub trait Mixer: Send + Sync {
+    /// (steps, the lowest and the step in 1/100 dB), if the volume can be set.
+    fn volume_range(&self) -> Option<(u32, i32, i32)>;
+    /// The volume, and whether it isn't muted.
+    fn volume(&self) -> ([u32; 2], [bool; 2]);
+    fn set_volume(&self, v: [u32; 2], on: [bool; 2]);
 }
 
 static CARDS: SpinLockNoIrq<Vec<Arc<Card>>> = SpinLockNoIrq::new(Vec::new());
@@ -60,38 +71,56 @@ pub fn init() -> String {
                 Ok(None) => { crate::serial_println!("[sound] {:04x}:{:04x}: no analog outputs (HDMI only?), skipped", d.vendor, d.device); continue; }
                 Err(e) => { crate::serial_println!("[sound] {:04x}:{:04x}: {}", d.vendor, d.device, e); continue; }
             };
-            let Some((buf, size)) = hda::alloc_buffer(&h) else { crate::serial_println!("[sound] no DMA memory"); continue };
-            let index = CARDS.lock().len();
+            let Some(buf) = hda::alloc_buffer(&h) else { crate::serial_println!("[sound] no DMA memory"); continue };
             let base = match d.vendor { 0x8086 => "Intel", 0x1022 | 0x1002 => "Generic", 0x10DE => "NVidia", _ => "HDA" };
-            let id = if CARDS.lock().iter().any(|c| c.id == base) { format!("{}_{}", base, index) } else { String::from(base) };
-            let ops: Arc<dyn pcm::PcmOps> = h.clone();
-            let s = Arc::new(pcm::Substream::new(index, 0, format!("{} Analog", h.codec_name), ops, buf, size));
-            h.substream.call_once(|| s.clone());
             let name = format!("HD-Audio {}", base);
             let irq = h.irq_desc.lock().clone();
-            let card = Arc::new(Card {
-                index,
-                id,
-                driver: "Kellos-HDA",
-                longname: format!("{} at {:#x} {}", name, d.bar_address(0).unwrap_or(0), irq),
-                name,
-                mixername: h.codec_name.clone(),
-                components: format!("HDA:{:08x}", h.codec_vendor),
-                pcm: s,
-                hda: h.clone(),
+            let card = add_card(NewCard {
+                base, driver: "Kellos-HDA", longname: format!("{} at {:#x} {}", name, d.bar_address(0).unwrap_or(0), irq), name,
+                mixername: h.codec_name.clone(), components: format!("HDA:{:08x}", h.codec_vendor), pcm: format!("{} Analog", h.codec_name),
+                ops: h.clone(), mixer: h.clone(), buf, hda: Some(h.clone()),
             });
-            crate::serial_println!("[sound] card {}: {} ({}), {}; outputs {}; rates {:?}", index, card.longname, card.mixername,
+            h.substream.call_once(|| card.pcm.clone());
+            crate::serial_println!("[sound] card {}: {} ({}), {}; outputs {}; rates {:?}", card.index, card.longname, card.mixername,
                 irq, h.describe_paths(), h.caps().rates);
-            let _ = crate::vfs::devfs::add_char_node(&format!("snd/controlC{}", index), 0o666, ALSA_MAJOR, (index * 32) as u32);
-            let _ = crate::vfs::devfs::add_char_node(&format!("snd/pcmC{}D0p", index), 0o666, ALSA_MAJOR, (index * 32 + 16) as u32);
-            let (mixer, dsp) = if index == 0 { (String::from("mixer"), String::from("dsp")) } else { (format!("mixer{}", index), format!("dsp{}", index)) };
-            let _ = crate::vfs::devfs::add_char_node(&mixer, 0o666, OSS_MAJOR, (index * 16) as u32);
-            let _ = crate::vfs::devfs::add_char_node(&dsp, 0o666, OSS_MAJOR, (index * 16 + 3) as u32);
-            found.push(format!("card {} {}", index, card.mixername));
-            CARDS.lock().push(card);
+            found.push(format!("card {} {}", card.index, card.mixername));
+        }
+        for v in crate::drivers::virtio::sound::probe_all() {
+            let card = add_card(NewCard {
+                base: "VirtIO", driver: "Kellos-virtio", longname: format!("VirtIO sound at {}", v.describe()), name: String::from("VirtIO sound"),
+                mixername: String::from("VirtIO"), components: String::new(), pcm: String::from("VirtIO playback"),
+                ops: v.clone(), mixer: v.clone(), buf: v.buffer(), hda: None,
+            });
+            v.attach_pcm(&card.pcm);
+            crate::serial_println!("[sound] card {}: {}; rates {:?}", card.index, card.longname, v.caps().rates);
+            found.push(format!("card {} {}", card.index, card.name));
         }
         if found.is_empty() { String::from("no sound cards") } else { found.join(", ") }
     }).clone()
+}
+
+struct NewCard {
+    base: &'static str, driver: &'static str, name: String, longname: String, mixername: String, components: String,
+    /// The PCM's name.
+    pcm: String,
+    ops: Arc<dyn PcmOps>, mixer: Arc<dyn Mixer>, buf: ((u64, u64), usize), hda: Option<Arc<hda::Hda>>,
+}
+
+/// Make a card, its streams and its device nodes.
+fn add_card(n: NewCard) -> Arc<Card> {
+    let index = CARDS.lock().len();
+    let id = if CARDS.lock().iter().any(|c| c.id == n.base) { format!("{}_{}", n.base, index) } else { String::from(n.base) };
+    let card = Arc::new(Card {
+        index, id, driver: n.driver, name: n.name, longname: n.longname, mixername: n.mixername, components: n.components,
+        pcm: Arc::new(pcm::Substream::new(index, 0, n.pcm, n.ops, n.buf.0, n.buf.1)), mixer: n.mixer, hda: n.hda,
+    });
+    CARDS.lock().push(card.clone());
+    let _ = crate::vfs::devfs::add_char_node(&format!("snd/controlC{}", index), 0o666, ALSA_MAJOR, (index * 32) as u32);
+    let _ = crate::vfs::devfs::add_char_node(&format!("snd/pcmC{}D0p", index), 0o666, ALSA_MAJOR, (index * 32 + 16) as u32);
+    let (mixer, dsp) = if index == 0 { (String::from("mixer"), String::from("dsp")) } else { (format!("mixer{}", index), format!("dsp{}", index)) };
+    let _ = crate::vfs::devfs::add_char_node(&mixer, 0o666, OSS_MAJOR, (index * 16) as u32);
+    let _ = crate::vfs::devfs::add_char_node(&dsp, 0o666, OSS_MAJOR, (index * 16 + 3) as u32);
+    card
 }
 
 fn open_alsa(minor: u32) -> Result<Arc<dyn FileOps>> {

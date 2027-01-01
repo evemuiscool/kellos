@@ -74,7 +74,7 @@ fn card_found() {
     let cards = sound::cards();
     assert_eq!(cards.len(), 1, "one card (QEMU intel-hda + hda-output)");
     let c = &cards[0];
-    serial_println!("card: {} / {} / {}", c.longname, c.mixername, c.hda.describe_paths());
+    serial_println!("card: {} / {} / {}", c.longname, c.mixername, c.hda.as_ref().unwrap().describe_paths());
     assert!(c.mixername.contains("QEMU"), "{}", c.mixername);
     let proc_cards = read("/proc/asound/cards");
     assert!(proc_cards.contains("Kellos-HDA"), "{}", proc_cards);

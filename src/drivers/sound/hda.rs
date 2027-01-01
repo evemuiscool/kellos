@@ -626,6 +626,12 @@ fn format_word(cfg: &Config, bits32: Option<u32>) -> Option<u16> {
     Some(((base44 as u16) << 14) | ((mult - 1) << 11) | ((div - 1) << 8) | (bits << 4) | (cfg.channels as u16 - 1))
 }
 
+impl super::Mixer for Hda {
+    fn volume_range(&self) -> Option<(u32, i32, i32)> { Hda::volume_range(self) }
+    fn volume(&self) -> ([u32; 2], [bool; 2]) { *self.vol.lock() }
+    fn set_volume(&self, v: [u32; 2], on: [bool; 2]) { Hda::set_volume(self, v, on) }
+}
+
 impl PcmOps for Hda {
     fn caps(&self) -> HwCaps {
         let mut formats = alloc::vec![params::FORMAT_S16_LE];

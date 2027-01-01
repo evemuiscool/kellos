@@ -310,16 +310,16 @@ struct MixerFile { card: Arc<super::Card> }
 
 impl MixerFile {
     fn get(&self) -> i32 {
-        let Some((steps, _, _)) = self.card.hda.volume_range() else { return 100 | 100 << 8 };
-        let (v, on) = *self.card.hda.vol.lock();
+        let Some((steps, _, _)) = self.card.mixer.volume_range() else { return 100 | 100 << 8 };
+        let (v, on) = self.card.mixer.volume();
         let pct = |ch: usize| if on[ch] { (v[ch] * 100 + steps / 2) / steps.max(1) } else { 0 } as i32;
         pct(0) | pct(1) << 8
     }
     fn set(&self, val: i32) {
-        let Some((steps, _, _)) = self.card.hda.volume_range() else { return };
+        let Some((steps, _, _)) = self.card.mixer.volume_range() else { return };
         let pct = |p: i32| (p.clamp(0, 100) as u32 * steps + 50) / 100;
         let (l, r) = (val & 0xFF, (val >> 8) & 0xFF);
-        self.card.hda.set_volume([pct(l), pct(r)], [l > 0, r > 0]);
+        self.card.mixer.set_volume([pct(l), pct(r)], [l > 0, r > 0]);
     }
 }
 

@@ -88,6 +88,8 @@ struct State {
     slave_ever: bool,
     /// Slave opens fail until the master unlocks (TIOCSPTLCK 0, glibc's unlockpt).
     locked: bool,
+    /// The master is the kernel (`Pty::for_host`): it stays when the slaves close.
+    host: bool,
 }
 
 static PTYS: SpinLockNoIrq<BTreeMap<u32, Arc<Pty>>> = SpinLockNoIrq::new(BTreeMap::new());
@@ -223,7 +225,7 @@ impl State {
     }
 
     fn slave_readable(&self) -> bool { !self.raw.is_empty() || !self.lines.is_empty() || !self.master_open }
-    fn slaves_gone(&self) -> bool { self.slave_ever && self.slaves == 0 }
+    fn slaves_gone(&self) -> bool { !self.host && self.slave_ever && self.slaves == 0 }
 }
 
 impl Pty {
@@ -556,7 +558,7 @@ pub fn open_master() -> Result<Arc<dyn FileOps>> {
                 termios: Termios { iflag: Termios::default().iflag | IUTF8, ..Termios::default() },
                 winsize: [24, 80, 0, 0],
                 raw: VecDeque::new(), lines: VecDeque::new(), line: Vec::new(), out: VecDeque::new(),
-                fg: 0, session: 0, master_open: true, slaves: 0, slave_ever: false, locked: true,
+                fg: 0, session: 0, master_open: true, slaves: 0, slave_ever: false, locked: true, host: false,
             }),
             mq: WaitQueue::new_arc(),
             sq: WaitQueue::new_arc(),
@@ -569,6 +571,42 @@ pub fn open_master() -> Result<Arc<dyn FileOps>> {
     Ok(Arc::new(Master(pty)))
 }
 
+/// Terminals whose other end is a driver's (virtio/console.rs), not a /dev/ptmx file.
+impl Pty {
+    /// A terminal for the driver's `n`th console, not under /dev/pts.
+    pub fn for_host(n: u32) -> Arc<Pty> {
+        Arc::new(Pty {
+            index: n,
+            st: SpinLockNoIrq::new(State {
+                termios: Termios { iflag: Termios::default().iflag | IUTF8, ..Termios::default() },
+                winsize: [24, 80, 0, 0],
+                raw: VecDeque::new(), lines: VecDeque::new(), line: Vec::new(), out: VecDeque::new(),
+                fg: 0, session: 0, master_open: true, slaves: 0, slave_ever: false, locked: false, host: true,
+            }),
+            mq: WaitQueue::new_arc(),
+            sq: WaitQueue::new_arc(),
+        })
+    }
+    /// Input from the other end (`input_room` said there is room).
+    pub fn host_input(&self, data: &[u8]) { let _ = self.master_write(data, true); }
+    pub fn input_room(&self) -> usize { let st = self.st.lock(); IN_MAX.saturating_sub(st.input_bytes() + st.line.len()) }
+    pub fn has_output(&self) -> bool { !self.st.lock().out.is_empty() }
+    /// Take output to send; `wake_writers` afterwards.
+    pub fn host_take(&self, out: &mut [u8]) -> usize {
+        let mut st = self.st.lock();
+        let n = out.len().min(st.out.len());
+        for (o, b) in out.iter_mut().zip(st.out.drain(..n)) { *o = b; }
+        n
+    }
+    pub fn wake_writers(&self) { self.sq.wake_all(); }
+    /// Woken when there is output to take, or more room for input.
+    pub fn host_queue(&self) -> Arc<WaitQueue> { self.mq.clone() }
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let w = [rows, cols, 0, 0];
+        if core::mem::replace(&mut self.st.lock().winsize, w) != w { self.deliver(&[signal::SIGWINCH]); }
+    }
+}
+
 /// Open /dev/pts/N.
 pub fn open_slave(minor: u32) -> Result<Arc<dyn FileOps>> {
     let p = PTYS.lock().get(&minor).cloned().ok_or(EIO)?;
@@ -579,9 +617,11 @@ pub fn open_slave(minor: u32) -> Result<Arc<dyn FileOps>> {
 /// Device `rdev` was opened, to read, without O_NOCTTY: a session leader that has no
 /// controlling terminal gets it, if it is a terminal no session has.
 pub fn opened(rdev: u64) {
-    if crate::vfs::major(rdev) != PTS_MAJOR { return; }
+    let (major, minor) = (crate::vfs::major(rdev), crate::vfs::minor(rdev));
+    if major != PTS_MAJOR && major != crate::drivers::virtio::console::HVC_MAJOR { return; }
     if process::with_current(|p| p.sid != p.tgid || p.ctty.is_some()) { return; }
-    let Some(p) = PTYS.lock().get(&crate::vfs::minor(rdev)).cloned() else { return };
+    let p = if major == PTS_MAJOR { PTYS.lock().get(&minor).cloned() } else { crate::drivers::virtio::console::pty_of(minor) };
+    let Some(p) = p else { return };
     if p.st.lock().session == 0 { let _ = p.make_controlling(); }
 }
 

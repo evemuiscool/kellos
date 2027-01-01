@@ -169,7 +169,7 @@ Message queues (68-71) are not implemented. The code is in `src/ipc/`, the test 
 |---|------|-------|
 | 35 | nanosleep | 10 ms resolution (100 Hz PIT) |
 | 228 | clock_gettime | every clock = time since boot (no RTC driver) |
-| 63 | uname | sysname `kellos`; release `6.12.0-kellos` for Linux programs (old glibc refuses to run below 3.2), Kellos's own (`0.3.1`) for native ones; `/proc/version` and `/proc/sys/kernel/osrelease` say the same |
+| 63 | uname | sysname `kellos`; release `6.12.0-kellos` for Linux programs (old glibc refuses to run below 3.2), Kellos's own (`0.4.0`) for native ones; `/proc/version` and `/proc/sys/kernel/osrelease` say the same |
 | 158 | arch_prctl | `ARCH_SET_FS` / `ARCH_GET_FS` (TLS), `ARCH_SET_GS` / `ARCH_GET_GS` (per thread, kept across switches and fork; reset by execve) |
 | 318 | getrandom | xorshift seeded from TSC: *not* cryptographic |
 
@@ -229,6 +229,9 @@ servers are written to `/etc/resolv.conf`. Setting an IPv4 address or route by h
 `route`, `udhcpc`) stops the kernel client on that interface.
 
 ## Unix domain sockets (src/net/unix.rs)
+
+`socket(AF_VSOCK, SOCK_STREAM, 0)`: connections to and from the host of a virtual machine (virtio-vsock), with the
+usual socket calls; `EAFNOSUPPORT` without the device. No `SOCK_SEQPACKET` or `SOCK_DGRAM`.
 
 `socket(AF_UNIX, ...)` and `socketpair` (53) with `SOCK_STREAM`, `SOCK_SEQPACKET`, `SOCK_DGRAM`
 (`SOCK_RAW` = datagram, like Linux), `SOCK_NONBLOCK`, `SOCK_CLOEXEC`.

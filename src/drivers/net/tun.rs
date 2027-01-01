@@ -105,7 +105,7 @@ struct TunFile {
 }
 
 /// Register the misc major (10) and make /dev/net/tun (200) and /dev/rfkill (242,
-/// net/wifi/rfkill.rs).
+/// net/wifi/rfkill.rs). /dev/hwrng (183) is made by virtio/rng.rs if there is a device.
 pub fn init() {
     let _ = crate::vfs::chrdev::register(MISC_MAJOR, "misc", open);
     let _ = crate::vfs::devfs::add_char_node("net/tun", 0o666, MISC_MAJOR, TUN_MINOR);
@@ -116,6 +116,8 @@ fn open(minor: u32) -> Result<Arc<dyn FileOps>> {
     match minor {
         TUN_MINOR => Ok(Arc::new(TunFile { ns: net::ns::current(), dev: SpinLockNoIrq::new(None) })),
         crate::net::wifi::rfkill::MINOR => crate::net::wifi::rfkill::open(),
+        crate::drivers::virtio::rng::HWRNG_MINOR => crate::drivers::virtio::rng::open(),
+        crate::net::vsock::DEV_MINOR => crate::net::vsock::open(),
         _ => Err(ENODEV),
     }
 }

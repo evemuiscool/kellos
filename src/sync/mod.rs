@@ -54,6 +54,7 @@
 //!    inside `Bdev::modify`/reads of one block, never two at once)
 //! 10. `ahci::AhciDisk::mem`, `nvme::Controller::st` (Mutex): held across a command,
 //!    including the sleep waiting for its completion
+//!    `virtio::disk::Disk::rmw` -> `virtio::{blk, scsi}` `st`; `virtio::{rng::RNG, gpu::GPU}`
 //! 10a. `logdisk::STATE` (Mutex: across the log write) -> `usb` per-controller `Xhci`
 //!    (Mutex: across a transfer, sleeping on `usb::EVENT_WQ` for its completion)
 //!
@@ -71,6 +72,9 @@
 //!     `ext2::E2Node::{raw, ext_cache}`, tmpfs directory maps, `vfs::mount::{MOUNTS, TYPES,
 //!     DEFERRED}`, `chrdev::DRIVERS`, `bdev::BDEVS`, `devfs::{ROOT, BLOCK_NODES}`,
 //!     `ext2::{DISK, KEEP}`, `pipe` buffers
+//!
+//! 14a. `virtio::console::{CONSOLES, TTYS}` -> its `PortState` -> `pty::Pty::st`;
+//!     `virtio::input::DEVS` (held while events are passed on)
 //!
 //! IRQ-saving spinlocks (`SpinLock`), in order:
 //! 15. `WaitQueue` internal lists (`wake_*` calls into the scheduler while holding one):
@@ -94,7 +98,7 @@
 //!     (MEMORY's users allocate; heap growth takes the frame allocator and vmalloc)
 //! 21. leaf locks, never nested with each other: `interrupts::{PICS, USED, LINES}`,
 //!     `tlb::LOCK` (one shootdown in flight; taken under any lock, interrupts off),
-//!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `nvme::CONTROLLERS`,
+//!     `ioapic::LOCK`, `pci::PORT_LOCK`, `ahci::IRQ_HBAS`, `virtio::pci::INTX`, `nvme::CONTROLLERS`,
 //!     `block::DEVICES`, `usb::{FOUND, CONTROLLERS, ACK_REGS}`, `hw::SKIPPED`,
 //!     `workqueue::Q` (queue, item state and flush sequence numbers; wakes happen after
 //!     it is dropped), `tasklet::LIST`,

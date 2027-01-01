@@ -62,6 +62,9 @@ pub const EV_REP: u16 = 0x14;
 pub const EV_FF: u16 = 0x15;
 pub const SYN_REPORT: u16 = 0;
 pub const SYN_DROPPED: u16 = 3;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+pub const ABS_MAX: u16 = 0x3f;
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const REL_HWHEEL: u16 = 0x06;
@@ -98,6 +101,25 @@ pub struct DeviceInfo {
     pub keys: &'static [u16],
     /// EV_REL codes it can send.
     pub rels: &'static [u16],
+    /// EV_ABS axes it has (tablets).
+    pub abs: Vec<AbsAxis>,
+}
+
+/// An absolute axis: its code, then `struct input_absinfo` with the current value.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct AbsAxis { pub code: u16, pub value: i32, pub min: i32, pub max: i32, pub fuzz: i32, pub flat: i32, pub res: i32 }
+
+/// The screen size absolute positions are turned into motion on for /dev/input/mice
+/// (Linux's mousedev defaults).
+const MICE_SCREEN: [i64; 2] = [1024, 768];
+
+impl AbsAxis {
+    /// Motion on the screen, `size` pixels long, when the value becomes `v`.
+    fn motion(&self, v: i32, size: i64) -> i32 {
+        let range = (self.max as i64 - self.min as i64).max(1);
+        let at = |v: i32| (v as i64 - self.min as i64) * size / range;
+        (at(v) - at(self.value)) as i32
+    }
 }
 
 /// One queued event. The time is the monotonic clock; readers convert it to the clock
@@ -114,7 +136,7 @@ pub(crate) struct Dev {
     pub keystate: [u64; KEY_LONGS],
     /// The evdev client that grabbed it (EVIOCGRAB): the only one that gets events.
     pub grab: Option<u64>,
-    /// Sends REL_X/REL_Y and BTN_LEFT: feeds /dev/input/mice.
+    /// Sends REL_X/REL_Y (or ABS_X/ABS_Y) and BTN_LEFT: feeds /dev/input/mice.
     pub mouse: bool,
     pub wq: Arc<WaitQueue>,
 }
@@ -126,8 +148,9 @@ impl Dev {
     /// Event types it sends (EVIOCGBIT(0)).
     pub fn evbits(&self) -> u64 {
         let keys = self.keybits.iter().any(|&w| w != 0);
-        1 << EV_SYN | (keys as u64) << EV_KEY | ((self.relbits != 0) as u64) << EV_REL
+        1 << EV_SYN | (keys as u64) << EV_KEY | ((self.relbits != 0) as u64) << EV_REL | ((!self.info.abs.is_empty()) as u64) << EV_ABS
     }
+    pub fn absbits(&self) -> u64 { self.info.abs.iter().fold(0, |b, a| b | 1 << a.code) }
     /// Mouse buttons held, as `MouseReport::buttons` bits.
     fn buttons(&self) -> u8 {
         MOUSE_BUTTONS.iter().enumerate().fold(0, |b, (i, &c)| b | (self.key_down(c) as u8) << i)
@@ -183,6 +206,14 @@ impl Handle {
                 if n == MAX_FRAME { break; }
                 let keep = match ty {
                     EV_REL => value != 0 && d.has_rel(code),
+                    EV_ABS => match d.info.abs.iter_mut().find(|a| a.code == code) {
+                        Some(a) if a.value != value => {
+                            if let Some(&size) = MICE_SCREEN.get(code as usize) { rel[code as usize] += a.motion(value, size); }
+                            a.value = value;
+                            true
+                        }
+                        _ => false,
+                    },
                     // Autorepeat: only for a key that is down.
                     EV_KEY if value == 2 => d.has_key(code) && d.key_down(code),
                     EV_KEY if d.has_key(code) => {
@@ -243,11 +274,14 @@ impl Handle {
 /// Register a device: it gets the lowest free /dev/input/eventN. None when all
 /// `MAX_DEVICES` are taken. Process context (allocates); may be called under
 /// spinlocks (the node is made by a work item).
-pub fn register(info: DeviceInfo) -> Option<Handle> {
+pub fn register(mut info: DeviceInfo) -> Option<Handle> {
+    info.abs.retain(|a| a.code <= ABS_MAX);
     let mut keybits = [0u64; KEY_LONGS];
     for &k in info.keys.iter().filter(|&&k| k <= KEY_MAX) { keybits[k as usize / 64] |= 1 << (k % 64); }
     let relbits = info.rels.iter().filter(|&&r| r <= REL_MAX).fold(0u64, |b, &r| b | 1 << r);
-    let mouse = relbits & (1 << REL_X | 1 << REL_Y) == (1 << REL_X | 1 << REL_Y) && keybits[BTN_LEFT as usize / 64] & 1 << (BTN_LEFT % 64) != 0;
+    let has_abs = |c| info.abs.iter().any(|a| a.code == c);
+    let moves = relbits & (1 << REL_X | 1 << REL_Y) == (1 << REL_X | 1 << REL_Y) || (has_abs(ABS_X) && has_abs(ABS_Y));
+    let mouse = moves && keybits[BTN_LEFT as usize / 64] & 1 << (BTN_LEFT % 64) != 0;
     let wq = Arc::new(WaitQueue::new());
     let name = info.name.clone();
     let h = {
@@ -379,6 +413,7 @@ pub fn describe() -> String {
             for w in (0..=top).rev() { let _ = write!(s, "{:x}{}", d.keybits[w], if w == 0 { "\n" } else { " " }); }
         }
         if d.relbits != 0 { let _ = writeln!(s, "B: REL={:x}", d.relbits); }
+        if d.absbits() != 0 { let _ = writeln!(s, "B: ABS={:x}", d.absbits()); }
         s.push('\n');
     }
     s
@@ -388,7 +423,7 @@ pub fn describe() -> String {
 fn frames_drop_unchanged_keys_and_zero_motion() {
     static KEYS: [u16; 3] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE];
     static RELS: [u16; 3] = [REL_X, REL_Y, REL_WHEEL];
-    let h = register(DeviceInfo { name: String::from("test mouse"), phys: String::new(), id: InputId::default(), keys: &KEYS, rels: &RELS }).unwrap();
+    let h = register(DeviceInfo { name: String::from("test mouse"), phys: String::new(), id: InputId::default(), keys: &KEYS, rels: &RELS, abs: Vec::new() }).unwrap();
     // A fake client to look at the queue.
     let id = { let mut st = STATE.lock(); let id = st.next_id(); st.clients.push(evdev::Client::new(id, h.uid, 8)); id };
     h.report_mouse(MouseReport { dx: 3, dy: 0, wheel: 0, buttons: 1 });
@@ -407,4 +442,26 @@ fn frames_drop_unchanged_keys_and_zero_motion() {
     STATE.lock().clients.retain(|c| c.id != id);
     unregister(h);
     assert!(devices().iter().all(|d| d.1 != "test mouse"));
+}
+
+#[test_case]
+fn tablets_report_changes_and_move_the_mice() {
+    static KEYS: [u16; 1] = [BTN_LEFT];
+    let axis = |code| AbsAxis { code, min: 0, max: 32767, ..AbsAxis::default() };
+    let h = register(DeviceInfo { name: String::from("test tablet"), phys: String::new(), id: InputId::default(), keys: &KEYS, rels: &[],
+        abs: alloc::vec![axis(ABS_X), axis(ABS_Y)] }).unwrap();
+    let id = { let mut st = STATE.lock(); let id = st.next_id(); st.clients.push(evdev::Client::new(id, h.uid, 16)); id };
+    h.report(&[(EV_ABS, ABS_X, 16384), (EV_ABS, ABS_Y, 0), (EV_ABS, 5, 1)]); // Y unchanged, no axis 5
+    h.report(&[(EV_ABS, ABS_X, 16384)]); // nothing new: no frame
+    let got: Vec<(u16, u16, i32)> = {
+        let mut st = STATE.lock();
+        assert!(st.dev_by_uid(h.uid).unwrap().mouse);
+        assert_eq!(st.dev_by_uid(h.uid).unwrap().evbits(), 1 << EV_SYN | 1 << EV_KEY | 1 << EV_ABS);
+        let c = st.clients.iter_mut().find(|c| c.id == id).unwrap();
+        core::iter::from_fn(|| c.pop()).map(|e| (e.ty, e.code, e.value)).collect()
+    };
+    assert_eq!(got, alloc::vec![(EV_ABS, ABS_X, 16384), (EV_SYN, SYN_REPORT, 0)]);
+    assert_eq!(axis(ABS_X).motion(32767, 1024), 1024);
+    STATE.lock().clients.retain(|c| c.id != id);
+    unregister(h);
 }

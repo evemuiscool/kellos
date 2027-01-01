@@ -17,7 +17,8 @@
 #   KELLOS_RAMDISK=file       load `file` as the bootloader ramdisk (mounted at /disk)
 #   KELLOS_DISK=file          data disk for `cargo run` (default disk.img; "none" = no disk)
 #   KELLOS_SNAPSHOT=1         don't write the data disk (QEMU snapshot)
-#   KELLOS_NIC=e1000|igb|none network card for `cargo run` (default e1000)
+#   KELLOS_NIC=e1000|igb|virtio|none  network card for `cargo run` (default e1000)
+#   KELLOS_VIRTIO=1           `cargo run` on virtio devices: disk, network, screen, input, ...
 #   KELLOS_USB=1              `cargo run` with an xHCI controller, a USB keyboard and mouse
 #
 # Test kernels (anything under target/*/deps/) get isa-debug-exit, no display, the
@@ -382,6 +383,11 @@ GPT
         printf 'write %s gotest\nset_inode_field gotest mode 0100755\n' "$ROOT/target/go/gotest" |
           PATH="$PATH:/sbin:/usr/sbin" debugfs -w -f - "$rust_img" >/dev/null 2>&1
       fi ;;
+    virtio*)
+      # Scratch disks of this run's own (the virtio suites may run side by side).
+      for x in a:32M b:16M c:24M d:16M; do
+        rm -f "$OUT/$name-${x%:*}.img"; truncate -s "${x#*:}" "$OUT/$name-${x%:*}.img"
+      done ;;
     swap*)
       # Less RAM than the test uses, and a blank 512 MiB disk to swap to (tests/swap.rs).
       mem=256M
@@ -436,7 +442,7 @@ if $test_mode; then
       # the MSI-X test device. See tests/msi.rs.
       -device edu -device nvme,serial=kellos-msix)
   case "$name" in
-    igb*|nohw*|nettools*|wifi*|pkg*) ;;
+    igb*|nohw*|nettools*|wifi*|pkg*|virtio*) ;;
     *) q+=(-netdev user,id=net0 -device e1000,netdev=net0) ;;
   esac
   case "$name" in
@@ -472,6 +478,47 @@ if $test_mode; then
           -device usb-kbd,id=kbd1,bus=xhci.0,port=2.1,display=vga1
           -qmp "unix:$qmp,server=on,wait=off") ;;
     igb*) q+=(-netdev user,id=net0 -device igb,netdev=net0) ;;
+    virtio*)
+      # Every virtio device Kellos drives (tests/virtio/common.rs). virtio_legacy*: those
+      # that can be are the 0.9.5 kind; virtio_intx*: without MSI-X; virtio_iommu*: behind an AMD IOMMU, by its
+      # addresses. tools/virtio-host.py is the host's side of the test.
+      opt=disable-legacy=on,disable-modern=off; vopt=$opt
+      case "$name" in
+        virtio_legacy*) opt=disable-legacy=off,disable-modern=on ;;
+        virtio_intx*) opt=$opt,vectors=0; vopt=$opt ;;
+        virtio_iommu*) q+=(-device amd-iommu,device-iotlb=on); opt=$opt,iommu_platform=on,ats=on; vopt=$opt ;;
+      esac
+      qmp="$OUT/$name.qmp"
+      vs="$OUT/$name"
+      rm -f "$vs.ctl" "$vs.hvc" "$vs.port" "$vs.wav"
+      # Two shared directories: one whose owners and modes are kept in extended
+      # attributes, and one where everything is the user's who runs this.
+      rm -rf "$vs-share" "$vs-plain"; mkdir -p "$vs-share" "$vs-plain"
+      cid=$((1000 + $$ % 1000000))
+      qmp_tool=(python3 "$ROOT/tools/virtio-host.py" "$qmp" "$vs" "$cid")
+      # (vhost can't translate addresses for this IOMMU.)
+      case "$name" in virtio_iommu*) ;; *) [ -w /dev/vhost-vsock ] && q+=(-device "vhost-vsock-pci,disable-legacy=on,guest-cid=$cid") ;; esac
+      q+=(-vga none -device "virtio-vga,$vopt"
+          -drive "file=$vs-a.img,if=none,id=va,format=raw" -device "virtio-blk-pci,$opt,drive=va,serial=kellos-vda"
+          -drive "file=$vs-b.img,if=none,id=vb,format=raw"
+          -device "virtio-blk-pci,$opt,drive=vb,serial=kellos-vdb,logical_block_size=4096,physical_block_size=4096"
+          -drive "file=$ROOT/target/test-gpt.img,if=none,id=vc,format=raw,readonly=on" -device "virtio-blk-pci,$opt,drive=vc,serial=kellos-vdc"
+          -device "virtio-scsi-pci,$opt,id=scsi0"
+          -drive "file=$vs-c.img,if=none,id=sa,format=raw" -device scsi-hd,bus=scsi0.0,scsi-id=2,lun=0,drive=sa
+          -drive "file=$vs-d.img,if=none,id=sb,format=raw"
+          -device scsi-hd,bus=scsi0.0,scsi-id=5,lun=3,drive=sb,logical_block_size=4096,physical_block_size=4096
+          -netdev user,id=net0 -device "virtio-net-pci,$opt,netdev=net0,id=nic0"
+          -device "virtio-rng-pci,$opt" -device "virtio-balloon-pci,$opt"
+          -device "virtio-keyboard-pci,$vopt" -device "virtio-mouse-pci,$vopt" -device "virtio-tablet-pci,$vopt"
+          -fsdev "local,id=share,path=$vs-share,security_model=mapped-xattr" -device "virtio-9p-pci,$opt,fsdev=share,mount_tag=share"
+          -fsdev "local,id=plain,path=$vs-plain,security_model=none" -device "virtio-9p-pci,$opt,fsdev=plain,mount_tag=plain"
+          -audiodev "wav,id=snd0,path=$vs.wav" -device "virtio-sound-pci,$vopt,audiodev=snd0"
+          -device "virtio-serial-pci,$opt,id=vser"
+          -chardev "socket,id=hvc,path=$vs.hvc,server=on,wait=off" -device virtconsole,bus=vser.0,chardev=hvc
+          -chardev "socket,id=vport,path=$vs.port,server=on,wait=off"
+          -device virtserialport,bus=vser.0,chardev=vport,name=org.kellos.test
+          -chardev "socket,id=ctl,path=$vs.ctl,server=on,wait=on" -device isa-debugcon,iobase=0xe9,chardev=ctl
+          -qmp "unix:$qmp,server=on,wait=off") ;;
     amdgpu*)
       # No Radeon in QEMU: a second display for Linux's bochs DRM driver, which runs on
       # the same DRM core, TTM and glue (tests/amdgpu.rs).
@@ -558,11 +605,18 @@ else
   # localhost:2222 -> guest :22 (ssh; docs/ssh.md).
   disk="${KELLOS_DISK:-$ROOT/disk.img}"
   snap=""; [ "${KELLOS_SNAPSHOT:-0}" = 1 ] && snap=",snapshot=on"
-  [ "$disk" != none ] && q+=(-drive "file=$disk,format=raw,if=ide,index=1$snap")
+  if [ "${KELLOS_VIRTIO:-0}" = 1 ]; then
+    # A machine of virtio devices (and the PC's own: PS/2, the serial port).
+    [ "$disk" != none ] && q+=(-drive "file=$disk,format=raw,if=virtio$snap")
+    KELLOS_NIC=${KELLOS_NIC:-virtio}
+    q+=(-vga none -device virtio-vga -device virtio-rng-pci -device virtio-balloon-pci
+        -device virtio-keyboard-pci -device virtio-mouse-pci)
+  elif [ "$disk" != none ]; then q+=(-drive "file=$disk,format=raw,if=ide,index=1$snap"); fi
   fwd="hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:2222-:22"
   case "${KELLOS_NIC:-e1000}" in
     e1000) q+=(-netdev "user,id=net0,$fwd" -device e1000,netdev=net0) ;;
     igb)   q+=(-netdev "user,id=net0,$fwd" -device igb,netdev=net0) ;;
+    virtio) q+=(-netdev "user,id=net0,$fwd" -device virtio-net-pci,netdev=net0) ;;
     none)  q+=(-nic none) ;;
     *) echo "runner: unknown KELLOS_NIC=${KELLOS_NIC}" >&2; exit 1 ;;
   esac
@@ -627,6 +681,8 @@ fi
 if [ "$rc" = 33 ]; then
   case "$name" in
     sound*) python3 "$ROOT/tools/wavcheck.py" "$ROOT/target/test-sound.wav" 1000:600 1500:600 2500:600 \
+              || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
+    virtio*) python3 "$ROOT/tools/wavcheck.py" "$OUT/$name.wav" 1000:600 1500:600 2500:600 \
               || { echo "runner: $name: the tones are not in the recorded audio" >&2; exit 1; } ;;
     pkg*)
       # The test unmounts the stick at its end: the partition must be clean.

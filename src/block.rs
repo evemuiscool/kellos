@@ -73,6 +73,8 @@ pub trait BlockDriver: Send + Sync {
     /// Model string from IDENTIFY, if the device has one.
     fn model(&self) -> String { String::new() }
     fn kind(&self) -> DiskKind { DiskKind::Physical }
+    /// The disk itself refuses writes.
+    fn write_protected(&self) -> bool { false }
     /// Partition name (GPT) or type (MBR), for partitions.
     fn label(&self) -> Option<String> { None }
     /// For partitions: the GPT partition name, exactly as stored.
@@ -158,7 +160,7 @@ impl BlockDevice {
             DiskKind::Physical | DiskKind::Usb => !real_disk_writes_allowed(),
             DiskKind::Ram => false,
             DiskKind::Partition => parent_ro,
-        };
+        } || drv.write_protected();
         BlockDevice { drv, read_only, kind, write_windows: spin::Once::new(), dirty: AtomicBool::new(false), role: None,
             unlocked: AtomicBool::new(false), gone: AtomicBool::new(false), disk: None }
     }
@@ -337,7 +339,7 @@ pub fn wrap(drv: Arc<dyn BlockDriver>) -> (Arc<BlockDevice>, Vec<Arc<BlockDevice
                         None => None,
                     };
                     if role.is_some() { windows.push((p.start, p.count)); }
-                    let mut pd = BlockDevice::new(Arc::new(p), d.read_only() && role.is_none());
+                    let mut pd = BlockDevice::new(Arc::new(p), d.read_only() && (role.is_none() || d.drv.write_protected()));
                     pd.role = role;
                     pd.disk = Some(d.clone());
                     out.push(Arc::new(pd));
@@ -519,7 +521,7 @@ impl BlockDevice {
     }
 }
 
-/// Find every disk: the bootloader's RAM disk, AHCI and NVMe controllers, then the
+/// Find every disk: the bootloader's RAM disk, AHCI, NVMe and virtio, then the
 /// legacy IDE primary slave (the ATA driver's only position, where QEMU's i440fx puts
 /// `-drive if=ide,index=1`). Idempotent.
 pub fn probe() {
@@ -528,6 +530,8 @@ pub fn probe() {
         crate::ramdisk::probe();
         crate::drivers::block::ahci::probe();
         crate::drivers::block::nvme::probe();
+        crate::drivers::virtio::blk::probe();
+        crate::drivers::virtio::scsi::probe();
         match crate::drivers::block::ata::Ata::primary_slave() {
             Some(d) => { register(Arc::new(d)); }
             None => crate::hw::skipped("ata", "no legacy IDE controller/disk at 0x1F0"),

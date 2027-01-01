@@ -61,6 +61,9 @@ pub enum Link {
 pub trait InodeOps: Send + Sync + 'static {
     /// Find `name` in directory `dir`. `Ok(None)`: no such entry (cached negatively).
     fn lookup(&self, dir: &InodeRef, name: &str) -> Result<Option<InodeRef>> { Err(ENOTDIR) }
+    /// Is what the dentry cache holds for `name` (None: that there is no such file) still
+    /// right? For filesystems others change too. Asked with or without the directory locked.
+    fn revalidate(&self, dir: &InodeRef, name: &str, cached: Option<&InodeRef>) -> Result<bool> { Ok(true) }
     /// Create a regular file.
     fn create(&self, dir: &InodeRef, name: &str, mode: u32) -> Result<InodeRef> { Err(EPERM) }
     fn mkdir(&self, dir: &InodeRef, name: &str, mode: u32) -> Result<InodeRef> { Err(EPERM) }
@@ -108,6 +111,8 @@ pub trait InodeOps: Send + Sync + 'static {
     /// Where block `idx` (of `sb.block_size` bytes) of a regular file is on the disk:
     /// the device and its first 512-byte sector, None for a hole (swap files, swap.rs).
     fn bmap(&self, inode: &InodeRef, idx: u64) -> Result<Option<(Arc<crate::block::BlockDevice>, u64)>> { Err(EINVAL) }
+    /// Files may belong to others than who makes them: someone else decides (a server).
+    fn foreign_owner(&self) -> bool { false }
     /// For the filesystem to get its own type back (`downcast_ref`).
     fn as_any(&self) -> &dyn Any;
 }

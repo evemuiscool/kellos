@@ -143,6 +143,14 @@ pub fn mix(data: &[u8]) {
     s.pool = sha256(&[&s.pool, &digest, &tsc().to_le_bytes()]);
 }
 
+/// At least 32 bytes from a source trusted to be random (the host's, virtio-rng): enough
+/// for keys by themselves.
+pub fn seed(data: &[u8]) {
+    mix(data);
+    STATE.lock().reseed(crate::time::monotonic_ns());
+    if !READY.swap(true, Ordering::Release) { crate::serial_println!("[random] ready: seeded by a device"); }
+}
+
 // ---------------- the generator ----------------
 
 impl State {

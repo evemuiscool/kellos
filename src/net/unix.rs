@@ -37,13 +37,13 @@ pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 const SOCK_RAW: u32 = 3;
 pub const SOCK_SEQPACKET: u32 = 5;
-const SOCK_NONBLOCK: u64 = 0o4000;
-const SOCK_CLOEXEC: u64 = 0o2000000;
+pub(super) const SOCK_NONBLOCK: u64 = 0o4000;
+pub(super) const SOCK_CLOEXEC: u64 = 0o2000000;
 
-const MSG_PEEK: u64 = 0x2;
+pub(super) const MSG_PEEK: u64 = 0x2;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_TRUNC: u64 = 0x20;
-const MSG_DONTWAIT: u64 = 0x40;
+pub(super) const MSG_DONTWAIT: u64 = 0x40;
 const MSG_WAITALL: u64 = 0x100;
 const MSG_NOSIGNAL: u64 = 0x4000;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
@@ -167,13 +167,13 @@ impl UnixSock {
 }
 
 /// Sleep on `q` until `cond`, a timeout (EAGAIN) or a signal.
-fn wait(q: &WaitQueue, timeo_ms: u64, cond: impl FnMut() -> bool) -> Result<(), i64> {
+pub(super) fn wait(q: &WaitQueue, timeo_ms: u64, cond: impl FnMut() -> bool) -> Result<(), i64> {
     let deadline = (timeo_ms != 0).then(|| crate::time::monotonic_ns().saturating_add(timeo_ms.saturating_mul(1_000_000)));
     let intr = if timeo_ms == 0 { ERESTARTSYS } else { EINTR };
     if process::wait_interruptible(&[q], deadline, intr, cond)? { Ok(()) } else { Err(EAGAIN) }
 }
 
-fn sigpipe(flags: u64) {
+pub(super) fn sigpipe(flags: u64) {
     if flags & MSG_NOSIGNAL == 0 { process::kill_thread(process::current_pid(), process::SIGPIPE); }
 }
 
@@ -673,7 +673,7 @@ fn new_file(s: Arc<UnixSock>, ty: u64) -> FileRef {
     crate::vfs::sockfs::new_socket_file(Arc::new(UnixFile { sock: s }), if ty & SOCK_NONBLOCK != 0 { crate::vfs::O_NONBLOCK } else { 0 })
 }
 
-fn install(f: FileRef, ty: u64) -> SysResult { crate::vfs::syscalls::install_fd(f, ty & SOCK_CLOEXEC != 0, 0) }
+pub(super) fn install(f: FileRef, ty: u64) -> SysResult { crate::vfs::syscalls::install_fd(f, ty & SOCK_CLOEXEC != 0, 0) }
 
 /// The AF_UNIX socket behind `fd`, if it is one.
 pub fn of(fd: u64) -> Result<Option<(FileRef, Arc<UnixSock>)>, i64> {
@@ -751,7 +751,7 @@ pub fn sys_shutdown(s: &Arc<UnixSock>, how: u64) -> SysResult { shutdown(s, how)
 
 /// Send user (base, len) pieces in stream-sized chunks through `f`, which returns how
 /// much it took; stops at a short count, or at an error after some data went.
-fn send_iov(iov: &[(u64, u64)], mut f: impl FnMut(&[u8]) -> Result<usize, i64>) -> SysResult {
+pub(super) fn send_iov(iov: &[(u64, u64)], mut f: impl FnMut(&[u8]) -> Result<usize, i64>) -> SysResult {
     if iov.iter().all(|v| v.1 == 0) { return f(&[]).map(|n| n as u64); }
     let mut sent = 0u64;
     for &(base, len) in iov {
@@ -799,7 +799,7 @@ pub fn sys_recvfrom(f: &FileRef, s: &Arc<UnixSock>, buf: u64, len: u64, flags: u
 }
 
 /// struct msghdr: (name, namelen, iovecs, control, controllen).
-fn read_msghdr(msg: u64) -> Result<(u64, u32, Vec<(u64, u64)>, u64, u64), i64> {
+pub(super) fn read_msghdr(msg: u64) -> Result<(u64, u32, Vec<(u64, u64)>, u64, u64), i64> {
     let h: [u64; 7] = read_user(msg)?;
     let (iov, iovlen) = (h[2], h[3]);
     if iovlen > 1024 { return Err(EMSGSIZE); }

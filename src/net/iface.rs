@@ -443,6 +443,8 @@ impl Net {
         let Some(dev) = ifc.dev.as_mut() else { return Err(EOPNOTSUPP) };
         if !dev.set_mac(mac) { return Err(EOPNOTSUPP); }
         ifc.mac = mac;
+        // As Linux does: resolving the neighbours again tells them the new address.
+        self.neigh.retain(|k, _| k.0 != index);
         self.changed();
         Ok(())
     }

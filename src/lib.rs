@@ -52,6 +52,7 @@ pub mod mm;
 pub mod fbdev;
 pub mod msi;
 pub mod net;
+pub mod p9fs;
 pub mod page;
 pub mod pat;
 pub mod pci;
@@ -343,6 +344,8 @@ pub fn panic_to_screen(info: &PanicInfo) {
     }
     let mut w = vga::WRITER.lock();
     let _ = write!(w, "\x1b[0m\x1b[1;37;41mKERNEL PANIC: {}\x1b[0m\n", info);
+    drop(w);
+    drivers::virtio::gpu::panic_flush();
 }
 
 #[cfg(test)]

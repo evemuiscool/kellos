@@ -31,6 +31,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     kellos::init(); // GDT/TSS, IDT, SSE, syscalls, 100 Hz timer, PIC, interrupts on
 
     let ram = kellos::init_memory(boot_info); // heap, then ACPI + APIC + PCIe
+    kellos::drivers::virtio::init_early(); // the host's random numbers
     kellos::splash::show_logo();
     kellos::splash::progress(10);
 
@@ -52,6 +53,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if net_up { kellos::net::netconsole_from_config(); }
     println!("hardware: {}", kellos::hw::summary());
     process::init();
+    kellos::drivers::virtio::init(); // screen, keyboards, consoles, balloon
     // The data partition at /data, with /root, /usr/local, /etc, ... bound from it
     // (persist.rs). Files are written there, so after process::init.
     // An installer boot (tools/mkinstaller.sh) leaves installed systems' data and EFI

@@ -37,6 +37,7 @@ pub mod tcp;
 pub mod udp;
 pub mod unix;
 pub mod veth;
+pub mod vsock;
 pub mod wifi;
 
 use crate::drivers::net::{e1000, igb};
@@ -300,7 +301,7 @@ static NIC_LINE: AtomicU8 = AtomicU8::new(0);
 /// The first e1000's PCI interrupt line (its Interrupt Line register), 0 if none.
 pub fn nic_irq_line() -> u8 { NIC_LINE.load(Ordering::Relaxed) }
 
-/// Find the network cards (igb family, then e1000), start the stack with `lo` and an
+/// Find the network cards (igb family, e1000, then virtio), start the stack with `lo` and an
 /// `ethN` per card, and wait up to `dhcp_wait_ms` for DHCP to configure eth0 (it keeps
 /// trying in the background after that). Returns a description for the boot log.
 pub fn init() -> Result<String, &'static str> { init_with_timeout(6000) }
@@ -323,6 +324,7 @@ pub fn init_with_timeout(dhcp_wait_ms: u64) -> Result<String, &'static str> {
             Err(e) => crate::serial_println!("[net] e1000: {}", e),
         }
     }
+    for n in crate::drivers::virtio::net::probe_all() { cards.push(Box::new(n)); }
     let seed = crate::random::u64();
     let mut net = Net::new(true);
     net.netconsole = netconsole_build_config();
@@ -345,7 +347,7 @@ pub fn init_with_timeout(dhcp_wait_ms: u64) -> Result<String, &'static str> {
     }
     *NET.lock() = Some(net);
     if n_cards == 0 {
-        crate::hw::skipped("nic", "no igb-family or e1000 network card on the PCI bus");
+        crate::hw::skipped("nic", "no igb-family, e1000 or virtio network card on the PCI bus");
         return Err("no supported network card");
     }
     let bound = wait_configured(dhcp_wait_ms);

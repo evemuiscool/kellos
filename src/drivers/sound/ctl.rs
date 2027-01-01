@@ -77,7 +77,7 @@ const _: () = assert!(core::mem::size_of::<ElemValue>() == 1224);
 /// The card's elements: (numid, name).
 fn elements(card: &Card) -> alloc::vec::Vec<(u32, &'static str)> {
     let mut v = alloc::vec::Vec::new();
-    if card.hda.volume_range().is_some() { v.push((1, "Master Playback Volume")); }
+    if card.mixer.volume_range().is_some() { v.push((1, "Master Playback Volume")); }
     v.push((2, "Master Playback Switch"));
     v
 }
@@ -138,7 +138,7 @@ impl FileOps for CtlFile {
                 info.owner = -1;
                 info.value = [0; 16];
                 if numid == 1 {
-                    let (steps, _, _) = card.hda.volume_range().ok_or(ENOENT)?;
+                    let (steps, _, _) = card.mixer.volume_range().ok_or(ENOENT)?;
                     info.ty = TYPE_INTEGER;
                     info.access = ACCESS_READ | ACCESS_WRITE | ACCESS_TLV_READ;
                     info.value[0] = 0;
@@ -156,14 +156,14 @@ impl FileOps for CtlFile {
             IOCTL_ELEM_READ | IOCTL_ELEM_WRITE => {
                 let mut v: ElemValue = read_user(arg)?;
                 let (numid, name) = lookup(card, &v.id)?;
-                let (mut vol, mut on) = *card.hda.vol.lock();
+                let (mut vol, mut on) = card.mixer.volume();
                 if cmd == IOCTL_ELEM_WRITE {
                     let (old_vol, old_on) = (vol, on);
                     for ch in 0..2 {
                         if numid == 1 { vol[ch] = v.value[ch].max(0) as u32; } else { on[ch] = v.value[ch] != 0; }
                     }
-                    card.hda.set_volume(vol, on);
-                    let (nv, non) = *card.hda.vol.lock();
+                    card.mixer.set_volume(vol, on);
+                    let (nv, non) = card.mixer.volume();
                     v.id = full_id(numid, name);
                     write_user(arg, v)?;
                     let _changed = nv != old_vol || non != old_on;
@@ -185,7 +185,7 @@ impl FileOps for CtlFile {
                 let numid: u32 = read_user(arg)?;
                 let len: u32 = read_user(arg + 4)?;
                 if numid != 1 { return Err(ENXIO); }
-                let (_, min, step) = card.hda.volume_range().ok_or(ENXIO)?;
+                let (_, min, step) = card.mixer.volume_range().ok_or(ENXIO)?;
                 if len < 16 { return Err(ENOMEM); }
                 write_user(arg + 8, [TLV_DB_SCALE, 8, min as u32, step as u32 | TLV_DB_SCALE_MUTE])?;
                 Ok(0)

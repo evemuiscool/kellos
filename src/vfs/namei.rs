@@ -75,6 +75,23 @@ pub fn follow_mounts(mut p: Path) -> Path {
     p
 }
 
+/// The dentry cache's entry for `name`, if there is one and the filesystem stands by it. A
+/// mount point stays whatever became of the directory under it.
+fn cached(dir: &Path, inode: &InodeRef, name: &str) -> Result<Option<DentryRef>> {
+    let Some(d) = d_lookup(&dir.dentry, name) else { return Ok(None) };
+    let ok = d.is_mountpoint() || inode.ops.revalidate(inode, name, d.inode().as_ref())?;
+    Ok(ok.then_some(d))
+}
+
+/// The dentry of `name` in `dir`, not following mounts. The directory is locked.
+fn child_locked(dir: &Path, inode: &InodeRef, name: &str) -> Result<DentryRef> {
+    if let Some(d) = cached(dir, inode, name)? { return Ok(d); }
+    // (Out of date, if there is one.)
+    if let Some(d) = d_lookup(&dir.dentry, name) { dentry::d_delete(&d); }
+    let found = inode.ops.lookup(inode, name)?;
+    Ok(d_alloc(&dir.dentry, name, found, inode.ops.cacheable()))
+}
+
 /// The child `name` of directory `dir` (may be negative). `locked`: the caller holds
 /// the directory's inode lock already.
 pub fn lookup_child(dir: &Path, name: &str, locked: bool) -> Result<Path> {
@@ -82,17 +99,11 @@ pub fn lookup_child(dir: &Path, name: &str, locked: bool) -> Result<Path> {
     let inode = dir.inode();
     if !inode.is_dir() { return Err(ENOTDIR); }
     permission(&inode, MAY_EXEC)?;
-    let d = match d_lookup(&dir.dentry, name) {
+    let d = match cached(dir, &inode, name)? {
         Some(d) => d,
         None => {
             let _g = if locked { None } else { Some(inode.lock.lock()) };
-            match d_lookup(&dir.dentry, name) {
-                Some(d) => d,
-                None => {
-                    let found = inode.ops.lookup(&inode, name)?;
-                    d_alloc(&dir.dentry, name, found, inode.ops.cacheable())
-                }
-            }
+            child_locked(dir, &inode, name)?
         }
     };
     Ok(follow_mounts(Path { mnt: dir.mnt.clone(), dentry: d }))
@@ -340,7 +351,10 @@ fn init_owner(dir: &InodeRef, i: &InodeRef) -> Result<()> {
         nmode &= !S_ISGID;
     }
     if (nmode, fsuid, ngid) == (mode, uid, gid) { return Ok(()); }
-    i.ops.setattr(i, &SetAttr { mode: (nmode != mode).then_some(nmode), uid: Some(fsuid), gid: Some(ngid), ..Default::default() })
+    match i.ops.setattr(i, &SetAttr { mode: (nmode != mode).then_some(nmode), uid: Some(fsuid), gid: Some(ngid), ..Default::default() }) {
+        Err(EPERM) if i.ops.foreign_owner() => Ok(()),
+        r => r,
+    }
 }
 
 /// May the current process remove (or replace) `victim`'s name in `dir`? w and x on
@@ -478,10 +492,7 @@ pub fn rmdir(root: &Path, start: &Path, path: &str) -> Result<()> {
         let _g = dinode.lock.lock();
         permission(&dinode, MAY_EXEC)?;
         // Not following mounts here: a mount point is busy.
-        let d = match d_lookup(&dir.dentry, &last) {
-            Some(d) => d,
-            None => { let f = dinode.ops.lookup(&dinode, &last)?; d_alloc(&dir.dentry, &last, f, dinode.ops.cacheable()) }
-        };
+        let d = child_locked(&dir, &dinode, &last)?;
         let v = d.inode().ok_or(ENOENT)?;
         if !v.is_dir() { return Err(ENOTDIR); }
         if mount::busy(&d) { return Err(EBUSY); }
@@ -532,17 +543,11 @@ pub fn rename(root: &Path, ostart: &Path, old: &str, nstart: &Path, new: &str, f
     } else {
         let b = ni.lock.lock(); (b, Some(oi.lock.lock()))
     };
-    let od = match d_lookup(&odir.dentry, &oname) {
-        Some(d) => d,
-        None => { let f = oi.ops.lookup(&oi, &oname)?; d_alloc(&odir.dentry, &oname, f, oi.ops.cacheable()) }
-    };
+    let od = child_locked(&odir, &oi, &oname)?;
     permission(&oi, MAY_EXEC)?;
     permission(&ni, MAY_EXEC)?;
     let src = od.inode().ok_or(ENOENT)?;
-    let nd = match d_lookup(&ndir.dentry, &nname) {
-        Some(d) => d,
-        None => { let f = ni.ops.lookup(&ni, &nname)?; d_alloc(&ndir.dentry, &nname, f, ni.ops.cacheable()) }
-    };
+    let nd = child_locked(&ndir, &ni, &nname)?;
     let dst = nd.inode();
     if (otrail || ntrail) && !src.is_dir() { return Err(ENOTDIR); }
     if mount::busy(&od) || mount::busy(&nd) { return Err(EBUSY); }

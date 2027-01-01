@@ -14,7 +14,7 @@
 //!
 //! ioctls: EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGPHYS, EVIOCGUNIQ (ENOENT: no
 //! serial numbers), EVIOCGPROP, EVIOCGKEY/LED/SND/SW (state bitmaps), EVIOCGBIT for
-//! every event type (bitmap sizes as on 64-bit Linux), EVIOCGRAB, EVIOCREVOKE and
+//! every event type (bitmap sizes as on 64-bit Linux), EVIOCGABS, EVIOCGRAB, EVIOCREVOKE and
 //! EVIOCSCLOCKID (realtime by default; monotonic and boottime, which are the same here).
 //! EVIOCGREP/EVIOCSREP: ENOSYS (no autorepeat on these devices). Anything else: EINVAL.
 use super::{Event, EV_ABS, EV_FF, EV_KEY, EV_LED, EV_MSC, EV_REL, EV_SND, EV_SW, EV_SYN, KEY_MAX, REL_MAX, STATE, SYN_DROPPED, SYN_REPORT};
@@ -137,12 +137,17 @@ impl EvdevFile {
             0x20 => words(&[d.evbits()]),
             n if n == 0x20 + EV_KEY as u64 => words(&d.keybits[..(KEY_MAX as usize).div_ceil(64)]),
             n if n == 0x20 + EV_REL as u64 => words(&[d.relbits & ((1 << (REL_MAX + 1)) - 1)]),
-            n if n == 0x20 + EV_ABS as u64 => zero(0x3f),
+            n if n == 0x20 + EV_ABS as u64 => words(&[d.absbits()]),
             n if n == 0x20 + EV_MSC as u64 => zero(0x07),
             n if n == 0x20 + EV_LED as u64 => zero(0x0f),
             n if n == 0x20 + EV_SND as u64 => zero(0x07),
             n if n == 0x20 + EV_FF as u64 => zero(0x7f),
             n if n == 0x20 + EV_SW as u64 => zero(0x10),
+            // EVIOCGABS(axis): struct input_absinfo.
+            n @ 0x40..=0x7f => {
+                let a = d.info.abs.iter().find(|a| a.code as u64 == n - 0x40).ok_or(EINVAL)?;
+                [a.value, a.min, a.max, a.fuzz, a.flat, a.res].iter().flat_map(|v| v.to_le_bytes()).collect()
+            }
             _ => return Err(EINVAL),
         })
     }
@@ -276,7 +281,7 @@ impl FileOps for EvdevFile {
         // Variable-length reads: _IOC(_IOC_READ, 'E', nr, len).
         let (dir, ty, nr, len) = (cmd >> 30, (cmd >> 8) & 0xff, cmd & 0xff, ((cmd >> 16) & 0x3fff) as usize);
         if ty != b'E' as u64 || dir != IOC_READ { return Err(EINVAL); }
-        if !matches!(nr, 0x06..=0x09 | 0x18..=0x1b | 0x20..=0x3f) { return Err(EINVAL); }
+        if !matches!(nr, 0x06..=0x09 | 0x18..=0x1b | 0x20..=0x7f) { return Err(EINVAL); }
         let data = self.var_data(nr)?;
         let n = data.len().min(len);
         copy_to_user(arg, &data[..n])?;
